@@ -3,9 +3,9 @@
 use crate::json::{json_escape, parse_json, JsonValue};
 
 /// Visible rows rendered in the Clipboard hub tab.
-pub const CLIPBOARD_VISIBLE_ROWS: usize = 4;
-/// Visible tiles rendered in the Shelf hub tab (2 rows x 4 columns).
-pub const SHELF_VISIBLE_TILES: usize = 8;
+pub const CLIPBOARD_VISIBLE_ROWS: usize = 3;
+/// Visible tiles rendered in the Shelf hub tab (1 crisp horizontal row of 5 tiles).
+pub const SHELF_VISIBLE_TILES: usize = 5;
 
 /// FIPS 180-4 SHA-256 digest returned as lowercase hexadecimal string (64 chars).
 pub fn sha256_hex(data: &[u8]) -> String {

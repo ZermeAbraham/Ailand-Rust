@@ -1,6 +1,6 @@
 //! Direct3D 11 + Direct2D + DirectWrite device and composition swapchain management.
 
-use ailand_core::MediaArtwork;
+use ailand_core::{GameEntry, MediaArtwork};
 use windows::core::{Interface, Result};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT, D2D_SIZE_U,
@@ -42,10 +42,15 @@ pub enum RenderBackend {
 
 pub struct TextFormats {
     pub clock: IDWriteTextFormat,
+    pub idle_clock: IDWriteTextFormat,
+    pub lyric: IDWriteTextFormat,
+    pub song_title: IDWriteTextFormat,
     pub label: IDWriteTextFormat,
     pub sub: IDWriteTextFormat,
     pub title: IDWriteTextFormat,
+    pub weather_hero: IDWriteTextFormat,
     pub temp_big: IDWriteTextFormat,
+    #[allow(dead_code)]
     pub metric_val: IDWriteTextFormat,
     pub metric_lbl: IDWriteTextFormat,
     pub tiny: IDWriteTextFormat,
@@ -80,10 +85,14 @@ impl TextFormats {
             }
         };
         Ok(Self {
-            clock: make(14.0, DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
+            clock: make(13.5, DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
+            idle_clock: make(26.0, DWRITE_FONT_WEIGHT_BOLD)?,
+            lyric: make(13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
+            song_title: make(16.0, DWRITE_FONT_WEIGHT_BOLD)?,
             label: make(12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
-            sub: make(10.5, DWRITE_FONT_WEIGHT_REGULAR)?,
+            sub: make(11.0, DWRITE_FONT_WEIGHT_REGULAR)?,
             title: make(15.5, DWRITE_FONT_WEIGHT_BOLD)?,
+            weather_hero: make(22.0, DWRITE_FONT_WEIGHT_REGULAR)?,
             temp_big: make(24.0, DWRITE_FONT_WEIGHT_BOLD)?,
             metric_val: make(14.5, DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
             metric_lbl: make(10.5, DWRITE_FONT_WEIGHT_REGULAR)?,
@@ -107,6 +116,7 @@ pub struct D2dContext {
     pub utf16_scratch: Vec<u16>,
     pub artwork_cache: Option<(u64, ID2D1Bitmap1)>,
     pub wash_cache: Option<(u64, ID2D1Bitmap1)>,
+    pub game_cover_cache: Vec<(u64, ID2D1Bitmap1)>,
     target_bitmap: Option<ID2D1Bitmap1>,
     dwrite: IDWriteFactory,
     pub formats: TextFormats,
@@ -180,6 +190,7 @@ impl D2dContext {
             utf16_scratch: Vec::with_capacity(64),
             artwork_cache: None,
             wash_cache: None,
+            game_cover_cache: Vec::new(),
             target_bitmap: None,
             dwrite,
             formats,
@@ -211,13 +222,43 @@ impl D2dContext {
         sync_cached_pbgra(&self.dc, &mut self.wash_cache, wash);
     }
 
-    /// Measures the single-line rendered width (in DIPs) needed for compact media `(top, sub)`.
+    /// Lazily uploads game carousel covers (capped to 12 bitmaps, freed when Game Bar closes).
+    pub fn sync_game_covers(&mut self, games: &[GameEntry]) {
+        for g in games {
+            let Some(ref art) = g.cover else {
+                continue;
+            };
+            if self.game_cover_cache.iter().any(|(id, _)| *id == art.id) {
+                continue;
+            }
+            if self.game_cover_cache.len() >= 12 {
+                self.game_cover_cache.remove(0);
+            }
+            let mut slot = None;
+            sync_cached_pbgra(&self.dc, &mut slot, Some(art));
+            if let Some(pair) = slot {
+                self.game_cover_cache.push(pair);
+            }
+        }
+    }
+
+    /// Measures the single-line rendered width (in DIPs) needed for Nusa-style compact lyrics.
+    pub fn measure_compact_lyric_width(&mut self, line: &str) -> f32 {
+        measure_one_line(
+            &self.dwrite,
+            &mut self.utf16_scratch,
+            line,
+            &self.formats.lyric,
+        )
+    }
+
+    /// Legacy dual-line measurement helper.
     pub fn measure_compact_text_width(&mut self, top: &str, sub: &str) -> f32 {
         let w_top = measure_one_line(
             &self.dwrite,
             &mut self.utf16_scratch,
             top,
-            &self.formats.label,
+            &self.formats.lyric,
         );
         let w_sub = measure_one_line(
             &self.dwrite,

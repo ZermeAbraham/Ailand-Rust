@@ -16,7 +16,9 @@ pub const WM_APP_TRAY: u32 = WM_APP + 1;
 
 pub const CMD_TOGGLE_EXPAND: usize = 1001;
 pub const CMD_MODE_ORB: usize = 1002;
-pub const CMD_DEMO_TOAST: usize = 1003;
+pub const CMD_OPEN_GAMEBAR: usize = 1004;
+pub const CMD_OPEN_SETTINGS: usize = 1005;
+pub const CMD_TOGGLE_HDR: usize = 1006;
 pub const CMD_THEME_GLASS: usize = 1010;
 pub const CMD_THEME_AURA: usize = 1011;
 pub const CMD_THEME_OLED: usize = 1012;
@@ -77,25 +79,16 @@ pub fn show_context_menu(hwnd: HWND, state: IslandState, theme: ThemeId) {
         };
         let _ = AppendMenuW(menu, MF_STRING, CMD_TOGGLE_EXPAND, toggle_label);
         let _ = AppendMenuW(menu, MF_STRING, CMD_MODE_ORB, w!("Modo Bolita"));
-        let _ = AppendMenuW(menu, MF_STRING, CMD_DEMO_TOAST, w!("Probar Toast"));
+        let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN_GAMEBAR, w!("Game Bar  (Ctrl+Alt+G)"));
+        let _ = AppendMenuW(menu, MF_STRING, CMD_TOGGLE_HDR, w!("Alternar HDR"));
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+        let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN_SETTINGS, w!("Configuración..."));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
 
-        let f_glass = if theme == ThemeId::LiquidGlass {
-            MF_STRING | MF_CHECKED
-        } else {
-            MF_STRING
-        };
-        let f_aura = if theme == ThemeId::AlbumAura {
-            MF_STRING | MF_CHECKED
-        } else {
-            MF_STRING
-        };
-        let f_oled = if theme == ThemeId::OledPure {
-            MF_STRING | MF_CHECKED
-        } else {
-            MF_STRING
-        };
-        let _ = AppendMenuW(menu, f_glass, CMD_THEME_GLASS, w!("Tema: Liquid Glass"));
+        let f_glass = if theme == ThemeId::LiquidGlass { MF_STRING | MF_CHECKED } else { MF_STRING };
+        let f_aura = if theme == ThemeId::AlbumAura { MF_STRING | MF_CHECKED } else { MF_STRING };
+        let f_oled = if theme == ThemeId::OledPure { MF_STRING | MF_CHECKED } else { MF_STRING };
+        let _ = AppendMenuW(menu, f_glass, CMD_THEME_GLASS, w!("Tema: Live Glass"));
         let _ = AppendMenuW(menu, f_aura, CMD_THEME_AURA, w!("Tema: Album Aura"));
         let _ = AppendMenuW(menu, f_oled, CMD_THEME_OLED, w!("Tema: OLED"));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);

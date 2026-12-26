@@ -1,7 +1,9 @@
 //! Win32 platform host for Ailand Native.
 
 mod dnd;
+mod gamebar_win;
 mod monitor;
+mod settings_win;
 mod telemetry;
 mod tray;
 mod window;

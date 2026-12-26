@@ -24,6 +24,8 @@ pub enum MediaCommand {
     TogglePlayPause,
     NextTrack,
     PrevTrack,
+    Seek(u64),
+    FocusApp,
 }
 
 /// Immutable media snapshot shared between `ailand-media`, `ailand-platform`, and `ailand-render`.
@@ -34,6 +36,7 @@ pub struct MediaSnapshot {
     pub title: String,
     pub artist: String,
     pub album: String,
+    pub source_app_id: String,
     pub position_ms: u64,
     pub duration_ms: u64,
     pub artwork: Option<MediaArtwork>,
@@ -43,6 +46,53 @@ pub struct MediaSnapshot {
     pub lyrics: Vec<LyricLine>,
     pub lyrics_track_key: String,
     pub audio_bars: [f32; 5],
+}
+
+/// Strips musical note glyphs (`♩♪♫♬`) that trigger DirectWrite font fallback spikes.
+pub fn sanitize_lyric_for_display(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut last_space = true;
+    for ch in text.chars() {
+        if matches!(ch, '\u{2669}' | '\u{266a}' | '\u{266b}' | '\u{266c}') {
+            continue;
+        }
+        if ch.is_whitespace() {
+            if !last_space {
+                out.push(' ');
+                last_space = true;
+            }
+        } else {
+            out.push(ch);
+            last_space = false;
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+/// Resolves the single-line Nusa-style compact pill label:
+/// shows **ONLY** the active synced lyric verse while playing (no title duplication).
+pub fn resolve_compact_lyric_text(media: &MediaSnapshot, pos_ms: u64, show_lyrics: bool) -> String {
+    if !media.has_media {
+        return String::new();
+    }
+    if show_lyrics && media.is_playing {
+        if let Some(lyric) = media.active_lyric(pos_ms) {
+            let clean = sanitize_lyric_for_display(lyric);
+            if !clean.is_empty() {
+                return clean;
+            }
+        }
+    }
+    if show_lyrics && !media.artist.trim().is_empty() {
+        format!("{} — {}", media.title.trim(), media.artist.trim())
+    } else if !media.title.trim().is_empty() {
+        media.title.trim().to_string()
+    } else {
+        String::from("Reproduciendo")
+    }
 }
 
 impl MediaSnapshot {

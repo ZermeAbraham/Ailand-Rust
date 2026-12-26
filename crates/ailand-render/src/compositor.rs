@@ -1,5 +1,7 @@
 //! `Windows.UI.Composition` host owning the desktop target, rounded blur clip, and swapchain visual.
 
+use std::cell::RefCell;
+
 use ailand_core::RectF;
 use windows::core::{Interface, Result};
 use windows::System::DispatcherQueueController;
@@ -18,8 +20,27 @@ use windows_numerics::Vector2;
 
 use crate::backdrop::create_backdrop_brush;
 
+thread_local! {
+    static THREAD_DISPATCHER: RefCell<Option<DispatcherQueueController>> = const { RefCell::new(None) };
+}
+
+fn ensure_thread_dispatcher() -> Result<()> {
+    THREAD_DISPATCHER.with(|slot| {
+        if slot.borrow().is_some() {
+            return Ok(());
+        }
+        let dq_options = DispatcherQueueOptions {
+            dwSize: std::mem::size_of::<DispatcherQueueOptions>() as u32,
+            threadType: DQTYPE_THREAD_CURRENT,
+            apartmentType: DQTAT_COM_NONE,
+        };
+        let dq = unsafe { CreateDispatcherQueueController(dq_options)? };
+        *slot.borrow_mut() = Some(dq);
+        Ok(())
+    })
+}
+
 pub struct CompositionHost {
-    _dispatcher_queue: DispatcherQueueController,
     compositor: Compositor,
     _target: DesktopWindowTarget,
     root: ContainerVisual,
@@ -43,12 +64,7 @@ impl CompositionHost {
         blur_sigma: f32,
         saturation: f32,
     ) -> Result<Self> {
-        let dq_options = DispatcherQueueOptions {
-            dwSize: std::mem::size_of::<DispatcherQueueOptions>() as u32,
-            threadType: DQTYPE_THREAD_CURRENT,
-            apartmentType: DQTAT_COM_NONE,
-        };
-        let dispatcher_queue = unsafe { CreateDispatcherQueueController(dq_options)? };
+        ensure_thread_dispatcher()?;
 
         let compositor = Compositor::new()?;
         let desktop_interop: ICompositorDesktopInterop = compositor.cast()?;
@@ -81,7 +97,6 @@ impl CompositionHost {
         children.InsertAtTop(&content_visual)?;
 
         Ok(Self {
-            _dispatcher_queue: dispatcher_queue,
             compositor,
             _target: target,
             root,

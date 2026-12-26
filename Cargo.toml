@@ -4,6 +4,7 @@ members = [
     "crates/ailand-storage",
     "crates/ailand-media",
     "crates/ailand-productivity",
+    "crates/ailand-gaming",
     "crates/ailand-render",
     "crates/ailand-platform",
     "crates/ailand-app",
@@ -22,6 +23,7 @@ ailand-core = { path = "crates/ailand-core" }
 ailand-storage = { path = "crates/ailand-storage" }
 ailand-media = { path = "crates/ailand-media" }
 ailand-productivity = { path = "crates/ailand-productivity" }
+ailand-gaming = { path = "crates/ailand-gaming" }
 ailand-render = { path = "crates/ailand-render" }
 ailand-platform = { path = "crates/ailand-platform" }
 

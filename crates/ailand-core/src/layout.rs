@@ -1,35 +1,33 @@
-//! Layout constants, explicit StageMode sizing, and rounded-rect hit-testing.
+//! Layout constants, explicit StageMode sizing, boxless Minimal Hub geometry, and hit-testing.
 
 use crate::productivity::{ClipboardFilter, CLIPBOARD_VISIBLE_ROWS, SHELF_VISIBLE_TILES};
 use crate::state::IslandState;
-use crate::theme::ThemeId;
 
-pub const COMPACT_W: f32 = 216.0;
-pub const COMPACT_H: f32 = 36.0;
-pub const COMPACT_RADIUS: f32 = 18.0;
+pub const COMPACT_W: f32 = 152.0;
+pub const COMPACT_H: f32 = 34.0;
+pub const COMPACT_RADIUS: f32 = 17.0;
 
-pub const COMPACT_MEDIA_MIN_W: f32 = 248.0;
-pub const COMPACT_MEDIA_W: f32 = 296.0;
-pub const COMPACT_MEDIA_MAX_W: f32 = 468.0;
-pub const COMPACT_MEDIA_H: f32 = 42.0;
-pub const COMPACT_MEDIA_RADIUS: f32 = 21.0;
+pub const COMPACT_MEDIA_MIN_W: f32 = 208.0;
+pub const COMPACT_MEDIA_W: f32 = 280.0;
+pub const COMPACT_MEDIA_MAX_W: f32 = 540.0;
+pub const COMPACT_MEDIA_H: f32 = 40.0;
+pub const COMPACT_MEDIA_RADIUS: f32 = 20.0;
 
-/// Computes the quantized compact media pill width for a measured label width in DIPs.
+/// Computes the quantized compact media pill width for a single-line Nusa lyric label in DIPs.
 pub fn compute_compact_media_width(text_w_dip: f32) -> f32 {
-    // Chrome overhead: left pad 8 + artwork 26 + art-text gap 9 + text-bars gap 12
-    // + 5 bars 24 + right pad 12 + safety slack 9 = 100.0 DIP.
-    let raw = (text_w_dip.max(0.0) + 100.0).clamp(COMPACT_MEDIA_MIN_W, COMPACT_MEDIA_MAX_W);
+    // Chrome overhead: left pad 8 + circular art 26 + art-text gap 10 + right pad 18 = 62.0 DIP.
+    let raw = (text_w_dip.max(0.0) + 62.0).clamp(COMPACT_MEDIA_MIN_W, COMPACT_MEDIA_MAX_W);
     ((raw / 4.0).ceil() * 4.0).clamp(COMPACT_MEDIA_MIN_W, COMPACT_MEDIA_MAX_W)
 }
 
-pub const EXPANDED_W: f32 = 496.0;
-pub const EXPANDED_H: f32 = 250.0;
-pub const EXPANDED_RADIUS: f32 = 26.0;
+pub const EXPANDED_W: f32 = 524.0;
+pub const EXPANDED_H: f32 = 198.0;
+pub const EXPANDED_RADIUS: f32 = 24.0;
 
-pub const ORB_SIZE: f32 = 46.0;
-pub const ORB_RADIUS: f32 = 23.0;
+pub const ORB_SIZE: f32 = 44.0;
+pub const ORB_RADIUS: f32 = 22.0;
 
-pub const TOAST_W: f32 = 360.0;
+pub const TOAST_W: f32 = 396.0;
 pub const TOAST_H: f32 = 52.0;
 pub const TOAST_RADIUS: f32 = 26.0;
 
@@ -60,6 +58,10 @@ pub struct RectF {
 impl RectF {
     pub const fn new(x: f32, y: f32, w: f32, h: f32) -> Self {
         Self { x, y, w, h }
+    }
+
+    pub const fn empty() -> Self {
+        Self::new(0.0, 0.0, 0.0, 0.0)
     }
 
     pub const fn right(self) -> f32 {
@@ -99,7 +101,6 @@ pub struct ScreenRect {
     pub height: i32,
 }
 
-/// Logical size of the pill for a given state and whether media is active.
 pub const fn state_pill_size_with_media(state: IslandState, has_media: bool) -> (f32, f32, f32) {
     match state {
         IslandState::Compact if has_media => {
@@ -116,11 +117,10 @@ pub const fn state_pill_size(state: IslandState) -> (f32, f32, f32) {
     state_pill_size_with_media(state, false)
 }
 
-/// Logical stage dimensions for each explicit `StageMode`.
 pub const fn stage_size_for_mode(mode: StageMode) -> (f32, f32) {
     match mode {
         StageMode::TightCompact => (
-            COMPACT_W + HOVER_POP_W + SHADOW_MARGIN * 2.0,
+            COMPACT_W + 76.0 + HOVER_POP_W + SHADOW_MARGIN * 2.0,
             COMPACT_H + HOVER_POP_H + SHADOW_MARGIN * 2.0,
         ),
         StageMode::TightCompactMedia => (
@@ -153,7 +153,6 @@ pub fn compute_target_pill(state: IslandState, stage_w: f32, top_pad: f32) -> Pi
     compute_target_pill_in_mode(state, false, stage_w, top_pad, 0.0)
 }
 
-/// Computes the target pill rectangle including media state, dynamic compact width, and hover pop.
 pub fn compute_target_pill_with_compact_w(
     state: IslandState,
     has_media: bool,
@@ -171,7 +170,7 @@ pub fn compute_target_pill_with_compact_w(
         _ => state_pill_size_with_media(state, has_media),
     };
     let (dw, dh, dy) = match state {
-        IslandState::Compact => (16.0 * hover_pop, 5.0 * hover_pop, 1.5 * hover_pop),
+        IslandState::Compact => (14.0 * hover_pop, 4.0 * hover_pop, 1.5 * hover_pop),
         IslandState::Orb => (7.0 * hover_pop, 7.0 * hover_pop, 1.0 * hover_pop),
         IslandState::Expanded | IslandState::Toast => (0.0, 0.0, 0.0),
     };
@@ -186,7 +185,6 @@ pub fn compute_target_pill_with_compact_w(
     }
 }
 
-/// Computes the target pill rectangle including media state and elastic hover pop-up scale.
 pub fn compute_target_pill_in_mode(
     state: IslandState,
     has_media: bool,
@@ -240,7 +238,6 @@ pub fn compute_stage_bounds(
     compute_stage_bounds_for_mode(mode, screen, dpi_scale, x_offset_dip)
 }
 
-/// Exact hit-test against a rounded rectangle.
 pub fn rounded_rect_contains(rect: RectF, radius: f32, px: f32, py: f32) -> bool {
     if !rect.contains(px, py) {
         return false;
@@ -271,7 +268,7 @@ pub fn rounded_rect_contains(rect: RectF, radius: f32, px: f32, py: f32) -> bool
     dx * dx + dy * dy <= r * r
 }
 
-/// Primary navigation tabs inside the expanded hub.
+/// Primary navigation tabs inside the minimal expanded hub.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum HubTab {
     #[default]
@@ -297,21 +294,43 @@ impl HubTab {
             HubTab::Weather => "Clima",
         }
     }
+
+    pub const fn step(self, delta: i32) -> Self {
+        let idx = match self {
+            HubTab::Home => 0i32,
+            HubTab::Clipboard => 1i32,
+            HubTab::Shelf => 2i32,
+            HubTab::Weather => 3i32,
+        };
+        match (idx + delta).rem_euclid(4) {
+            0 => HubTab::Home,
+            1 => HubTab::Clipboard,
+            2 => HubTab::Shelf,
+            _ => HubTab::Weather,
+        }
+    }
 }
 
 /// Interactive actions exposed inside the expanded hub.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExpandedAction {
     SelectTab(HubTab),
-    // Home
+    OpenGameBar,
+    EnterOrb,
+    OpenSettings,
+    // Home (Boxless Split Canvas)
     MediaPrev,
     MediaPlayPause,
     MediaNext,
-    SetTheme(ThemeId),
-    EnterOrb,
-    DemoToast,
-    Collapse,
-    // Clipboard (usize = visible row index 0..CLIPBOARD_VISIBLE_ROWS)
+    MediaFocusApp,
+    MediaSeek(u16), // 0..=1000 ratio
+    HomeWeatherClick,
+    HomeOpenShelf,
+    HomeOpenClipboard,
+    HomeCopyRecentClip,
+    HomeRecentClipToShelf,
+    HomeDismissRecentClip,
+    // Clipboard
     ClipSetFilter(ClipboardFilter),
     ClipToggleIncognito,
     ClipClearUnpinned,
@@ -319,7 +338,7 @@ pub enum ExpandedAction {
     ClipTogglePin(usize),
     ClipSendToShelf(usize),
     ClipDelete(usize),
-    // Shelf (usize = visible tile index 0..SHELF_VISIBLE_TILES)
+    // Shelf
     ShelfPaste,
     ShelfClearAll,
     ShelfRemove(usize),
@@ -329,108 +348,107 @@ pub enum ExpandedAction {
     WeatherRefresh,
 }
 
-/// Shared header layout (tab capsule + right status badge).
+/// Borderless header layout matching Python `MinimalHubWidget`: clean text tabs + 3 icon buttons.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ExpandedHeaderLayout {
-    pub capsule: RectF,
+    pub header_band: RectF,
     pub tabs: [(HubTab, RectF); 4],
-    pub badge: RectF,
+    pub gamebar_btn: RectF,
+    pub orb_btn: RectF,
+    pub settings_btn: RectF,
 }
 
 impl ExpandedHeaderLayout {
     pub fn for_pill(pill: RectF) -> Self {
-        let pad_x = 16.0;
-        let y = pill.y + 11.0;
-        let h = 28.0;
-        let cap_pad = 3.0;
-        let gap = 3.0;
-        let widths = [56.0, 96.0, 66.0, 58.0];
-        let mut cx = pill.x + pad_x + cap_pad;
-        let mut tabs = [(HubTab::Home, RectF::new(0.0, 0.0, 0.0, 0.0)); 4];
+        let pad_x = 18.0;
+        let y = pill.y + 10.0;
+        let h = 26.0;
+        let widths = [46.0, 88.0, 56.0, 44.0];
+        let mut cx = pill.x + pad_x;
+        let mut tabs = [(HubTab::Home, RectF::empty()); 4];
         for (i, tab) in HubTab::ALL.into_iter().enumerate() {
-            let w = widths[i];
-            tabs[i] = (tab, RectF::new(cx, y + cap_pad, w, h - cap_pad * 2.0));
-            cx += w + gap;
+            tabs[i] = (tab, RectF::new(cx, y, widths[i], h));
+            cx += widths[i] + 10.0;
         }
-        let cap_w = cx - gap + cap_pad - (pill.x + pad_x);
-        let capsule = RectF::new(pill.x + pad_x, y, cap_w, h);
-        let badge_w = 134.0;
-        let badge = RectF::new(pill.right() - pad_x - badge_w, y + 2.0, badge_w, 24.0);
+        let icon_s = 26.0;
+        let icon_gap = 4.0;
+        let settings_btn = RectF::new(pill.right() - pad_x - icon_s, y, icon_s, icon_s);
+        let orb_btn = RectF::new(settings_btn.x - icon_gap - icon_s, y, icon_s, icon_s);
+        let gamebar_btn = RectF::new(orb_btn.x - icon_gap - icon_s, y, icon_s, icon_s);
+        let header_band = RectF::new(pill.x, pill.y, pill.w, 42.0);
         Self {
-            capsule,
+            header_band,
             tabs,
-            badge,
+            gamebar_btn,
+            orb_btn,
+            settings_btn,
         }
     }
 }
 
-/// Precomputed button rectangles inside the Home tab of the expanded hub.
+/// Boxless split-canvas Home layout (`Left: Media or Clock | Hairline | Right: Weather & Quick Pills`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ExpandedButtons {
-    pub media_card: RectF,
+    pub divider_x: f32,
+    pub divider_top: f32,
+    pub divider_bottom: f32,
+    pub cover_rect: RectF,
+    pub seek_bar: RectF,
     pub media_prev: RectF,
     pub media_play: RectF,
     pub media_next: RectF,
-    pub theme_chips: [(ThemeId, RectF); 3],
-    pub orb_btn: RectF,
-    pub toast_btn: RectF,
-    pub collapse_btn: RectF,
+    pub weather_box: RectF,
+    pub right_pill_top: RectF,
+    pub right_pill_bottom: RectF,
+    pub clip_shelf_btn: RectF,
+    pub clip_close_btn: RectF,
 }
 
 impl ExpandedButtons {
     pub fn for_pill(pill: RectF) -> Self {
-        let pad_x = 16.0;
-        let inner_w = pill.w - pad_x * 2.0;
+        let pad_x = 18.0;
+        let divider_x = (pill.x + pill.w * 0.61).round();
+        let divider_top = pill.y + 54.0;
+        let divider_bottom = pill.bottom() - 20.0;
 
-        let media_card = RectF::new(pill.x + pad_x, pill.y + 48.0, inner_w, 90.0);
-        let btn_s = 30.0;
-        let btn_gap = 6.0;
-        let btn_y = media_card.y + 22.0;
-        let btn_right = media_card.right() - 12.0;
-        let media_next = RectF::new(btn_right - btn_s, btn_y, btn_s, btn_s);
-        let media_play = RectF::new(media_next.x - btn_gap - btn_s, btn_y, btn_s, btn_s);
-        let media_prev = RectF::new(media_play.x - btn_gap - btn_s, btn_y, btn_s, btn_s);
+        let cover_s = 78.0;
+        let cover_rect = RectF::new(
+            pill.x + pad_x,
+            pill.y + 44.0 + (pill.h - 58.0 - cover_s) * 0.5,
+            cover_s,
+            cover_s,
+        );
+        let info_x = cover_rect.right() + 13.0;
+        let info_w = (divider_x - 16.0 - info_x).max(80.0);
+        let seek_bar = RectF::new(info_x, cover_rect.y + 40.0, info_w, 14.0);
 
-        let gap = 8.0;
-        let theme_y = pill.y + 150.0;
-        let theme_h = 34.0;
-        let chip_w = (inner_w - gap * 2.0) / 3.0;
-        let theme_chips = [
-            (
-                ThemeId::LiquidGlass,
-                RectF::new(pill.x + pad_x, theme_y, chip_w, theme_h),
-            ),
-            (
-                ThemeId::AlbumAura,
-                RectF::new(pill.x + pad_x + chip_w + gap, theme_y, chip_w, theme_h),
-            ),
-            (
-                ThemeId::OledPure,
-                RectF::new(
-                    pill.x + pad_x + (chip_w + gap) * 2.0,
-                    theme_y,
-                    chip_w,
-                    theme_h,
-                ),
-            ),
-        ];
+        let ctrl_y = cover_rect.bottom() - 29.0;
+        let media_prev = RectF::new(info_x - 2.0, ctrl_y + 3.0, 26.0, 26.0);
+        let media_play = RectF::new(media_prev.right() + 6.0, ctrl_y, 32.0, 32.0);
+        let media_next = RectF::new(media_play.right() + 6.0, ctrl_y + 3.0, 26.0, 26.0);
 
-        let act_y = pill.y + 194.0;
-        let act_h = 38.0;
-        let act_w = (inner_w - gap * 2.0) / 3.0;
-        let orb_btn = RectF::new(pill.x + pad_x, act_y, act_w, act_h);
-        let toast_btn = RectF::new(pill.x + pad_x + act_w + gap, act_y, act_w, act_h);
-        let collapse_btn = RectF::new(pill.x + pad_x + (act_w + gap) * 2.0, act_y, act_w, act_h);
+        let rx = divider_x + 16.0;
+        let rw = (pill.right() - pad_x - rx).max(96.0);
+        let weather_box = RectF::new(rx, pill.y + 54.0, rw, 34.0);
+        let right_pill_top = RectF::new(rx, pill.y + 98.0, rw, 30.0);
+        let right_pill_bottom = RectF::new(rx, pill.y + 136.0, rw, 28.0);
+        let clip_close_btn = RectF::new(right_pill_bottom.right() - 22.0, right_pill_bottom.y + 5.0, 18.0, 18.0);
+        let clip_shelf_btn = RectF::new(clip_close_btn.x - 36.0, right_pill_bottom.y + 5.0, 34.0, 18.0);
 
         Self {
-            media_card,
+            divider_x,
+            divider_top,
+            divider_bottom,
+            cover_rect,
+            seek_bar,
             media_prev,
             media_play,
             media_next,
-            theme_chips,
-            orb_btn,
-            toast_btn,
-            collapse_btn,
+            weather_box,
+            right_pill_top,
+            right_pill_bottom,
+            clip_shelf_btn,
+            clip_close_btn,
         }
     }
 }
@@ -453,37 +471,37 @@ pub struct ClipboardLayout {
 
 impl ClipboardLayout {
     pub fn for_pill(pill: RectF) -> Self {
-        let pad_x = 16.0;
+        let pad_x = 18.0;
         let inner_w = pill.w - pad_x * 2.0;
-        let bar_y = pill.y + 48.0;
-        let bar_h = 26.0;
-        let widths = [48.0, 52.0, 60.0, 60.0];
+        let bar_y = pill.y + 44.0;
+        let bar_h = 22.0;
+        let widths = [38.0, 44.0, 52.0, 52.0];
         let mut fx = pill.x + pad_x;
-        let mut filters = [(ClipboardFilter::All, RectF::new(0.0, 0.0, 0.0, 0.0)); 4];
+        let mut filters = [(ClipboardFilter::All, RectF::empty()); 4];
         for (i, f) in ClipboardFilter::ALL.into_iter().enumerate() {
             filters[i] = (f, RectF::new(fx, bar_y, widths[i], bar_h));
-            fx += widths[i] + 5.0;
+            fx += widths[i] + 6.0;
         }
-        let clear_w = 62.0;
-        let incog_w = 78.0;
+        let clear_w = 56.0;
+        let incog_w = 68.0;
         let clear_btn = RectF::new(pill.right() - pad_x - clear_w, bar_y, clear_w, bar_h);
         let incognito_btn = RectF::new(clear_btn.x - 6.0 - incog_w, bar_y, incog_w, bar_h);
 
         let mut rows = [ClipboardRowRects {
-            row_rect: RectF::new(0.0, 0.0, 0.0, 0.0),
-            pin_btn: RectF::new(0.0, 0.0, 0.0, 0.0),
-            shelf_btn: RectF::new(0.0, 0.0, 0.0, 0.0),
-            del_btn: RectF::new(0.0, 0.0, 0.0, 0.0),
+            row_rect: RectF::empty(),
+            pin_btn: RectF::empty(),
+            shelf_btn: RectF::empty(),
+            del_btn: RectF::empty(),
         }; CLIPBOARD_VISIBLE_ROWS];
         let row_h = 34.0;
-        let row_gap = 5.0;
+        let row_gap = 4.0;
         let btn_s = 22.0;
         let btn_gap = 4.0;
         for (i, slot) in rows.iter_mut().enumerate() {
-            let ry = pill.y + 82.0 + i as f32 * (row_h + row_gap);
+            let ry = pill.y + 72.0 + i as f32 * (row_h + row_gap);
             let row_rect = RectF::new(pill.x + pad_x, ry, inner_w, row_h);
             let by = ry + (row_h - btn_s) * 0.5;
-            let del_btn = RectF::new(row_rect.right() - 7.0 - btn_s, by, btn_s, btn_s);
+            let del_btn = RectF::new(row_rect.right() - 4.0 - btn_s, by, btn_s, btn_s);
             let shelf_btn = RectF::new(del_btn.x - btn_gap - btn_s, by, btn_s, btn_s);
             let pin_btn = RectF::new(shelf_btn.x - btn_gap - btn_s, by, btn_s, btn_s);
             *slot = ClipboardRowRects {
@@ -519,11 +537,11 @@ pub struct ShelfLayout {
 
 impl ShelfLayout {
     pub fn for_pill(pill: RectF) -> Self {
-        let pad_x = 16.0;
+        let pad_x = 18.0;
         let inner_w = pill.w - pad_x * 2.0;
-        let bar_y = pill.y + 48.0;
-        let bar_h = 26.0;
-        let btn_w = 64.0;
+        let bar_y = pill.y + 44.0;
+        let bar_h = 22.0;
+        let btn_w = 56.0;
         let clear_btn = RectF::new(pill.right() - pad_x - btn_w, bar_y, btn_w, bar_h);
         let paste_btn = RectF::new(clear_btn.x - 6.0 - btn_w, bar_y, btn_w, bar_h);
         let subtitle_rect = RectF::new(
@@ -533,23 +551,19 @@ impl ShelfLayout {
             bar_h,
         );
 
-        let grid_y = pill.y + 82.0;
-        let grid_h = 150.0;
+        let grid_y = pill.y + 74.0;
+        let grid_h = 108.0;
         let grid_rect = RectF::new(pill.x + pad_x, grid_y, inner_w, grid_h);
-        let cols = 4;
+        let cols = SHELF_VISIBLE_TILES;
         let gap = 8.0;
         let tile_w = (inner_w - gap * (cols - 1) as f32) / cols as f32;
-        let tile_h = (grid_h - gap) / 2.0;
         let mut tiles = [ShelfTileRects {
-            tile_rect: RectF::new(0.0, 0.0, 0.0, 0.0),
-            remove_btn: RectF::new(0.0, 0.0, 0.0, 0.0),
+            tile_rect: RectF::empty(),
+            remove_btn: RectF::empty(),
         }; SHELF_VISIBLE_TILES];
         for (i, slot) in tiles.iter_mut().enumerate() {
-            let r = i / cols;
-            let c = i % cols;
-            let tx = grid_rect.x + c as f32 * (tile_w + gap);
-            let ty = grid_rect.y + r as f32 * (tile_h + gap);
-            let tile_rect = RectF::new(tx, ty, tile_w, tile_h);
+            let tx = grid_rect.x + i as f32 * (tile_w + gap);
+            let tile_rect = RectF::new(tx, grid_y, tile_w, grid_h);
             let remove_btn = RectF::new(tile_rect.right() - 20.0, tile_rect.y + 4.0, 16.0, 16.0);
             *slot = ShelfTileRects {
                 tile_rect,
@@ -571,32 +585,36 @@ pub struct WeatherLayout {
     pub hero_rect: RectF,
     pub unit_btn: RectF,
     pub refresh_btn: RectF,
+    pub sep1_y: f32,
     pub hourly: [RectF; 6],
+    pub sep2_y: f32,
     pub daily: [RectF; 5],
 }
 
 impl WeatherLayout {
     pub fn for_pill(pill: RectF) -> Self {
-        let pad_x = 16.0;
+        let pad_x = 18.0;
         let inner_w = pill.w - pad_x * 2.0;
-        let hero_rect = RectF::new(pill.x + pad_x, pill.y + 48.0, inner_w, 68.0);
-        let refresh_btn = RectF::new(hero_rect.right() - 10.0 - 28.0, hero_rect.y + 10.0, 28.0, 26.0);
-        let unit_btn = RectF::new(refresh_btn.x - 6.0 - 40.0, hero_rect.y + 10.0, 40.0, 26.0);
+        let hero_rect = RectF::new(pill.x + pad_x, pill.y + 44.0, inner_w, 52.0);
+        let refresh_btn = RectF::new(hero_rect.right() - 26.0, hero_rect.y + 12.0, 26.0, 24.0);
+        let unit_btn = RectF::new(refresh_btn.x - 6.0 - 38.0, hero_rect.y + 12.0, 38.0, 24.0);
 
-        let h_gap = 6.0;
+        let sep1_y = pill.y + 99.0;
+        let h_gap = 4.0;
         let h_w = (inner_w - h_gap * 5.0) / 6.0;
-        let h_y = pill.y + 124.0;
-        let h_h = 54.0;
-        let mut hourly = [RectF::new(0.0, 0.0, 0.0, 0.0); 6];
+        let h_y = pill.y + 104.0;
+        let h_h = 40.0;
+        let mut hourly = [RectF::empty(); 6];
         for (i, slot) in hourly.iter_mut().enumerate() {
             *slot = RectF::new(pill.x + pad_x + i as f32 * (h_w + h_gap), h_y, h_w, h_h);
         }
 
-        let d_gap = 6.0;
+        let sep2_y = pill.y + 148.0;
+        let d_gap = 4.0;
         let d_w = (inner_w - d_gap * 4.0) / 5.0;
-        let d_y = pill.y + 186.0;
-        let d_h = 48.0;
-        let mut daily = [RectF::new(0.0, 0.0, 0.0, 0.0); 5];
+        let d_y = pill.y + 153.0;
+        let d_h = 34.0;
+        let mut daily = [RectF::empty(); 5];
         for (i, slot) in daily.iter_mut().enumerate() {
             *slot = RectF::new(pill.x + pad_x + i as f32 * (d_w + d_gap), d_y, d_w, d_h);
         }
@@ -605,23 +623,24 @@ impl WeatherLayout {
             hero_rect,
             unit_btn,
             refresh_btn,
+            sep1_y,
             hourly,
+            sep2_y,
             daily,
         }
     }
 }
 
-/// Returns which action was clicked inside the expanded Home tab (legacy helper).
 pub fn hit_test_expanded(pill: RectF, has_media: bool, px: f32, py: f32) -> Option<ExpandedAction> {
-    hit_test_expanded_hub(pill, HubTab::Home, has_media, 0, 0, px, py)
+    hit_test_expanded_hub(pill, HubTab::Home, has_media, false, 0, 0, px, py)
 }
 
-/// Returns which action was clicked anywhere inside the 4-tab expanded hub.
 #[allow(clippy::too_many_arguments)]
 pub fn hit_test_expanded_hub(
     pill: RectF,
     tab: HubTab,
     has_media: bool,
+    has_recent_clip: bool,
     clip_visible_count: usize,
     shelf_visible_count: usize,
     px: f32,
@@ -629,51 +648,100 @@ pub fn hit_test_expanded_hub(
 ) -> Option<ExpandedAction> {
     let header = ExpandedHeaderLayout::for_pill(pill);
     for (id, r) in header.tabs {
-        if rounded_rect_contains(r, 10.0, px, py) {
+        if r.contains(px, py) {
             return Some(ExpandedAction::SelectTab(id));
         }
+    }
+    if rounded_rect_contains(header.gamebar_btn, 13.0, px, py) {
+        return Some(ExpandedAction::OpenGameBar);
+    }
+    if rounded_rect_contains(header.orb_btn, 13.0, px, py) {
+        return Some(ExpandedAction::EnterOrb);
+    }
+    if rounded_rect_contains(header.settings_btn, 13.0, px, py) {
+        return Some(ExpandedAction::OpenSettings);
     }
 
     match tab {
         HubTab::Home => {
             let btns = ExpandedButtons::for_pill(pill);
             if has_media {
-                if rounded_rect_contains(btns.media_prev, 15.0, px, py) {
+                if rounded_rect_contains(btns.cover_rect, 12.0, px, py) {
+                    return Some(ExpandedAction::MediaFocusApp);
+                }
+                if btns.seek_bar.contains(px, py) {
+                    let ratio = ((px - btns.seek_bar.x) / btns.seek_bar.w.max(1.0)).clamp(0.0, 1.0);
+                    return Some(ExpandedAction::MediaSeek((ratio * 1000.0).round() as u16));
+                }
+                if rounded_rect_contains(btns.media_prev, 13.0, px, py) {
                     return Some(ExpandedAction::MediaPrev);
                 }
-                if rounded_rect_contains(btns.media_play, 15.0, px, py) {
+                if rounded_rect_contains(btns.media_play, 16.0, px, py) {
                     return Some(ExpandedAction::MediaPlayPause);
                 }
-                if rounded_rect_contains(btns.media_next, 15.0, px, py) {
+                if rounded_rect_contains(btns.media_next, 13.0, px, py) {
                     return Some(ExpandedAction::MediaNext);
                 }
-            }
-            for (id, r) in btns.theme_chips {
-                if rounded_rect_contains(r, 10.0, px, py) {
-                    return Some(ExpandedAction::SetTheme(id));
+                if btns.weather_box.contains(px, py) {
+                    return Some(ExpandedAction::HomeWeatherClick);
                 }
-            }
-            if rounded_rect_contains(btns.orb_btn, 10.0, px, py) {
-                return Some(ExpandedAction::EnterOrb);
-            }
-            if rounded_rect_contains(btns.toast_btn, 10.0, px, py) {
-                return Some(ExpandedAction::DemoToast);
-            }
-            if rounded_rect_contains(btns.collapse_btn, 10.0, px, py) {
-                return Some(ExpandedAction::Collapse);
+                if rounded_rect_contains(btns.right_pill_top, 14.0, px, py) {
+                    return Some(ExpandedAction::HomeOpenShelf);
+                }
+                if has_recent_clip {
+                    if rounded_rect_contains(btns.clip_close_btn, 9.0, px, py) {
+                        return Some(ExpandedAction::HomeDismissRecentClip);
+                    }
+                    if rounded_rect_contains(btns.clip_shelf_btn, 7.0, px, py) {
+                        return Some(ExpandedAction::HomeRecentClipToShelf);
+                    }
+                    if rounded_rect_contains(btns.right_pill_bottom, 13.0, px, py) {
+                        return Some(ExpandedAction::HomeCopyRecentClip);
+                    }
+                } else if rounded_rect_contains(btns.right_pill_bottom, 13.0, px, py) {
+                    return Some(ExpandedAction::HomeOpenClipboard);
+                }
+            } else {
+                if btns.weather_box.contains(px, py) {
+                    return Some(ExpandedAction::HomeWeatherClick);
+                }
+                if rounded_rect_contains(btns.right_pill_top, 14.0, px, py) {
+                    return Some(ExpandedAction::OpenGameBar);
+                }
+                if rounded_rect_contains(btns.right_pill_bottom, 13.0, px, py) {
+                    return Some(ExpandedAction::HomeOpenClipboard);
+                }
+                // Idle recent clip bar sits at left bottom under clock
+                let idle_clip = RectF::new(
+                    pill.x + 18.0,
+                    pill.bottom() - 48.0,
+                    btns.divider_x - 16.0 - (pill.x + 18.0),
+                    26.0,
+                );
+                if has_recent_clip && rounded_rect_contains(idle_clip, 13.0, px, py) {
+                    let close_r = RectF::new(idle_clip.right() - 22.0, idle_clip.y + 4.0, 18.0, 18.0);
+                    let shelf_r = RectF::new(close_r.x - 36.0, idle_clip.y + 4.0, 34.0, 18.0);
+                    if rounded_rect_contains(close_r, 9.0, px, py) {
+                        return Some(ExpandedAction::HomeDismissRecentClip);
+                    }
+                    if rounded_rect_contains(shelf_r, 7.0, px, py) {
+                        return Some(ExpandedAction::HomeRecentClipToShelf);
+                    }
+                    return Some(ExpandedAction::HomeCopyRecentClip);
+                }
             }
         }
         HubTab::Clipboard => {
             let layout = ClipboardLayout::for_pill(pill);
             for (filter, r) in layout.filters {
-                if rounded_rect_contains(r, 8.0, px, py) {
+                if r.contains(px, py) {
                     return Some(ExpandedAction::ClipSetFilter(filter));
                 }
             }
-            if rounded_rect_contains(layout.incognito_btn, 8.0, px, py) {
+            if rounded_rect_contains(layout.incognito_btn, 10.0, px, py) {
                 return Some(ExpandedAction::ClipToggleIncognito);
             }
-            if rounded_rect_contains(layout.clear_btn, 8.0, px, py) {
+            if rounded_rect_contains(layout.clear_btn, 10.0, px, py) {
                 return Some(ExpandedAction::ClipClearUnpinned);
             }
             for (i, rr) in layout
@@ -691,17 +759,17 @@ pub fn hit_test_expanded_hub(
                 if rounded_rect_contains(rr.pin_btn, 6.0, px, py) {
                     return Some(ExpandedAction::ClipTogglePin(i));
                 }
-                if rounded_rect_contains(rr.row_rect, 9.0, px, py) {
+                if rr.row_rect.contains(px, py) {
                     return Some(ExpandedAction::ClipCopy(i));
                 }
             }
         }
         HubTab::Shelf => {
             let layout = ShelfLayout::for_pill(pill);
-            if rounded_rect_contains(layout.paste_btn, 8.0, px, py) {
+            if rounded_rect_contains(layout.paste_btn, 10.0, px, py) {
                 return Some(ExpandedAction::ShelfPaste);
             }
-            if rounded_rect_contains(layout.clear_btn, 8.0, px, py) {
+            if rounded_rect_contains(layout.clear_btn, 10.0, px, py) {
                 return Some(ExpandedAction::ShelfClearAll);
             }
             for (i, tr) in layout
@@ -720,10 +788,10 @@ pub fn hit_test_expanded_hub(
         }
         HubTab::Weather => {
             let layout = WeatherLayout::for_pill(pill);
-            if rounded_rect_contains(layout.unit_btn, 8.0, px, py) {
+            if rounded_rect_contains(layout.unit_btn, 10.0, px, py) {
                 return Some(ExpandedAction::WeatherToggleUnit);
             }
-            if rounded_rect_contains(layout.refresh_btn, 8.0, px, py) {
+            if rounded_rect_contains(layout.refresh_btn, 10.0, px, py) {
                 return Some(ExpandedAction::WeatherRefresh);
             }
         }

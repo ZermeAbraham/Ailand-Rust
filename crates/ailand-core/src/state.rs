@@ -5,7 +5,7 @@ use crate::layout::{
     RectF, StageMode, COMPACT_MEDIA_H, COMPACT_MEDIA_MAX_W, COMPACT_MEDIA_MIN_W, COMPACT_MEDIA_W,
     SHADOW_MARGIN,
 };
-use crate::media::MediaSnapshot;
+use crate::media::{resolve_compact_lyric_text, MediaSnapshot};
 use crate::motion::{
     Spring1D, SpringParams, SpringRect, SPRING_COLLAPSE, SPRING_EXPAND, SPRING_HOVER,
     SPRING_HOVER_POP, SPRING_LYRIC_GLIDE, SPRING_ORB, SPRING_TOAST,
@@ -14,6 +14,7 @@ use crate::productivity::{
     ClipboardFilter, ClipboardItem, ShelfItem, TempUnit, WeatherSnapshot, CLIPBOARD_VISIBLE_ROWS,
     SHELF_VISIBLE_TILES,
 };
+use crate::settings::AppSettings;
 use crate::theme::{theme_spec, ColorRgba, ThemeId};
 
 /// Visual state of the Dynamic Island.
@@ -94,6 +95,10 @@ pub struct IslandModel {
     pub drag_pos_dip: Option<(f32, f32)>,
     pub drop_burst_progress: f32,
     pub drop_burst_origin_dip: Option<(f32, f32)>,
+    pub settings: AppSettings,
+    pub recent_clip: Option<ClipboardItem>,
+    pub oled_shift_dip: (f32, f32),
+    pub in_game_hidden: bool,
     active_spring: SpringParams,
 }
 
@@ -155,6 +160,10 @@ impl IslandModel {
             drag_pos_dip: None,
             drop_burst_progress: 0.0,
             drop_burst_origin_dip: None,
+            settings: AppSettings::default(),
+            recent_clip: None,
+            oled_shift_dip: (0.0, 0.0),
+            in_game_hidden: false,
             active_spring: SPRING_COLLAPSE,
         }
     }
@@ -206,23 +215,17 @@ impl IslandModel {
         theme_spec(self.theme).accent
     }
 
-    /// Active `(top_line, sub_line)` rendered inside the compact media pill.
-    pub fn active_compact_display_lines(&self) -> Option<(&str, &str)> {
+    /// Single-line Nusa-style compact media label (lyric ONLY when playing with synced lyrics).
+    pub fn active_compact_lyric_line(&self) -> Option<String> {
         if !self.media.has_media {
             return None;
         }
         let pos_ms = self.effective_position_ms();
-        if self.media.is_playing {
-            if let Some(lyric) = self.media.active_lyric(pos_ms) {
-                return Some((lyric, self.media.title.as_str()));
-            }
-        }
-        let sub = if !self.media.artist.is_empty() {
-            self.media.artist.as_str()
-        } else {
-            "Reproduciendo"
-        };
-        Some((self.media.title.as_str(), sub))
+        Some(resolve_compact_lyric_text(
+            &self.media,
+            pos_ms,
+            self.settings.show_lyrics,
+        ))
     }
 
     /// Smoothly updates the compact media pill width to fit the current lyric verse.
@@ -497,14 +500,7 @@ impl IslandModel {
                     self.hovered_action = None;
                 }
             }
-            ExpandedAction::SetTheme(theme) => self.theme = theme,
             ExpandedAction::EnterOrb => self.transition_to(IslandState::Orb),
-            ExpandedAction::DemoToast => self.trigger_toast(
-                "Ailand Native • Rust",
-                "Live Glass + SMTC nativo activo",
-                3.0,
-            ),
-            ExpandedAction::Collapse => self.transition_to(IslandState::Compact),
             _ => {}
         }
     }
@@ -592,7 +588,7 @@ mod tests {
             compute_stage_bounds(IslandState::Expanded, true, screen, 1.0, 0.0);
         assert!(cw < ew);
         assert!(ch < eh);
-        assert_eq!(cw as f32, COMPACT_W + HOVER_POP_W + SHADOW_MARGIN * 2.0);
+        assert_eq!(cw as f32, COMPACT_W + 76.0 + HOVER_POP_W + SHADOW_MARGIN * 2.0);
         assert_eq!(ch as f32, COMPACT_H + HOVER_POP_H + SHADOW_MARGIN * 2.0);
         assert_eq!(
             ew as f32,
@@ -693,7 +689,7 @@ mod tests {
         assert_eq!(compute_compact_media_width(0.0), COMPACT_MEDIA_MIN_W);
         assert_eq!(compute_compact_media_width(40.0), COMPACT_MEDIA_MIN_W);
         let mid = compute_compact_media_width(221.0);
-        assert_eq!(mid, 324.0); // 221 + 100 = 321 -> ceil to 4px bucket = 324
+        assert_eq!(mid, 284.0); // 221 + 62 = 283 -> ceil to 4px bucket = 284
         assert_eq!(compute_compact_media_width(900.0), COMPACT_MEDIA_MAX_W);
     }
 

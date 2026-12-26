@@ -1,5 +1,6 @@
 //! Win32 island host window, explicit StageMode management, SMTC media,
-//! clipboard monitor (`WM_CLIPBOARDUPDATE`), OLE Drag & Drop, and lazy Weather.
+//! clipboard monitor (`WM_CLIPBOARDUPDATE`), OLE Drag & Drop, lazy Weather,
+//! Settings window, lightweight 2-tab Game Bar, GameTracker, XInput hotplug, and OLED Care.
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -10,45 +11,62 @@ use std::time::Instant;
 use ailand_core::{
     build_aura_wash, compute_compact_media_width, compute_stage_bounds_for_mode,
     extract_aura_palette, extract_dominant_color, hit_test_expanded_hub, parse_lrc,
-    rounded_rect_contains, stage_size_for_mode, ClipboardItem, ClipboardItemKind,
-    ExpandedAction, HubTab, IslandModel, IslandState, MediaArtwork, MediaCommand, MediaSnapshot,
-    ScreenRect, ShelfItem, ShelfKind, ShelfLayout, StageMode, ThemeId, WeatherDay, WeatherHour,
-    WeatherSnapshot, CLIPBOARD_VISIBLE_ROWS, SHELF_VISIBLE_TILES,
+    rounded_rect_contains, stage_size_for_mode, AppSettings, ClipboardItem, ClipboardItemKind,
+    DisplayAudioProfile, ExpandedAction, ExpandedHeaderLayout, GameBarTab, HubTab, IslandModel,
+    IslandState, MediaArtwork, MediaCommand, MediaSnapshot, ScreenRect, ShelfItem, ShelfKind,
+    ShelfLayout, StageMode, ThemeId, WeatherDay, WeatherHour, WeatherSnapshot,
+    CLIPBOARD_VISIBLE_ROWS, SHELF_VISIBLE_TILES,
+};
+use ailand_gaming::{
+    apply_profile, capture_current_profile, load_profiles, save_profiles, toggle_monitor_hdr,
+    GameTracker, GamepadInput,
 };
 use ailand_media::MediaService;
 use ailand_productivity::{ClipboardService, ShelfPasteData, ShelfService, WeatherService};
-use ailand_render::{RenderBackend, RenderEngine};
-use ailand_storage::Storage;
+use ailand_render::{RenderBackend, RenderEngine, SettingsAction};
+use ailand_storage::{unix_now_sec, Storage};
 use windows::core::{w, BOOL, Result};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_HOSTBACKDROPBRUSH};
 use windows::Win32::System::DataExchange::{AddClipboardFormatListener, RemoveClipboardFormatListener};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+    RegisterHotKey, TrackMouseEvent, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL,
+    MOD_SHIFT, TME_LEAVE, TRACKMOUSEEVENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-    GetWindowLongPtrW, KillTimer, LoadCursorW, PostQuitMessage, RegisterClassExW, SetCursor,
-    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, CS_DBLCLKS,
+    GetWindowLongPtrW, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassExW,
+    SetCursor, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, CS_DBLCLKS,
     CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HMENU, HTCLIENT, HWND_TOPMOST, IDC_ARROW, IDC_HAND, MSG,
-    SWP_NOACTIVATE, SWP_NOZORDER, SW_SHOWNOACTIVATE, WM_APP, WM_COMMAND, WM_DESTROY,
+    SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, WM_APP, WM_COMMAND, WM_DESTROY,
     WM_DPICHANGED, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
     WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE,
     WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
-use crate::dnd::{register_drop_target, revoke_drop_target, start_shelf_drag_out, DropEvent, OleGuard};
+use crate::dnd::{
+    register_drop_target, revoke_drop_target, start_shelf_drag_out, DropEvent, OleGuard,
+};
+use crate::gamebar_win::{GameBarEvent, GameBarWindow};
 use crate::monitor::{enable_per_monitor_dpi, primary_monitor_metrics};
+use crate::settings_win::{SettingsEvent, SettingsWindow};
 use crate::telemetry::{local_time_hhmm, sample_memory};
 use crate::tray::{
-    show_context_menu, TrayIcon, CMD_DEMO_TOAST, CMD_MODE_ORB, CMD_QUIT, CMD_THEME_AURA,
-    CMD_THEME_GLASS, CMD_THEME_OLED, CMD_TOGGLE_EXPAND, WM_APP_TRAY,
+    show_context_menu, TrayIcon, CMD_MODE_ORB, CMD_OPEN_GAMEBAR, CMD_OPEN_SETTINGS, CMD_QUIT,
+    CMD_THEME_AURA, CMD_THEME_GLASS, CMD_THEME_OLED, CMD_TOGGLE_EXPAND, CMD_TOGGLE_HDR,
+    WM_APP_TRAY,
 };
 
 const WM_APP_MEDIA: u32 = WM_APP + 2;
 const WM_APP_WEATHER: u32 = WM_APP + 3;
 const WM_APP_DND: u32 = WM_APP + 4;
+const WM_APP_SETTINGS: u32 = WM_APP + 5;
+const WM_APP_GAMEBAR: u32 = WM_APP + 6;
+const WM_APP_GAME_STATE: u32 = WM_APP + 7;
+const WM_APP_ASYNC_TOAST: u32 = WM_APP + 8;
+const WM_DEVICECHANGE_MSG: u32 = 0x0219;
+const WM_HOTKEY_MSG: u32 = 0x0312;
 const WM_CLIPBOARDUPDATE_MSG: u32 = 0x031D;
 const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
 
@@ -59,6 +77,12 @@ const TIMER_LEAVE_CLOSE: usize = 4;
 const TIMER_MEDIA_UI: usize = 5;
 const TIMER_CLIP_DEBOUNCE: usize = 6;
 const TIMER_DRAG_OPEN: usize = 7;
+const TIMER_OLED_SHIFT: usize = 8;
+const TIMER_GP_COMBO: usize = 9;
+
+const HK_GAMEBAR: i32 = 1; // Ctrl+Alt+G
+const HK_ORB: i32 = 2; // Ctrl+Alt+S
+const HK_HDR: i32 = 3; // Ctrl+Alt+Shift+H
 
 const ANIM_INTERVAL_MS: u32 = 8;
 const HOVER_OPEN_DELAY_MS: u32 = 260;
@@ -66,9 +90,29 @@ const LEAVE_CLOSE_DELAY_MS: u32 = 220;
 const MEDIA_UI_INTERVAL_MS: u32 = 33; // ~30 Hz only while audio is actively playing.
 const CLIP_DEBOUNCE_MS: u32 = 65;
 const DRAG_OPEN_DELAY_MS: u32 = 120;
+const OLED_SHIFT_INTERVAL_MS: u32 = 180_000;
+const GP_COMBO_INTERVAL_MS: u32 = 160;
+const WHEEL_TAB_DEBOUNCE_MS: u128 = 85;
+
+const OLED_SHIFT_PATTERN: [(f32, f32); 5] = [
+    (0.0, 0.0),
+    (1.2, 0.6),
+    (0.6, 1.4),
+    (-1.2, 0.8),
+    (-0.8, -1.0),
+];
+
+enum AsyncToast {
+    Show {
+        title: String,
+        body: String,
+        tv_state: Option<bool>,
+    },
+}
 
 struct AppState {
     hwnd: HWND,
+    backend: RenderBackend,
     model: IslandModel,
     render: RenderEngine,
     media_service: Option<MediaService>,
@@ -81,6 +125,7 @@ struct AppState {
     drag_candidate: Option<(usize, f32, f32)>,
     drag_started: bool,
     demo_mode: bool,
+    demo_games: bool,
     clip_listener_added: bool,
     drop_target_added: bool,
     screen: ScreenRect,
@@ -93,10 +138,26 @@ struct AppState {
     leave_close_armed: bool,
     clip_debounce_armed: bool,
     drag_open_armed: bool,
+    oled_timer_active: bool,
+    oled_shift_idx: usize,
+    gp_combo_armed: bool,
     tracking_leave: bool,
     last_tick: Instant,
     last_media_tick: Instant,
+    last_wheel: Instant,
     x_offset_dip: f32,
+    // Hito 2 + lazy windows (0 MB when closed)
+    settings_win: Option<SettingsWindow>,
+    settings_rx: Option<Receiver<SettingsEvent>>,
+    gamebar_win: Option<GameBarWindow>,
+    gamebar_rx: Option<Receiver<GameBarEvent>>,
+    async_rx: Receiver<AsyncToast>,
+    async_tx: mpsc::Sender<AsyncToast>,
+    game_tracker: Option<GameTracker>,
+    gamepad: Option<GamepadInput>,
+    profiles: Vec<DisplayAudioProfile>,
+    tv_mode_active: bool,
+    hotkeys_registered: bool,
 }
 
 impl AppState {
@@ -113,6 +174,7 @@ impl AppState {
     ) -> Result<Self> {
         let mut model = IslandModel::new();
         model.theme = start_theme;
+        model.settings.theme = start_theme;
         model.active_tab = start_tab;
         let initial_mode = if start_expanded {
             model.snap_to_state(IslandState::Expanded);
@@ -138,8 +200,10 @@ impl AppState {
         )?;
         model.backdrop_mode = render.backdrop_mode();
 
+        let (async_tx, async_rx) = mpsc::channel();
         let mut app = Self {
             hwnd,
+            backend,
             model,
             render,
             media_service: None,
@@ -152,6 +216,7 @@ impl AppState {
             drag_candidate: None,
             drag_started: false,
             demo_mode: false,
+            demo_games: false,
             clip_listener_added: false,
             drop_target_added: false,
             screen,
@@ -164,10 +229,25 @@ impl AppState {
             leave_close_armed: false,
             clip_debounce_armed: false,
             drag_open_armed: false,
+            oled_timer_active: false,
+            oled_shift_idx: 0,
+            gp_combo_armed: false,
             tracking_leave: false,
             last_tick: Instant::now(),
             last_media_tick: Instant::now(),
+            last_wheel: Instant::now(),
             x_offset_dip: 0.0,
+            settings_win: None,
+            settings_rx: None,
+            gamebar_win: None,
+            gamebar_rx: None,
+            async_rx,
+            async_tx,
+            game_tracker: None,
+            gamepad: None,
+            profiles: Vec::new(),
+            tv_mode_active: false,
+            hotkeys_registered: false,
         };
         app.force_stage_geometry(initial_mode);
         app.refresh_telemetry();
@@ -180,6 +260,58 @@ impl AppState {
             self.storage = Storage::open_default().map(Arc::new);
         }
         self.storage.clone()
+    }
+
+    fn load_persisted_state(&mut self, theme_override: Option<ThemeId>) {
+        if let Some(db) = self.ensure_storage() {
+            if let Some(raw) = db.get_setting("app_settings") {
+                if let Some(parsed) = AppSettings::from_json(&raw) {
+                    self.model.settings = parsed;
+                }
+            }
+            self.profiles = load_profiles(&db);
+        }
+        if let Some(t) = theme_override {
+            self.model.settings.theme = t;
+        }
+        self.model.theme = self.model.settings.theme;
+        self.sync_oled_timer();
+    }
+
+    fn persist_settings(&mut self) {
+        if self.demo_mode {
+            return;
+        }
+        let encoded = self.model.settings.to_json();
+        if let Some(db) = self.ensure_storage() {
+            db.set_setting("app_settings", &encoded);
+        }
+    }
+
+    fn register_hotkeys(&mut self) {
+        if self.hotkeys_registered {
+            return;
+        }
+        let ca = MOD_CONTROL | MOD_ALT;
+        let cas: HOT_KEY_MODIFIERS = MOD_CONTROL | MOD_ALT | MOD_SHIFT;
+        unsafe {
+            let _ = RegisterHotKey(Some(self.hwnd), HK_GAMEBAR, ca, b'G' as u32);
+            let _ = RegisterHotKey(Some(self.hwnd), HK_ORB, ca, b'S' as u32);
+            let _ = RegisterHotKey(Some(self.hwnd), HK_HDR, cas, b'H' as u32);
+        }
+        self.hotkeys_registered = true;
+    }
+
+    fn unregister_hotkeys(&mut self) {
+        if !self.hotkeys_registered {
+            return;
+        }
+        unsafe {
+            let _ = UnregisterHotKey(Some(self.hwnd), HK_GAMEBAR);
+            let _ = UnregisterHotKey(Some(self.hwnd), HK_ORB);
+            let _ = UnregisterHotKey(Some(self.hwnd), HK_HDR);
+        }
+        self.hotkeys_registered = false;
     }
 
     fn start_media_service(&mut self) {
@@ -223,6 +355,73 @@ impl AppState {
             revoke_drop_target(self.hwnd);
             self.dnd_rx = None;
             self.drop_target_added = false;
+        }
+    }
+
+    fn start_gaming_monitors(&mut self) {
+        if self.game_tracker.is_none() && self.model.settings.mod_gaming {
+            self.game_tracker = GameTracker::start(self.hwnd.0 as isize, WM_APP_GAME_STATE);
+        }
+        self.refresh_gamepad_presence();
+    }
+
+    fn stop_gaming_monitors(&mut self) {
+        self.game_tracker = None;
+        if self.gp_combo_armed {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), TIMER_GP_COMBO);
+            }
+            self.gp_combo_armed = false;
+        }
+        self.gamepad = None;
+    }
+
+    fn refresh_gamepad_presence(&mut self) {
+        if !self.model.settings.mod_gaming {
+            if self.gp_combo_armed {
+                unsafe {
+                    let _ = KillTimer(Some(self.hwnd), TIMER_GP_COMBO);
+                }
+                self.gp_combo_armed = false;
+            }
+            self.gamepad = None;
+            return;
+        }
+        if self.gamepad.is_none() {
+            self.gamepad = GamepadInput::try_load();
+        }
+        let connected = self
+            .gamepad
+            .as_ref()
+            .is_some_and(GamepadInput::has_any_connected);
+        if connected && !self.gp_combo_armed {
+            unsafe {
+                let _ = SetTimer(Some(self.hwnd), TIMER_GP_COMBO, GP_COMBO_INTERVAL_MS, None);
+            }
+            self.gp_combo_armed = true;
+        } else if !connected && self.gp_combo_armed {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), TIMER_GP_COMBO);
+            }
+            self.gp_combo_armed = false;
+        }
+    }
+
+    fn sync_oled_timer(&mut self) {
+        let want = self.model.theme == ThemeId::OledPure
+            && self.model.settings.oled_care
+            && !self.model.in_game_hidden;
+        if want && !self.oled_timer_active {
+            unsafe {
+                let _ = SetTimer(Some(self.hwnd), TIMER_OLED_SHIFT, OLED_SHIFT_INTERVAL_MS, None);
+            }
+            self.oled_timer_active = true;
+        } else if !want && self.oled_timer_active {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), TIMER_OLED_SHIFT);
+            }
+            self.oled_timer_active = false;
+            self.model.oled_shift_dip = (0.0, 0.0);
         }
     }
 
@@ -290,6 +489,15 @@ impl AppState {
         self.model.backdrop_mode = self.render.backdrop_mode();
     }
 
+    fn trim_idle_resources(&mut self) {
+        self.render.trim_idle();
+        if let Some(db) = self.storage.take() {
+            db.shrink_memory();
+            // Drop cached Arc when no longer needed so SQLite releases idle buffers.
+            drop(db);
+        }
+    }
+
     fn schedule_minute_timer(&self) {
         let (_text, ms) = local_time_hhmm();
         unsafe {
@@ -313,7 +521,7 @@ impl AppState {
     }
 
     fn arm_hover_open(&mut self) {
-        if !self.hover_open_armed {
+        if self.model.settings.hover_to_open && !self.hover_open_armed {
             unsafe {
                 let _ = SetTimer(Some(self.hwnd), TIMER_HOVER_OPEN, HOVER_OPEN_DELAY_MS, None);
             }
@@ -322,7 +530,11 @@ impl AppState {
     }
 
     fn arm_leave_close(&mut self) {
-        if !self.leave_close_armed && !self.outgoing_drag.load(Ordering::Relaxed) && !self.model.drag_active {
+        if self.model.settings.auto_close_on_leave
+            && !self.leave_close_armed
+            && !self.outgoing_drag.load(Ordering::Relaxed)
+            && !self.model.drag_active
+        {
             unsafe {
                 let _ = SetTimer(Some(self.hwnd), TIMER_LEAVE_CLOSE, LEAVE_CLOSE_DELAY_MS, None);
             }
@@ -331,7 +543,7 @@ impl AppState {
     }
 
     fn sync_anim_timer(&mut self) {
-        let want = self.model.needs_animation_timer();
+        let want = !self.model.in_game_hidden && self.model.needs_animation_timer();
         if want && !self.anim_timer_active {
             self.last_tick = Instant::now();
             unsafe {
@@ -347,7 +559,9 @@ impl AppState {
     }
 
     fn sync_media_timer(&mut self) {
-        let want = self.model.media.has_media && self.model.media.is_playing;
+        let want = !self.model.in_game_hidden
+            && self.model.media.has_media
+            && self.model.media.is_playing;
         if want && !self.media_timer_active {
             self.last_media_tick = Instant::now();
             unsafe {
@@ -408,16 +622,15 @@ impl AppState {
     }
 
     fn sync_compact_media_width(&mut self) {
-        let Some((top, sub)) = self.model.active_compact_display_lines() else {
+        let Some(line) = self.model.active_compact_lyric_line() else {
             return;
         };
-        let cache_key = format!("{top}\n{sub}");
-        if cache_key == self.model.last_compact_text {
+        if line == self.model.last_compact_text {
             return;
         }
-        let measured = self.render.measure_compact_text_width(top, sub);
+        let measured = self.render.measure_compact_lyric_width(&line);
         let target_w = compute_compact_media_width(measured);
-        self.model.last_compact_text = cache_key;
+        self.model.last_compact_text = line;
         self.model.set_compact_media_width(target_w);
         self.sync_anim_timer();
     }
@@ -436,16 +649,18 @@ impl AppState {
         self.sync_compact_media_width();
         self.sync_media_timer();
         self.sync_anim_timer();
-        self.render.trim_idle();
-        self.refresh_telemetry();
-        let _ = self.render.render(&self.model, false);
+        if !self.model.in_game_hidden {
+            self.render.trim_idle();
+            self.refresh_telemetry();
+            let _ = self.render.render(&self.model, false);
+        }
     }
 
     fn on_media_ui_tick(&mut self) {
         let now = Instant::now();
         let dt = now.duration_since(self.last_media_tick).as_secs_f32();
         self.last_media_tick = now;
-        if !self.model.media.is_playing {
+        if !self.model.media.is_playing || self.model.in_game_hidden {
             self.model.update_audio_aura(dt);
             self.sync_media_timer();
             return;
@@ -460,16 +675,18 @@ impl AppState {
     }
 
     fn on_clipboard_captured(&mut self) {
-        if self.demo_mode || self.clipboard.is_incognito() {
+        if self.demo_mode || !self.model.settings.mod_clipboard || self.clipboard.is_incognito() {
             return;
         }
         if let Some(db) = self.ensure_storage() {
-            if self.clipboard.capture_from_os_clipboard(self.hwnd, &db).is_some()
-                && self.model.state == IslandState::Expanded
-                && self.model.active_tab == HubTab::Clipboard
-            {
-                self.reload_clipboard_list();
-                let _ = self.render.render(&self.model, false);
+            if let Some(item) = self.clipboard.capture_from_os_clipboard(self.hwnd, &db) {
+                self.model.recent_clip = Some(item);
+                if self.model.state == IslandState::Expanded && !self.model.in_game_hidden {
+                    if self.model.active_tab == HubTab::Clipboard {
+                        self.reload_clipboard_list();
+                    }
+                    let _ = self.render.render(&self.model, false);
+                }
             }
         }
     }
@@ -479,9 +696,43 @@ impl AppState {
         self.model.weather = snap;
         self.model.weather_loading = loading;
         self.model.weather_error = err;
-        if self.model.state == IslandState::Expanded {
+        if self.model.state == IslandState::Expanded && !self.model.in_game_hidden {
             let _ = self.render.render(&self.model, false);
         }
+    }
+
+    fn on_game_state_changed(&mut self) {
+        if !self.model.settings.game_mode_hide_island {
+            if self.model.in_game_hidden {
+                self.restore_island_from_game();
+            }
+            return;
+        }
+        let active_game = self.game_tracker.as_ref().and_then(GameTracker::current_game);
+        if active_game.is_some() && !self.model.in_game_hidden {
+            self.model.in_game_hidden = true;
+            self.cancel_hover_timers();
+            self.sync_anim_timer();
+            self.sync_media_timer();
+            self.sync_oled_timer();
+            unsafe {
+                let _ = ShowWindow(self.hwnd, SW_HIDE);
+            }
+            self.trim_idle_resources();
+        } else if active_game.is_none() && self.model.in_game_hidden {
+            self.restore_island_from_game();
+        }
+    }
+
+    fn restore_island_from_game(&mut self) {
+        self.model.in_game_hidden = false;
+        self.sync_oled_timer();
+        self.sync_media_timer();
+        self.sync_anim_timer();
+        unsafe {
+            let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+        }
+        let _ = self.render.render(&self.model, true);
     }
 
     fn on_dnd_events(&mut self) {
@@ -516,12 +767,7 @@ impl AppState {
                     dirty = true;
                 }
                 DropEvent::Leave => {
-                    if self.drag_open_armed {
-                        unsafe {
-                            let _ = KillTimer(Some(self.hwnd), TIMER_DRAG_OPEN);
-                        }
-                        self.drag_open_armed = false;
-                    }
+                    self.cancel_drag_open_timer();
                     self.model.drag_active = false;
                     self.model.drag_pos_dip = None;
                     dirty = true;
@@ -587,6 +833,9 @@ impl AppState {
     }
 
     fn transition_to(&mut self, next: IslandState) {
+        if self.model.in_game_hidden {
+            return;
+        }
         self.cancel_hover_timers();
         self.ensure_stage_mode(StageMode::FullStage);
         self.model.transition_to(next);
@@ -599,6 +848,9 @@ impl AppState {
     }
 
     fn trigger_toast(&mut self, title: &str, subtitle: &str, dur_sec: f32) {
+        if self.model.in_game_hidden {
+            return;
+        }
         self.cancel_hover_timers();
         self.ensure_stage_mode(StageMode::FullStage);
         self.model.trigger_toast(title, subtitle, dur_sec);
@@ -623,10 +875,7 @@ impl AppState {
             should_trim = true;
         }
         if should_trim {
-            self.render.trim_idle();
-            if let Some(ref db) = self.storage {
-                db.shrink_memory();
-            }
+            self.trim_idle_resources();
             self.refresh_telemetry();
         }
         let _ = self.render.render(&self.model, true);
@@ -639,12 +888,397 @@ impl AppState {
     fn on_minute_tick(&mut self) {
         let (text, ms) = local_time_hhmm();
         self.model.clock_text = text;
-        self.refresh_telemetry();
-        let _ = self.render.render(&self.model, false);
+        if !self.model.in_game_hidden {
+            self.refresh_telemetry();
+            let _ = self.render.render(&self.model, false);
+        }
         unsafe {
             let _ = SetTimer(Some(self.hwnd), TIMER_MINUTE, ms, None);
         }
     }
+
+    fn on_oled_shift_tick(&mut self) {
+        if self.model.theme != ThemeId::OledPure || !self.model.settings.oled_care {
+            self.sync_oled_timer();
+            return;
+        }
+        self.oled_shift_idx = (self.oled_shift_idx + 1) % OLED_SHIFT_PATTERN.len();
+        self.model.oled_shift_dip = OLED_SHIFT_PATTERN[self.oled_shift_idx];
+        if !self.model.in_game_hidden {
+            let _ = self.render.render(&self.model, false);
+        }
+    }
+
+    fn on_async_toast(&mut self) {
+        let items: Vec<AsyncToast> = self.async_rx.try_iter().collect();
+        for item in items {
+            let AsyncToast::Show {
+                title,
+                body,
+                tv_state,
+            } = item;
+            if let Some(tv_on) = tv_state {
+                self.tv_mode_active = tv_on;
+                if let Some(ref gb) = self.gamebar_win {
+                    gb.set_tv_mode(tv_on, body.clone());
+                }
+            }
+            if let Some(ref sw) = self.settings_win {
+                sw.update_state(
+                    self.model.settings.clone(),
+                    self.profiles.clone(),
+                    body.clone(),
+                );
+            }
+            self.trigger_toast(&title, &body, 2.4);
+        }
+    }
+
+    // ── Lazy Settings Window (0 MB when closed) ────────────────────────────
+
+    fn open_settings_window(&mut self) {
+        if let Some(ref sw) = self.settings_win {
+            sw.focus();
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        if let Ok(sw) = SettingsWindow::open(
+            self.hwnd,
+            WM_APP_SETTINGS,
+            tx,
+            self.screen,
+            self.dpi,
+            self.scale,
+            self.backend,
+            self.model.settings.clone(),
+            self.profiles.clone(),
+        ) {
+            self.settings_win = Some(sw);
+            self.settings_rx = Some(rx);
+        }
+    }
+
+    fn on_settings_events(&mut self) {
+        let events: Vec<SettingsEvent> = match self.settings_rx.as_ref() {
+            Some(rx) => rx.try_iter().collect(),
+            None => return,
+        };
+        for ev in events {
+            match ev {
+                SettingsEvent::Closed => {
+                    self.settings_win = None;
+                    self.settings_rx = None;
+                    self.trim_idle_resources();
+                }
+                SettingsEvent::Action(act) => self.handle_settings_action(act),
+            }
+        }
+    }
+
+    fn handle_settings_action(&mut self, act: SettingsAction) {
+        let mut status = String::new();
+        let mut persist = true;
+        match act {
+            SettingsAction::SetTheme(theme) => {
+                self.model.settings.theme = theme;
+                self.model.theme = theme;
+                self.sync_oled_timer();
+            }
+            SettingsAction::ToggleShowLyrics => {
+                self.model.settings.show_lyrics = !self.model.settings.show_lyrics;
+                self.model.last_compact_text.clear();
+                self.sync_compact_media_width();
+            }
+            SettingsAction::ToggleAudioWaves => {
+                self.model.settings.audio_reactive_waves = !self.model.settings.audio_reactive_waves;
+            }
+            SettingsAction::CycleAuraIntensity => {
+                self.model.settings.cycle_aura_intensity();
+            }
+            SettingsAction::ToggleHoverOpen => {
+                self.model.settings.hover_to_open = !self.model.settings.hover_to_open;
+            }
+            SettingsAction::ToggleAutoClose => {
+                self.model.settings.auto_close_on_leave = !self.model.settings.auto_close_on_leave;
+            }
+            SettingsAction::ToggleOledCare => {
+                self.model.settings.oled_care = !self.model.settings.oled_care;
+                self.sync_oled_timer();
+            }
+            SettingsAction::ToggleGameHide => {
+                self.model.settings.game_mode_hide_island = !self.model.settings.game_mode_hide_island;
+                if !self.model.settings.game_mode_hide_island && self.model.in_game_hidden {
+                    self.restore_island_from_game();
+                }
+            }
+            SettingsAction::ToggleHaptics => {
+                self.model.settings.gamepad_haptics = !self.model.settings.gamepad_haptics;
+            }
+            SettingsAction::CycleClipTexts => {
+                self.model.settings.clipboard_max_texts = match self.model.settings.clipboard_max_texts {
+                    0..=19 => 30,
+                    20..=44 => 60,
+                    45..=89 => 120,
+                    _ => 15,
+                };
+            }
+            SettingsAction::CycleClipImages => {
+                self.model.settings.clipboard_max_images = match self.model.settings.clipboard_max_images {
+                    0..=7 => 10,
+                    8..=14 => 20,
+                    15..=29 => 40,
+                    _ => 5,
+                };
+            }
+            SettingsAction::ToggleModClipboard => {
+                self.model.settings.mod_clipboard = !self.model.settings.mod_clipboard;
+            }
+            SettingsAction::ToggleModShelf => {
+                self.model.settings.mod_shelf = !self.model.settings.mod_shelf;
+            }
+            SettingsAction::ToggleModWeather => {
+                self.model.settings.mod_weather = !self.model.settings.mod_weather;
+            }
+            SettingsAction::ToggleModGaming => {
+                self.model.settings.mod_gaming = !self.model.settings.mod_gaming;
+                if self.model.settings.mod_gaming {
+                    self.start_gaming_monitors();
+                } else {
+                    self.stop_gaming_monitors();
+                }
+            }
+            SettingsAction::ToggleModOtp => {
+                self.model.settings.mod_otp = !self.model.settings.mod_otp;
+            }
+            SettingsAction::ToggleModDiscord => {
+                self.model.settings.mod_discord = !self.model.settings.mod_discord;
+            }
+            SettingsAction::ToggleHdrAll => {
+                persist = false;
+                self.spawn_hdr_toggle();
+                status = "Alternando HDR...".into();
+            }
+            SettingsAction::CaptureProfile => {
+                let n = self.profiles.len() + 1;
+                let id = format!("profile_{}", unix_now_sec());
+                let name = format!("Perfil {n}");
+                let prof = capture_current_profile(&id, &name);
+                self.profiles.push(prof);
+                if let Some(db) = self.ensure_storage() {
+                    save_profiles(&db, &self.profiles);
+                }
+                status = format!("Guardado «{name}»");
+            }
+            SettingsAction::ApplyProfile(idx) => {
+                persist = false;
+                if let Some(p) = self.profiles.get(idx).cloned() {
+                    let is_tv = !self.model.settings.tv_profile_id.is_empty()
+                        && p.id == self.model.settings.tv_profile_id;
+                    self.spawn_apply_profile(p, Some(is_tv));
+                    status = "Aplicando perfil...".into();
+                }
+            }
+            SettingsAction::SetTvProfile(idx) => {
+                if let Some(p) = self.profiles.get(idx) {
+                    self.model.settings.tv_profile_id = p.id.clone();
+                    status = format!("«{}» marcado como TV", p.name);
+                }
+            }
+            SettingsAction::SetDesktopProfile(idx) => {
+                if let Some(p) = self.profiles.get(idx) {
+                    self.model.settings.desktop_profile_id = p.id.clone();
+                    status = format!("«{}» marcado como Escritorio", p.name);
+                }
+            }
+            SettingsAction::DeleteProfile(idx) => {
+                if idx < self.profiles.len() {
+                    let removed = self.profiles.remove(idx);
+                    if self.model.settings.tv_profile_id == removed.id {
+                        self.model.settings.tv_profile_id.clear();
+                    }
+                    if self.model.settings.desktop_profile_id == removed.id {
+                        self.model.settings.desktop_profile_id.clear();
+                    }
+                    if let Some(db) = self.ensure_storage() {
+                        save_profiles(&db, &self.profiles);
+                    }
+                    status = format!("Eliminado «{}»", removed.name);
+                }
+            }
+            SettingsAction::OpenGameBar => {
+                persist = false;
+                self.toggle_gamebar(GameBarTab::Utilities);
+            }
+            SettingsAction::Close | SettingsAction::Minimize | SettingsAction::SelectSection(_) => {
+                persist = false;
+            }
+        }
+        if persist {
+            self.persist_settings();
+        }
+        if let Some(ref sw) = self.settings_win {
+            sw.update_state(
+                self.model.settings.clone(),
+                self.profiles.clone(),
+                status,
+            );
+        }
+        if !self.model.in_game_hidden {
+            self.refresh_telemetry();
+            let _ = self.render.render(&self.model, true);
+        }
+    }
+
+    // ── Lightweight 2-Tab Game Bar (0 MB when closed) ────────────────────────
+
+    fn toggle_gamebar(&mut self, start_tab: GameBarTab) {
+        if let Some(gb) = self.gamebar_win.take() {
+            gb.close();
+            self.gamebar_rx = None;
+            return;
+        }
+        let tv_label = self
+            .profiles
+            .iter()
+            .find(|p| p.id == self.model.settings.tv_profile_id)
+            .map(|p| p.name.clone())
+            .unwrap_or_default();
+        let game_name = self
+            .game_tracker
+            .as_ref()
+            .and_then(GameTracker::current_game)
+            .unwrap_or_default();
+        let (tx, rx) = mpsc::channel();
+        if let Ok(gb) = GameBarWindow::open(
+            self.hwnd,
+            WM_APP_GAMEBAR,
+            tx,
+            self.screen,
+            self.dpi,
+            self.scale,
+            self.backend,
+            self.model.theme,
+            start_tab,
+            self.tv_mode_active,
+            tv_label,
+            game_name,
+            self.model.settings.playnite_path.clone(),
+            self.model.settings.gamepad_haptics,
+            self.demo_games,
+        ) {
+            self.gamebar_win = Some(gb);
+            self.gamebar_rx = Some(rx);
+        }
+    }
+
+    fn on_gamebar_events(&mut self) {
+        let events: Vec<GameBarEvent> = match self.gamebar_rx.as_ref() {
+            Some(rx) => rx.try_iter().collect(),
+            None => return,
+        };
+        for ev in events {
+            match ev {
+                GameBarEvent::Closed => {
+                    self.gamebar_win = None;
+                    self.gamebar_rx = None;
+                    self.trim_idle_resources();
+                }
+                GameBarEvent::ToggleTvMode => self.toggle_tv_mode(),
+                GameBarEvent::StatusToast(title, body) => {
+                    self.trigger_toast(&title, &body, 2.2);
+                }
+            }
+        }
+    }
+
+    fn toggle_tv_mode(&mut self) {
+        if self.demo_games {
+            self.tv_mode_active = !self.tv_mode_active;
+            let msg = if self.tv_mode_active {
+                "Modo TV activo (demo)"
+            } else {
+                "Escritorio activo (demo)"
+            };
+            if let Some(ref gb) = self.gamebar_win {
+                gb.set_tv_mode(self.tv_mode_active, msg.into());
+            }
+            return;
+        }
+        let target_id = if self.tv_mode_active {
+            &self.model.settings.desktop_profile_id
+        } else {
+            &self.model.settings.tv_profile_id
+        };
+        let profile = self
+            .profiles
+            .iter()
+            .find(|p| !target_id.is_empty() && p.id == *target_id)
+            .cloned()
+            .or_else(|| {
+                if self.tv_mode_active {
+                    self.profiles.first().cloned()
+                } else {
+                    self.profiles.iter().find(|p| {
+                        let low = p.name.to_ascii_lowercase();
+                        low.contains("tv") || low.contains("tele") || low.contains("sala")
+                    }).cloned()
+                }
+            });
+        let Some(prof) = profile else {
+            let msg = "Configura perfiles TV/Escritorio en Configuración";
+            if let Some(ref gb) = self.gamebar_win {
+                gb.set_tv_mode(self.tv_mode_active, msg.into());
+            }
+            self.trigger_toast("Modo TV", msg, 2.6);
+            return;
+        };
+        let next_tv = !self.tv_mode_active;
+        self.spawn_apply_profile(prof, Some(next_tv));
+    }
+
+    fn spawn_apply_profile(&self, profile: DisplayAudioProfile, next_tv: Option<bool>) {
+        let tx = self.async_tx.clone();
+        let hwnd_raw = self.hwnd.0 as isize;
+        std::thread::spawn(move || {
+            let (ok, msg) = apply_profile(&profile);
+            let _ = tx.send(AsyncToast::Show {
+                title: if ok { "Pantalla".into() } else { "Error pantalla".into() },
+                body: msg,
+                tv_state: ok.then_some(next_tv).flatten(),
+            });
+            unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(hwnd_raw as *mut _)),
+                    WM_APP_ASYNC_TOAST,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        });
+    }
+
+    fn spawn_hdr_toggle(&self) {
+        let tx = self.async_tx.clone();
+        let hwnd_raw = self.hwnd.0 as isize;
+        std::thread::spawn(move || {
+            let (ok, msg) = toggle_monitor_hdr(None);
+            let _ = tx.send(AsyncToast::Show {
+                title: if ok { "HDR".into() } else { "HDR no disponible".into() },
+                body: msg,
+                tv_state: None,
+            });
+            unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(hwnd_raw as *mut _)),
+                    WM_APP_ASYNC_TOAST,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        });
+    }
+
+    // ── Hit-Testing & Pointer Input ────────────────────────────────────────
 
     fn hit_test_current_hub(&self, px: f32, py: f32) -> Option<ExpandedAction> {
         let pill = self.model.current_pill();
@@ -652,6 +1286,7 @@ impl AppState {
             pill.rect,
             self.model.active_tab,
             self.model.media.has_media,
+            self.model.recent_clip.is_some(),
             self.model.visible_clipboard_count(),
             self.model.visible_shelf_count(),
             px,
@@ -697,6 +1332,20 @@ impl AppState {
             return;
         }
         let step_up = delta > 0;
+        let in_header = self.model.cursor_dip.is_some_and(|(cx, cy)| {
+            ExpandedHeaderLayout::for_pill(self.model.current_pill().rect)
+                .header_band
+                .contains(cx, cy)
+        });
+        if in_header || matches!(self.model.active_tab, HubTab::Home | HubTab::Weather) {
+            if self.last_wheel.elapsed().as_millis() >= WHEEL_TAB_DEBOUNCE_MS {
+                self.last_wheel = Instant::now();
+                let next = self.model.active_tab.step(if step_up { -1 } else { 1 });
+                self.activate_tab(next);
+                let _ = self.render.render(&self.model, false);
+            }
+            return;
+        }
         match self.model.active_tab {
             HubTab::Clipboard => {
                 let max_scroll = self
@@ -718,13 +1367,13 @@ impl AppState {
                     .len()
                     .saturating_sub(SHELF_VISIBLE_TILES);
                 if step_up {
-                    self.model.shelf_scroll = self.model.shelf_scroll.saturating_sub(4);
+                    self.model.shelf_scroll = self.model.shelf_scroll.saturating_sub(1);
                 } else {
-                    self.model.shelf_scroll = (self.model.shelf_scroll + 4).min(max_scroll);
+                    self.model.shelf_scroll = (self.model.shelf_scroll + 1).min(max_scroll);
                 }
                 let _ = self.render.render(&self.model, false);
             }
-            _ => {}
+            HubTab::Home | HubTab::Weather => {}
         }
     }
 
@@ -744,7 +1393,6 @@ impl AppState {
         let px = px_phys / self.scale;
         let py = py_phys / self.scale;
 
-        // Check OLE drag-out threshold from a Shelf tile.
         if let Some((abs_idx, sx, sy)) = self.drag_candidate {
             if (px - sx).abs() + (py - sy).abs() > 7.0 {
                 self.drag_candidate = None;
@@ -752,7 +1400,8 @@ impl AppState {
                 if let Some(item) = self.model.shelf_items.get(abs_idx).cloned() {
                     self.cancel_hover_timers();
                     self.outgoing_drag.store(true, Ordering::Relaxed);
-                    let snippet = (item.kind == ShelfKind::Text).then_some(item.preview_text.as_str());
+                    let snippet =
+                        (item.kind == ShelfKind::Text).then_some(item.preview_text.as_str());
                     let _ = start_shelf_drag_out(Path::new(&item.path), snippet);
                     self.outgoing_drag.store(false, Ordering::Relaxed);
                     self.tracking_leave = false;
@@ -848,9 +1497,32 @@ impl AppState {
         }
     }
 
+    fn send_clip_item_to_shelf(&mut self, item: &ClipboardItem) -> bool {
+        let added = match item.kind {
+            ClipboardItemKind::Image => {
+                let p = Path::new(&item.image_path);
+                if p.exists() {
+                    self.shelf.add_files(&[p.to_path_buf()], true) > 0
+                } else {
+                    false
+                }
+            }
+            ClipboardItemKind::Text => self.shelf.add_text_snippet(&item.content_text).is_some(),
+        };
+        if added {
+            self.demo_mode = false;
+            self.sync_shelf_items();
+            self.model.active_tab = HubTab::Shelf;
+            self.model.trigger_drop_burst(None);
+        }
+        added
+    }
+
     fn dispatch_expanded_action(&mut self, action: ExpandedAction) {
         match action {
             ExpandedAction::SelectTab(tab) => self.activate_tab(tab),
+            ExpandedAction::OpenGameBar => self.toggle_gamebar(GameBarTab::Utilities),
+            ExpandedAction::OpenSettings => self.open_settings_window(),
             ExpandedAction::MediaPrev => {
                 if let Some(svc) = &self.media_service {
                     svc.send_command(MediaCommand::PrevTrack);
@@ -865,6 +1537,40 @@ impl AppState {
                 if let Some(svc) = &self.media_service {
                     svc.send_command(MediaCommand::NextTrack);
                 }
+            }
+            ExpandedAction::MediaFocusApp => {
+                if let Some(svc) = &self.media_service {
+                    svc.send_command(MediaCommand::FocusApp);
+                }
+            }
+            ExpandedAction::MediaSeek(permille) => {
+                if self.model.media.duration_ms > 0 {
+                    let pos_ms = (permille as u64 * self.model.media.duration_ms) / 1000;
+                    self.model.playback_anchor_ms = pos_ms;
+                    self.model.playback_elapsed_sec = 0.0;
+                    if let Some(svc) = &self.media_service {
+                        svc.send_command(MediaCommand::Seek(pos_ms));
+                    }
+                    self.sync_compact_media_width();
+                }
+            }
+            ExpandedAction::HomeWeatherClick => self.activate_tab(HubTab::Weather),
+            ExpandedAction::HomeOpenShelf => self.activate_tab(HubTab::Shelf),
+            ExpandedAction::HomeOpenClipboard => self.activate_tab(HubTab::Clipboard),
+            ExpandedAction::HomeCopyRecentClip => {
+                if let Some(item) = self.model.recent_clip.clone() {
+                    if self.clipboard.copy_item_to_clipboard(self.hwnd, &item) {
+                        self.trigger_toast("Portapapeles", "Copiado al sistema", 1.8);
+                    }
+                }
+            }
+            ExpandedAction::HomeRecentClipToShelf => {
+                if let Some(item) = self.model.recent_clip.take() {
+                    let _ = self.send_clip_item_to_shelf(&item);
+                }
+            }
+            ExpandedAction::HomeDismissRecentClip => {
+                self.model.recent_clip = None;
             }
             ExpandedAction::ClipSetFilter(filter) => {
                 self.model.clipboard_filter = filter;
@@ -887,11 +1593,7 @@ impl AppState {
                 let abs_idx = self.model.clipboard_scroll + vis_idx;
                 if let Some(item) = self.model.clipboard_items.get(abs_idx).cloned() {
                     if self.clipboard.copy_item_to_clipboard(self.hwnd, &item) {
-                        self.trigger_toast(
-                            "Portapapeles",
-                            "Copiado al sistema",
-                            1.8,
-                        );
+                        self.trigger_toast("Portapapeles", "Copiado al sistema", 1.8);
                     }
                 }
             }
@@ -910,25 +1612,7 @@ impl AppState {
             ExpandedAction::ClipSendToShelf(vis_idx) => {
                 let abs_idx = self.model.clipboard_scroll + vis_idx;
                 if let Some(item) = self.model.clipboard_items.get(abs_idx).cloned() {
-                    let added = match item.kind {
-                        ClipboardItemKind::Image => {
-                            let p = Path::new(&item.image_path);
-                            if p.exists() {
-                                self.shelf.add_files(&[p.to_path_buf()], true) > 0
-                            } else {
-                                false
-                            }
-                        }
-                        ClipboardItemKind::Text => {
-                            self.shelf.add_text_snippet(&item.content_text).is_some()
-                        }
-                    };
-                    if added {
-                        self.demo_mode = false;
-                        self.sync_shelf_items();
-                        self.model.active_tab = HubTab::Shelf;
-                        self.model.trigger_drop_burst(None);
-                    }
+                    let _ = self.send_clip_item_to_shelf(&item);
                 }
             }
             ExpandedAction::ClipDelete(vis_idx) => {
@@ -1022,23 +1706,30 @@ impl AppState {
                 }
             }
             CMD_MODE_ORB => self.transition_to(IslandState::Orb),
-            CMD_DEMO_TOAST => self.trigger_toast(
-                "Ailand Native • Rust",
-                "Live Glass + SMTC + Hito 1C",
-                3.0,
-            ),
+            CMD_OPEN_GAMEBAR => self.toggle_gamebar(GameBarTab::Utilities),
+            CMD_OPEN_SETTINGS => self.open_settings_window(),
+            CMD_TOGGLE_HDR => self.spawn_hdr_toggle(),
             CMD_THEME_GLASS => {
                 self.model.theme = ThemeId::LiquidGlass;
+                self.model.settings.theme = ThemeId::LiquidGlass;
+                self.sync_oled_timer();
+                self.persist_settings();
                 self.refresh_telemetry();
                 let _ = self.render.render(&self.model, true);
             }
             CMD_THEME_AURA => {
                 self.model.theme = ThemeId::AlbumAura;
+                self.model.settings.theme = ThemeId::AlbumAura;
+                self.sync_oled_timer();
+                self.persist_settings();
                 self.refresh_telemetry();
                 let _ = self.render.render(&self.model, true);
             }
             CMD_THEME_OLED => {
                 self.model.theme = ThemeId::OledPure;
+                self.model.settings.theme = ThemeId::OledPure;
+                self.sync_oled_timer();
+                self.persist_settings();
                 self.refresh_telemetry();
                 let _ = self.render.render(&self.model, true);
             }
@@ -1091,7 +1782,6 @@ fn create_island_hwnd(x: i32, y: i32, w: i32, h: i32) -> Result<HWND> {
             None,
         )?
     };
-    // Required on Windows 11 so `CreateHostBackdropBrush()` samples the live desktop behind us.
     let use_host_backdrop = BOOL::from(true);
     unsafe {
         let _ = DwmSetWindowAttribute(
@@ -1126,8 +1816,41 @@ unsafe extern "system" fn wnd_proc(
                 app.on_dnd_events();
                 return LRESULT(0);
             }
+            WM_APP_SETTINGS => {
+                app.on_settings_events();
+                return LRESULT(0);
+            }
+            WM_APP_GAMEBAR => {
+                app.on_gamebar_events();
+                return LRESULT(0);
+            }
+            WM_APP_GAME_STATE => {
+                app.on_game_state_changed();
+                return LRESULT(0);
+            }
+            WM_APP_ASYNC_TOAST => {
+                app.on_async_toast();
+                return LRESULT(0);
+            }
+            WM_DEVICECHANGE_MSG => {
+                app.refresh_gamepad_presence();
+                return LRESULT(0);
+            }
+            WM_HOTKEY_MSG => {
+                match wparam.0 as i32 {
+                    HK_GAMEBAR => app.toggle_gamebar(GameBarTab::Utilities),
+                    HK_ORB => app.transition_to(IslandState::Orb),
+                    HK_HDR => app.spawn_hdr_toggle(),
+                    _ => {}
+                }
+                return LRESULT(0);
+            }
             WM_CLIPBOARDUPDATE_MSG => {
-                if !app.clipboard.is_incognito() && !app.demo_mode && !app.clip_debounce_armed {
+                if !app.clipboard.is_incognito()
+                    && app.model.settings.mod_clipboard
+                    && !app.demo_mode
+                    && !app.clip_debounce_armed
+                {
                     unsafe {
                         let _ = SetTimer(Some(hwnd), TIMER_CLIP_DEBOUNCE, CLIP_DEBOUNCE_MS, None);
                     }
@@ -1140,6 +1863,16 @@ unsafe extern "system" fn wnd_proc(
                     TIMER_ANIM => app.on_anim_tick(),
                     TIMER_MINUTE => app.on_minute_tick(),
                     TIMER_MEDIA_UI => app.on_media_ui_tick(),
+                    TIMER_OLED_SHIFT => app.on_oled_shift_tick(),
+                    TIMER_GP_COMBO => {
+                        if app.gamebar_win.is_none() {
+                            if let Some(ref mut gp) = app.gamepad {
+                                if gp.poll_combo() {
+                                    app.toggle_gamebar(GameBarTab::Utilities);
+                                }
+                            }
+                        }
+                    }
                     TIMER_CLIP_DEBOUNCE => {
                         app.clip_debounce_armed = false;
                         let _ = unsafe { KillTimer(Some(hwnd), TIMER_CLIP_DEBOUNCE) };
@@ -1247,9 +1980,19 @@ unsafe extern "system" fn wnd_proc(
                     TIMER_MEDIA_UI,
                     TIMER_CLIP_DEBOUNCE,
                     TIMER_DRAG_OPEN,
+                    TIMER_OLED_SHIFT,
+                    TIMER_GP_COMBO,
                 ] {
                     let _ = unsafe { KillTimer(Some(hwnd), tid) };
                 }
+                if let Some(sw) = app.settings_win.take() {
+                    sw.close();
+                }
+                if let Some(gb) = app.gamebar_win.take() {
+                    gb.close();
+                }
+                app.stop_gaming_monitors();
+                app.unregister_hotkeys();
                 app.disable_productivity_hooks();
                 app.media_service = None;
                 app.storage = None;
@@ -1290,6 +2033,7 @@ fn synthetic_media_snapshot() -> MediaSnapshot {
         title: "All I Need".into(),
         artist: "Radiohead".into(),
         album: "In Rainbows".into(),
+        source_app_id: "Spotify.exe".into(),
         position_ms: 42_000,
         duration_ms: 229_000,
         aura_color: aura,
@@ -1310,18 +2054,20 @@ fn synthetic_media_snapshot() -> MediaSnapshot {
 }
 
 fn populate_synthetic_productivity(model: &mut IslandModel) {
+    let recent = ClipboardItem {
+        id: 1,
+        kind: ClipboardItemKind::Text,
+        content_text: "https://github.com/ZermeAbraham/Ailand".into(),
+        image_path: String::new(),
+        content_hash: "demo1".into(),
+        width: 0,
+        height: 0,
+        pinned: true,
+        created_at: 1_700_000_400,
+    };
+    model.recent_clip = Some(recent.clone());
     model.clipboard_items = vec![
-        ClipboardItem {
-            id: 1,
-            kind: ClipboardItemKind::Text,
-            content_text: "https://github.com/ZermeAbraham/Ailand".into(),
-            image_path: String::new(),
-            content_hash: "demo1".into(),
-            width: 0,
-            height: 0,
-            pinned: true,
-            created_at: 1_700_000_400,
-        },
+        recent,
         ClipboardItem {
             id: 2,
             kind: ClipboardItemKind::Image,
@@ -1443,10 +2189,14 @@ fn populate_synthetic_productivity(model: &mut IslandModel) {
 pub struct RunOptions {
     pub backend: RenderBackend,
     pub start_expanded: bool,
-    pub start_theme: ThemeId,
+    pub start_theme: Option<ThemeId>,
     pub start_tab: HubTab,
     pub demo_media: bool,
     pub demo_productivity: bool,
+    pub open_settings: bool,
+    pub open_gamebar: bool,
+    pub gamebar_tab: GameBarTab,
+    pub demo_games: bool,
 }
 
 impl Default for RunOptions {
@@ -1454,10 +2204,14 @@ impl Default for RunOptions {
         Self {
             backend: RenderBackend::Warp,
             start_expanded: false,
-            start_theme: ThemeId::LiquidGlass,
+            start_theme: None,
             start_tab: HubTab::Home,
             demo_media: false,
             demo_productivity: false,
+            open_settings: false,
+            open_gamebar: false,
+            gamebar_tab: GameBarTab::Utilities,
+            demo_games: false,
         }
     }
 }
@@ -1466,7 +2220,8 @@ impl Default for RunOptions {
 pub struct IslandApp;
 
 impl IslandApp {
-    /// Starts the interactive island message loop with event-driven SMTC, Clipboard, DnD, and lazy Weather.
+    /// Starts the interactive island message loop with event-driven SMTC, Clipboard, DnD,
+    /// lazy Weather, Settings window, lightweight 2-tab Game Bar, and Gaming monitors.
     pub fn run(opts: RunOptions) -> Result<()> {
         enable_per_monitor_dpi();
         let _ole = OleGuard::init()?;
@@ -1488,9 +2243,10 @@ impl IslandApp {
             metrics.scale,
             opts.backend,
             opts.start_expanded,
-            opts.start_theme,
+            opts.start_theme.unwrap_or(ThemeId::LiquidGlass),
             opts.start_tab,
         )?);
+        state.demo_games = opts.demo_games;
         let state_ptr: *mut AppState = &mut *state;
         unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize) };
 
@@ -1498,6 +2254,8 @@ impl IslandApp {
         if opts.demo_productivity {
             state.demo_mode = true;
             populate_synthetic_productivity(&mut state.model);
+        } else {
+            state.load_persisted_state(opts.start_theme);
         }
         if opts.demo_media {
             let snap = synthetic_media_snapshot();
@@ -1519,14 +2277,22 @@ impl IslandApp {
         }
         if !opts.demo_productivity {
             state.enable_productivity_hooks();
+            state.start_gaming_monitors();
         }
-        state.render.trim_idle();
+        state.register_hotkeys();
+        state.trim_idle_resources();
         state.refresh_telemetry();
         let _ = state.render.render(&state.model, true);
         state.render.trim_idle();
         state.schedule_minute_timer();
         unsafe {
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
+        if opts.open_settings {
+            state.open_settings_window();
+        }
+        if opts.open_gamebar {
+            state.toggle_gamebar(opts.gamebar_tab);
         }
 
         let mut msg = MSG::default();
@@ -1541,13 +2307,17 @@ impl IslandApp {
         Ok(())
     }
 
-    /// Executes a deterministic GPU + DirectComposition + Media/Productivity smoke test.
+    /// Executes a deterministic GPU + DirectComposition + Media/Productivity/Hito2 smoke test.
     pub fn run_smoke_test(backend: RenderBackend) -> Result<String> {
         enable_per_monitor_dpi();
         let _ole = OleGuard::init()?;
         let metrics = primary_monitor_metrics();
-        let (x, y, w, h) =
-            compute_stage_bounds_for_mode(StageMode::TightCompact, metrics.screen, metrics.scale, 0.0);
+        let (x, y, w, h) = compute_stage_bounds_for_mode(
+            StageMode::TightCompact,
+            metrics.screen,
+            metrics.scale,
+            0.0,
+        );
         let hwnd = create_island_hwnd(x, y, w, h)?;
 
         let mut state = AppState::new(
@@ -1583,7 +2353,7 @@ impl IslandApp {
         state.model.step(1.0 / 60.0);
         timed_render(&mut state)?;
 
-        // Synthetic media + AlbumAura wash + lyrics + dynamic pill width
+        // Synthetic media + AlbumAura wash + single-line Nusa lyric + dynamic pill width
         state.ensure_stage_mode(StageMode::TightCompactMedia);
         state.model.theme = ThemeId::AlbumAura;
         state.model.apply_media_snapshot(synthetic_media_snapshot());
@@ -1621,7 +2391,6 @@ impl IslandApp {
                     break;
                 }
             }
-            // Exercise all 4 productivity tabs + drag overlay + drop burst while Expanded
             if target == IslandState::Expanded {
                 for tab in HubTab::ALL {
                     state.model.active_tab = tab;
@@ -1652,7 +2421,7 @@ impl IslandApp {
         state.model.theme = ThemeId::LiquidGlass;
         timed_render(&mut state)?;
 
-        state.render.trim_idle();
+        state.trim_idle_resources();
         let mut final_rect = RECT::default();
         let _ = unsafe {
             windows::Win32::UI::WindowsAndMessaging::GetWindowRect(hwnd, &mut final_rect)

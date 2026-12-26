@@ -241,6 +241,11 @@ fn run_smtc_loop(
             })
             .unwrap_or_default();
 
+        let source_app_id = sess
+            .SourceAppUserModelId()
+            .map(|s| s.to_string())
+            .unwrap_or_default();
+
         let has_media = !title.trim().is_empty();
         let mut snap = MediaSnapshot {
             has_media,
@@ -248,6 +253,7 @@ fn run_smtc_loop(
             title,
             artist,
             album,
+            source_app_id,
             position_ms,
             duration_ms,
             ..Default::default()
@@ -327,6 +333,16 @@ fn run_smtc_loop(
                         }
                         MediaCommand::PrevTrack => {
                             let _ = h.session.TrySkipPreviousAsync();
+                        }
+                        MediaCommand::Seek(pos_ms) => {
+                            let ticks = (pos_ms as i64).saturating_mul(10_000);
+                            let _ = h.session.TryChangePlaybackPositionAsync(ticks);
+                            let _ = tx.send(SmtcMsg::Refresh);
+                        }
+                        MediaCommand::FocusApp => {
+                            if let Ok(aumid) = h.session.SourceAppUserModelId() {
+                                focus_media_app_window(&aumid.to_string());
+                            }
                         }
                     }
                 }
@@ -416,5 +432,93 @@ fn decode_thumbnail_wic(
             height: ARTWORK_DIM,
             pbgra,
         })
+    }
+}
+
+fn focus_media_app_window(aumid: &str) {
+    use windows::Win32::Foundation::{LPARAM, TRUE};
+    use windows::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowThreadProcessId, IsIconic, IsWindowVisible, SetForegroundWindow,
+        ShowWindow, SW_RESTORE,
+    };
+    use windows_core::BOOL;
+
+    let low = aumid.to_ascii_lowercase();
+    let needle = if low.contains("spotify") {
+        "spotify"
+    } else if low.contains("chrome") {
+        "chrome"
+    } else if low.contains("edge") || low.contains("msedge") {
+        "msedge"
+    } else if low.contains("firefox") {
+        "firefox"
+    } else if low.contains("brave") {
+        "brave"
+    } else if low.contains("apple") || low.contains("itunes") {
+        "applemusic"
+    } else if low.contains("vlc") {
+        "vlc"
+    } else if let Some(stem) = low.split('!').next().and_then(|s| s.rsplit('\\').next()) {
+        stem.trim_end_matches(".exe")
+    } else {
+        return;
+    };
+
+    struct Ctx<'a> {
+        needle: &'a str,
+        found: Option<HWND>,
+    }
+
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = unsafe { &mut *(lparam.0 as *mut Ctx<'_>) };
+        if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
+            return TRUE;
+        }
+        let mut pid = 0u32;
+        unsafe {
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        }
+        if pid == 0 {
+            return TRUE;
+        }
+        if let Ok(proc_h) = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
+            let mut buf = [0u16; 512];
+            let mut len = buf.len() as u32;
+            let ok = unsafe {
+                QueryFullProcessImageNameW(
+                    proc_h,
+                    PROCESS_NAME_WIN32,
+                    windows::core::PWSTR(buf.as_mut_ptr()),
+                    &mut len,
+                )
+            };
+            let _ = unsafe { windows::Win32::Foundation::CloseHandle(proc_h) };
+            if ok.is_ok() && len > 0 {
+                let path = String::from_utf16_lossy(&buf[..len as usize]).to_ascii_lowercase();
+                if path.contains(ctx.needle) {
+                    ctx.found = Some(hwnd);
+                    return BOOL(0);
+                }
+            }
+        }
+        TRUE
+    }
+
+    let mut ctx = Ctx {
+        needle,
+        found: None,
+    };
+    unsafe {
+        let _ = EnumWindows(Some(enum_proc), LPARAM((&mut ctx as *mut Ctx<'_>) as isize));
+        if let Some(hwnd) = ctx.found {
+            if IsIconic(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            }
+            let _ = SetForegroundWindow(hwnd);
+        }
     }
 }

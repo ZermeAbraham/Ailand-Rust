@@ -4,7 +4,7 @@ use std::env;
 use std::fs;
 use std::path::PathBuf;
 
-use ailand_core::{HubTab, ThemeId};
+use ailand_core::{GameBarTab, HubTab, ThemeId};
 use ailand_platform::{IslandApp, RenderBackend, RunOptions};
 
 fn parse_report_path(args: &[String]) -> Option<PathBuf> {
@@ -40,7 +40,7 @@ fn parse_backend(args: &[String]) -> RenderBackend {
     RenderBackend::Warp
 }
 
-fn parse_theme(args: &[String]) -> ThemeId {
+fn parse_theme(args: &[String]) -> Option<ThemeId> {
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         let val = if arg == "--theme" {
@@ -50,17 +50,17 @@ fn parse_theme(args: &[String]) -> ThemeId {
         };
         if let Some(v) = val {
             if v.eq_ignore_ascii_case("aura") || v.eq_ignore_ascii_case("album-aura") {
-                return ThemeId::AlbumAura;
+                return Some(ThemeId::AlbumAura);
             }
             if v.eq_ignore_ascii_case("oled") {
-                return ThemeId::OledPure;
+                return Some(ThemeId::OledPure);
             }
             if v.eq_ignore_ascii_case("glass") {
-                return ThemeId::LiquidGlass;
+                return Some(ThemeId::LiquidGlass);
             }
         }
     }
-    ThemeId::LiquidGlass
+    None
 }
 
 fn parse_tab(args: &[String]) -> HubTab {
@@ -89,6 +89,23 @@ fn parse_tab(args: &[String]) -> HubTab {
     HubTab::Home
 }
 
+fn parse_gamebar_tab(args: &[String]) -> GameBarTab {
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        let val = if arg == "--gamebar-tab" {
+            iter.next().map(String::as_str)
+        } else {
+            arg.strip_prefix("--gamebar-tab=")
+        };
+        if let Some(v) = val {
+            if v.eq_ignore_ascii_case("games") || v.eq_ignore_ascii_case("juegos") {
+                return GameBarTab::Games;
+            }
+        }
+    }
+    GameBarTab::Utilities
+}
+
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     let backend = parse_backend(&args);
@@ -97,6 +114,10 @@ fn main() {
     let start_tab = parse_tab(&args);
     let demo_media = args.iter().any(|a| a == "--demo-media");
     let demo_productivity = args.iter().any(|a| a == "--demo-productivity");
+    let open_settings = args.iter().any(|a| a == "--open-settings");
+    let open_gamebar = args.iter().any(|a| a == "--open-gamebar");
+    let gamebar_tab = parse_gamebar_tab(&args);
+    let demo_games = args.iter().any(|a| a == "--demo-games");
 
     if args.iter().any(|a| a == "--smoke-test") {
         let report_path = parse_report_path(&args);
@@ -127,6 +148,10 @@ fn main() {
         start_tab,
         demo_media,
         demo_productivity,
+        open_settings,
+        open_gamebar,
+        gamebar_tab,
+        demo_games,
     };
     if let Err(err) = IslandApp::run(opts) {
         eprintln!("Ailand Native failed to start: {err}");

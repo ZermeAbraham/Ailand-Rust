@@ -88,7 +88,7 @@ pub const fn theme_spec(id: ThemeId) -> ThemeSpec {
         ThemeId::LiquidGlass => ThemeSpec {
             blur_sigma: 32.0,
             blur_saturation: 1.60,
-            glass_tint: ColorRgba::from_hex(0x111115, 0.38),
+            glass_tint: ColorRgba::from_hex(0x111115, 0.52),
             sheen_top: ColorRgba::from_hex(0xFFFFFF, 0.045),
             sheen_bottom: ColorRgba::from_hex(0x000000, 0.08),
             outer_rim: ColorRgba::from_hex(0x000000, 0.48),
@@ -108,7 +108,7 @@ pub const fn theme_spec(id: ThemeId) -> ThemeSpec {
         ThemeId::AlbumAura => ThemeSpec {
             blur_sigma: 36.0,
             blur_saturation: 1.80,
-            glass_tint: ColorRgba::from_hex(0x171022, 0.38),
+            glass_tint: ColorRgba::from_hex(0x171022, 0.48),
             sheen_top: ColorRgba::from_hex(0xFFFFFF, 0.05),
             sheen_bottom: ColorRgba::from_hex(0x000000, 0.09),
             outer_rim: ColorRgba::from_hex(0x000000, 0.48),

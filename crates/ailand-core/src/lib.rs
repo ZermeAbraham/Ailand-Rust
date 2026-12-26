@@ -1,13 +1,21 @@
-//! Pure Rust core for Ailand Native: themes, media, productivity, spring physics, layout, and state.
+//! Pure Rust core for Ailand Native: themes, media, productivity, gaming, settings, physics, and layout.
 
+pub mod gaming;
 pub mod json;
 pub mod layout;
 pub mod media;
 pub mod motion;
 pub mod productivity;
+pub mod settings;
 pub mod state;
 pub mod theme;
 
+pub use gaming::{
+    extract_otp_code, parse_profiles_json, serialize_profiles_json, DisplayAudioProfile,
+    DisplayMonitorInfo, GameBarModel, GameBarTab, GameEntry, ProfileMonitorSpec, GAMEBAR_H,
+    GAMEBAR_RADIUS, GAMEBAR_W, SETTINGS_WIN_H, SETTINGS_WIN_RADIUS, SETTINGS_WIN_W,
+    SPRING_CAROUSEL, SPRING_FOCUS_POP,
+};
 pub use json::{json_escape, parse_json, JsonValue};
 pub use layout::{
     compute_compact_media_width, compute_stage_bounds, compute_stage_bounds_for_mode,
@@ -22,8 +30,8 @@ pub use layout::{
 };
 pub use media::{
     active_lyric_at, build_aura_wash, extract_aura_palette, extract_dominant_color,
-    extract_json_string_field, format_duration_ms, parse_lrc, LyricLine, MediaArtwork,
-    MediaCommand, MediaSnapshot,
+    extract_json_string_field, format_duration_ms, parse_lrc, resolve_compact_lyric_text,
+    sanitize_lyric_for_display, LyricLine, MediaArtwork, MediaCommand, MediaSnapshot,
 };
 pub use motion::{
     Spring1D, SpringParams, SpringRect, SPRING_COLLAPSE, SPRING_EXPAND, SPRING_HOVER,
@@ -35,5 +43,6 @@ pub use productivity::{
     ClipboardItem, ClipboardItemKind, ShelfItem, ShelfKind, TempUnit, WeatherCity, WeatherDay,
     WeatherHour, WeatherIcon, WeatherSnapshot, CLIPBOARD_VISIBLE_ROWS, SHELF_VISIBLE_TILES,
 };
+pub use settings::{AppSettings, SettingsSection};
 pub use state::{IslandModel, IslandState, ToastData};
 pub use theme::{theme_spec, ColorRgba, ThemeId, ThemeSpec};

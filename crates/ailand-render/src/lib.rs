@@ -3,15 +3,21 @@
 mod backdrop;
 mod compositor;
 mod d2d;
+mod gamebar_painter;
 mod painter;
+mod settings_painter;
 
-use ailand_core::{theme_spec, IslandModel, ThemeId};
+use ailand_core::{theme_spec, GameBarModel, IslandModel, RectF, ThemeId, GAMEBAR_H, GAMEBAR_RADIUS, GAMEBAR_W, SETTINGS_WIN_H, SETTINGS_WIN_RADIUS, SETTINGS_WIN_W};
 use windows::core::Result;
 use windows::Win32::Foundation::HWND;
 
 use crate::compositor::CompositionHost;
 pub use crate::d2d::RenderBackend;
 use crate::d2d::D2dContext;
+pub use crate::gamebar_painter::{gamebar_tab_rect, hit_test_gamebar, GameBarHit};
+pub use crate::settings_painter::{
+    hit_test_settings, settings_close_rect, settings_min_rect, SettingsAction, SettingsViewState,
+};
 
 /// Owns the Direct3D/Direct2D swapchain and Windows.UI.Composition visual tree for one HWND.
 pub struct RenderEngine {
@@ -58,6 +64,10 @@ impl RenderEngine {
         self.d2d.trim();
     }
 
+    pub fn measure_compact_lyric_width(&mut self, line: &str) -> f32 {
+        self.d2d.measure_compact_lyric_width(line)
+    }
+
     pub fn measure_compact_text_width(&mut self, top: &str, sub: &str) -> f32 {
         self.d2d.measure_compact_text_width(top, sub)
     }
@@ -79,6 +89,43 @@ impl RenderEngine {
         let pill = model.current_pill();
         self.host.update_clip(pill.rect, pill.radius, self.dpi_scale)?;
         painter::paint_frame(&mut self.d2d, model)?;
+        self.d2d.present(vsync)
+    }
+
+    pub fn render_settings(&mut self, st: &SettingsViewState<'_>, vsync: bool) -> Result<()> {
+        let spec = theme_spec(st.settings.theme);
+        self.host.set_backdrop_theme(
+            st.settings.theme.uses_backdrop_blur(),
+            spec.blur_sigma,
+            spec.blur_saturation,
+        )?;
+        self.host.update_clip(
+            RectF::new(0.0, 0.0, SETTINGS_WIN_W, SETTINGS_WIN_H),
+            SETTINGS_WIN_RADIUS,
+            self.dpi_scale,
+        )?;
+        settings_painter::paint_settings_frame(&mut self.d2d, st)?;
+        self.d2d.present(vsync)
+    }
+
+    pub fn render_gamebar(
+        &mut self,
+        model: &GameBarModel,
+        theme_id: ThemeId,
+        vsync: bool,
+    ) -> Result<()> {
+        let spec = theme_spec(theme_id);
+        self.host.set_backdrop_theme(
+            theme_id.uses_backdrop_blur(),
+            spec.blur_sigma,
+            spec.blur_saturation,
+        )?;
+        self.host.update_clip(
+            RectF::new(0.0, 0.0, GAMEBAR_W, GAMEBAR_H),
+            GAMEBAR_RADIUS,
+            self.dpi_scale,
+        )?;
+        gamebar_painter::paint_gamebar_frame(&mut self.d2d, model, theme_id)?;
         self.d2d.present(vsync)
     }
 }

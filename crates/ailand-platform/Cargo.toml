@@ -9,6 +9,7 @@ ailand-core = { workspace = true }
 ailand-storage = { workspace = true }
 ailand-media = { workspace = true }
 ailand-productivity = { workspace = true }
+ailand-gaming = { workspace = true }
 ailand-render = { workspace = true }
 windows-core = { workspace = true }
 windows = { workspace = true, features = [

@@ -51,6 +51,7 @@ pub struct IslandModel {
     pub return_state: IslandState,
     pub theme: ThemeId,
     pub hovered: bool,
+    pub hovered_action: Option<ExpandedAction>,
     pub hover_spring: Spring1D,
     pub hover_pop_spring: Spring1D,
     pub cursor_dip: Option<(f32, f32)>,
@@ -80,6 +81,7 @@ impl IslandModel {
             return_state: IslandState::Compact,
             theme: ThemeId::LiquidGlass,
             hovered: false,
+            hovered_action: None,
             hover_spring: Spring1D::new(0.0),
             hover_pop_spring: Spring1D::new(0.0),
             cursor_dip: None,
@@ -209,6 +211,9 @@ impl IslandModel {
             self.sync_stage_size(mw, mh);
             self.hover_pop_spring.set_target(0.0);
         }
+        if next != IslandState::Expanded {
+            self.hovered_action = None;
+        }
         let target = compute_target_pill(next, self.stage_w_dip, SHADOW_MARGIN);
         self.pill_spring.set_target(target);
     }
@@ -227,6 +232,7 @@ impl IslandModel {
         }
         if !hovered {
             self.cursor_dip = None;
+            self.hovered_action = None;
         }
     }
 

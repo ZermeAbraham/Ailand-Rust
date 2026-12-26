@@ -14,8 +14,8 @@ pub struct SpringParams {
 
 /// Satisfying elastic bounce (~9-10% overshoot) when expanding into the hub.
 pub const SPRING_EXPAND: SpringParams = SpringParams {
-    stiffness: 390.0,
-    damping: 21.5,
+    stiffness: 380.0,
+    damping: 21.0,
 };
 
 /// Crisp micro-elastic spring when collapsing back to compact.
@@ -38,8 +38,8 @@ pub const SPRING_TOAST: SpringParams = SpringParams {
 
 /// Instant elastic pop spring on hover (inspired by Smooth's taskbar pop-up bounce).
 pub const SPRING_HOVER_POP: SpringParams = SpringParams {
-    stiffness: 520.0,
-    damping: 20.0,
+    stiffness: 560.0,
+    damping: 18.5,
 };
 
 /// Smooth spring for specular hover glow feedback.

@@ -1,18 +1,15 @@
-//! Direct2D painting logic for luminous Liquid Glass, outer-only shadows, and crisp typography.
-
-use std::mem::ManuallyDrop;
+//! Direct2D painting logic tuned to match Smooth's refined Live Glass aesthetic.
 
 use ailand_core::{
-    theme_spec, ColorRgba, ExpandedButtons, IslandModel, IslandState, RectF, ThemeSpec,
-    EXPANDED_W, ORB_SIZE, TOAST_W,
+    theme_spec, ColorRgba, ExpandedAction, ExpandedButtons, IslandModel, IslandState, RectF,
+    ThemeSpec, EXPANDED_W, ORB_SIZE, TOAST_W,
 };
-use windows::core::{Interface, Result};
+use windows::core::Result;
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D1_GRADIENT_STOP, D2D_RECT_F};
 use windows::Win32::Graphics::Direct2D::{
-    ID2D1DeviceContext, ID2D1Factory1, ID2D1Geometry, ID2D1RadialGradientBrush, ID2D1RenderTarget,
-    ID2D1SolidColorBrush, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BRUSH_PROPERTIES,
-    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2,
-    D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
+    ID2D1DeviceContext, ID2D1RadialGradientBrush, ID2D1RenderTarget, ID2D1SolidColorBrush,
+    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BRUSH_PROPERTIES, D2D1_DRAW_TEXT_OPTIONS_CLIP,
+    D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
     D2D1_PRIMITIVE_BLEND_COPY, D2D1_PRIMITIVE_BLEND_SOURCE_OVER,
     D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT,
 };
@@ -80,8 +77,8 @@ fn draw_text(
         format.SetTextAlignment(align)?;
         format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
         if translucent_shadow {
-            let shadow_rect = RectF::new(rect.x, rect.y + 0.9, rect.w, rect.h);
-            let sb = set_color(brush, ColorRgba::new(0.0, 0.0, 0.0, 0.42 * color.a));
+            let shadow_rect = RectF::new(rect.x, rect.y + 0.85, rect.w, rect.h);
+            let sb = set_color(brush, ColorRgba::new(0.0, 0.0, 0.0, 0.40 * color.a));
             dc.DrawText(
                 scratch,
                 format,
@@ -104,7 +101,7 @@ fn draw_text(
     Ok(())
 }
 
-/// Paints a vertical sheen gradient filling the exact pill shape (`radius`).
+/// Subtle vertical depth gradient (`sheen_top -> transparent -> sheen_bottom`).
 fn paint_glass_sheen(
     dc: &ID2D1DeviceContext,
     pill: RectF,
@@ -112,7 +109,7 @@ fn paint_glass_sheen(
     top_col: ColorRgba,
     bottom_col: ColorRgba,
 ) -> Result<()> {
-    if top_col.a <= 0.005 && bottom_col.a <= 0.005 {
+    if top_col.a <= 0.004 && bottom_col.a <= 0.004 {
         return Ok(());
     }
     let stops = [
@@ -121,8 +118,8 @@ fn paint_glass_sheen(
             color: to_d2d_color(top_col),
         },
         D2D1_GRADIENT_STOP {
-            position: 0.42,
-            color: to_d2d_color(top_col.with_alpha(top_col.a * 0.16)),
+            position: 0.46,
+            color: to_d2d_color(ColorRgba::new(1.0, 1.0, 1.0, 0.0)),
         },
         D2D1_GRADIENT_STOP {
             position: 1.0,
@@ -154,7 +151,7 @@ fn paint_glass_sheen(
     Ok(())
 }
 
-/// Paints a radial aura glow strictly matching the pill's real corner radius `r`.
+/// Soft radial aura glow matching the exact pill corner radius `r`.
 fn paint_aura_glow(
     dc: &ID2D1DeviceContext,
     pill: RectF,
@@ -203,10 +200,9 @@ fn paint_aura_glow(
     Ok(())
 }
 
-/// Paints a soft radial spotlight following the cursor, masked strictly to the pill corners.
+/// Zero-layer cursor-following radial spotlight (directly clipped by `FillRoundedRectangle`).
 fn paint_cursor_spotlight(
     dc: &ID2D1DeviceContext,
-    factory: &ID2D1Factory1,
     pill: RectF,
     radius: f32,
     cursor_dip: Option<(f32, f32)>,
@@ -221,7 +217,7 @@ fn paint_cursor_spotlight(
     let stops = [
         D2D1_GRADIENT_STOP {
             position: 0.0,
-            color: to_d2d_color(ColorRgba::new(1.0, 1.0, 1.0, 0.16 * hover)),
+            color: to_d2d_color(ColorRgba::new(1.0, 1.0, 1.0, 0.08 * hover)),
         },
         D2D1_GRADIENT_STOP {
             position: 1.0,
@@ -236,7 +232,7 @@ fn paint_cursor_spotlight(
             D2D1_EXTEND_MODE_CLAMP,
         )?
     };
-    let rad = (pill.w.max(pill.h) * 0.38).clamp(58.0, 130.0);
+    let rad = (pill.w.max(pill.h) * 0.32).clamp(52.0, 96.0);
     let props = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
         center: Vector2 { X: cx, Y: cy },
         gradientOriginOffset: Vector2 { X: 0.0, Y: 0.0 },
@@ -249,48 +245,49 @@ fn paint_cursor_spotlight(
     };
     let brush: ID2D1RadialGradientBrush =
         unsafe { dc.CreateRadialGradientBrush(&props, Some(&brush_props), &collection)? };
-
-    let rr_geom = unsafe { factory.CreateRoundedRectangleGeometry(&rounded_rect(pill, radius))? };
-    let mask_geom: ID2D1Geometry = rr_geom.cast()?;
-    let layer_params = D2D1_LAYER_PARAMETERS1 {
-        contentBounds: to_d2d_rect(pill),
-        geometricMask: ManuallyDrop::new(Some(mask_geom)),
-        maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-        maskTransform: Matrix3x2::identity(),
-        opacity: 1.0,
-        opacityBrush: ManuallyDrop::new(None),
-        layerOptions: D2D1_LAYER_OPTIONS1_NONE,
-    };
+    // Directly fills the exact rounded rect with ZERO offscreen layer allocation!
     unsafe {
-        dc.PushLayer(&layer_params, None);
         dc.FillRoundedRectangle(&rounded_rect(pill, radius), &brush);
-        dc.PopLayer();
-        let _ = ManuallyDrop::into_inner(layer_params.geometricMask);
     }
     Ok(())
 }
 
-/// Paints a luminous gradient glass border (`border_top -> border_bottom`).
-fn paint_gradient_border(
+/// Precision hairline double rim: dark outer silhouette + restrained inner gradient highlight.
+fn paint_double_rim(
     dc: &ID2D1DeviceContext,
+    brush: &ID2D1SolidColorBrush,
     pill: RectF,
     radius: f32,
-    top_col: ColorRgba,
-    bottom_col: ColorRgba,
-    stroke_w: f32,
+    theme: ThemeSpec,
+    hover: f32,
 ) -> Result<()> {
+    // 1. Crisp dark outer hairline (defines the silhouette cleanly on light or dark walls).
+    if theme.outer_rim.a > 0.01 {
+        let outer = RectF::new(pill.x - 0.5, pill.y - 0.5, pill.w + 1.0, pill.h + 1.0);
+        let ob = set_color(brush, theme.outer_rim);
+        unsafe {
+            dc.DrawRoundedRectangle(&rounded_rect(outer, radius + 0.5), ob, 1.0, None);
+        }
+    }
+
+    // 2. Restrained inner gradient hairline (brighter on top curve, nearly invisible on bottom).
+    let top_col = theme
+        .border_top
+        .with_alpha((theme.border_top.a + hover * 0.06).clamp(0.0, 0.38));
+    let mid_col = top_col.with_alpha(top_col.a * 0.42);
+    let bot_col = theme.border_bottom;
     let stops = [
         D2D1_GRADIENT_STOP {
             position: 0.0,
             color: to_d2d_color(top_col),
         },
         D2D1_GRADIENT_STOP {
-            position: 0.52,
-            color: to_d2d_color(top_col.with_alpha((top_col.a + bottom_col.a) * 0.42)),
+            position: 0.45,
+            color: to_d2d_color(mid_col),
         },
         D2D1_GRADIENT_STOP {
             position: 1.0,
-            color: to_d2d_color(bottom_col),
+            color: to_d2d_color(bot_col),
         },
     ];
     let collection = unsafe {
@@ -311,64 +308,51 @@ fn paint_gradient_border(
             Y: pill.bottom(),
         },
     };
-    let brush = unsafe { dc.CreateLinearGradientBrush(&lg_props, None, &collection)? };
-    unsafe {
-        dc.DrawRoundedRectangle(&rounded_rect(pill, radius), &brush, stroke_w, None);
-    }
-    Ok(())
-}
-
-/// Inner specular rim along the upper glass curve (Liquid Glass lens edge).
-fn paint_specular_highlight(
-    dc: &ID2D1DeviceContext,
-    pill: RectF,
-    radius: f32,
-    color: ColorRgba,
-) -> Result<()> {
-    if color.a <= 0.01 || pill.w < 24.0 || pill.h < 20.0 {
-        return Ok(());
-    }
-    let stops = [
-        D2D1_GRADIENT_STOP {
-            position: 0.0,
-            color: to_d2d_color(color),
-        },
-        D2D1_GRADIENT_STOP {
-            position: 0.40,
-            color: to_d2d_color(color.with_alpha(0.0)),
-        },
-        D2D1_GRADIENT_STOP {
-            position: 1.0,
-            color: to_d2d_color(color.with_alpha(0.0)),
-        },
-    ];
-    let collection = unsafe {
-        ID2D1RenderTarget::CreateGradientStopCollection(
-            dc,
-            &stops,
-            D2D1_GAMMA_2_2,
-            D2D1_EXTEND_MODE_CLAMP,
-        )?
-    };
-    let lg_props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-        startPoint: Vector2 {
-            X: pill.center_x(),
-            Y: pill.y + 1.0,
-        },
-        endPoint: Vector2 {
-            X: pill.center_x(),
-            Y: pill.y + pill.h * 0.65,
-        },
-    };
-    let brush = unsafe { dc.CreateLinearGradientBrush(&lg_props, None, &collection)? };
-    let inner = RectF::new(pill.x + 1.1, pill.y + 1.1, pill.w - 2.2, pill.h - 2.2);
+    let grad = unsafe { dc.CreateLinearGradientBrush(&lg_props, None, &collection)? };
+    let inner = RectF::new(pill.x + 0.5, pill.y + 0.5, pill.w - 1.0, pill.h - 1.0);
     unsafe {
         dc.DrawRoundedRectangle(
-            &rounded_rect(inner, (radius - 1.1).max(0.0)),
-            &brush,
-            1.1,
+            &rounded_rect(inner, (radius - 0.5).max(0.0)),
+            &grad,
+            1.0,
             None,
         );
+    }
+
+    // 3. Whisper-thin top curve specular catchlight (0.6px, zero chalky ring).
+    if theme.specular_top.a > 0.01 && pill.w >= 30.0 && pill.h >= 24.0 {
+        let s_stops = [
+            D2D1_GRADIENT_STOP {
+                position: 0.0,
+                color: to_d2d_color(theme.specular_top),
+            },
+            D2D1_GRADIENT_STOP {
+                position: 0.28,
+                color: to_d2d_color(theme.specular_top.with_alpha(0.0)),
+            },
+            D2D1_GRADIENT_STOP {
+                position: 1.0,
+                color: to_d2d_color(theme.specular_top.with_alpha(0.0)),
+            },
+        ];
+        let s_col = unsafe {
+            ID2D1RenderTarget::CreateGradientStopCollection(
+                dc,
+                &s_stops,
+                D2D1_GAMMA_2_2,
+                D2D1_EXTEND_MODE_CLAMP,
+            )?
+        };
+        let s_grad = unsafe { dc.CreateLinearGradientBrush(&lg_props, None, &s_col)? };
+        let spec_rect = RectF::new(pill.x + 1.2, pill.y + 1.0, pill.w - 2.4, pill.h - 2.0);
+        unsafe {
+            dc.DrawRoundedRectangle(
+                &rounded_rect(spec_rect, (radius - 1.0).max(0.0)),
+                &s_grad,
+                0.6,
+                None,
+            );
+        }
     }
     Ok(())
 }
@@ -394,14 +378,19 @@ pub fn paint_frame(d2d: &mut D2dContext, model: &IslandModel) -> Result<()> {
         }));
     }
 
-    // 1. Outer-only layered drop shadow (punched clean inside the pill so glass stays luminous!).
+    // 1. Deep, soft floating drop shadow (4 layers), punched 100% clean inside the glass.
     if theme.shadow_alpha > 0.01 {
-        for (expand, y_off, alpha_mul) in [(11.0, 6.0, 0.16), (6.0, 3.0, 0.24), (2.5, 1.5, 0.28)] {
+        for (expand, y_off, alpha_mul) in [
+            (16.0, 8.0, 0.11),
+            (10.0, 5.0, 0.16),
+            (5.0, 2.5, 0.22),
+            (2.0, 1.0, 0.24),
+        ] {
             let sr = RectF::new(
                 pill.x - expand,
-                pill.y - expand * 0.35 + y_off,
+                pill.y - expand * 0.30 + y_off,
                 pill.w + expand * 2.0,
-                pill.h + expand * 1.45,
+                pill.h + expand * 1.40,
             );
             let sb = set_color(
                 brush,
@@ -411,7 +400,6 @@ pub fn paint_frame(d2d: &mut D2dContext, model: &IslandModel) -> Result<()> {
                 dc.FillRoundedRectangle(&rounded_rect(sr, r + expand), sb);
             }
         }
-        // Punch out the interior completely with COPY blend so shadow never darkens the blur.
         let clear = set_color(brush, ColorRgba::new(0.0, 0.0, 0.0, 0.0));
         unsafe {
             dc.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_COPY);
@@ -420,22 +408,14 @@ pub fn paint_frame(d2d: &mut D2dContext, model: &IslandModel) -> Result<()> {
         }
     }
 
-    // 2. Luminous translucent glass fill + vertical surface sheen.
+    // 2. Neutral smoked translucent tint + subtle depth gradient.
     let fill = set_color(brush, theme.glass_tint);
     unsafe {
         dc.FillRoundedRectangle(&rounded_rect(pill, r), fill);
     }
-    paint_glass_sheen(
-        dc,
-        pill,
-        r,
-        theme
-            .sheen_top
-            .with_alpha((theme.sheen_top.a + hover * 0.06).clamp(0.0, 0.55)),
-        theme.sheen_bottom,
-    )?;
+    paint_glass_sheen(dc, pill, r, theme.sheen_top, theme.sheen_bottom)?;
 
-    // 3. Soft radial aura glow matching the EXACT pill radius `r` (fixes diagonal arc bug).
+    // 3. Soft radial aura glow matching exact radius `r`.
     if theme.aura_glow.a > 0.01 {
         paint_aura_glow(
             dc,
@@ -443,32 +423,22 @@ pub fn paint_frame(d2d: &mut D2dContext, model: &IslandModel) -> Result<()> {
             r,
             theme
                 .aura_glow
-                .with_alpha((theme.aura_glow.a + hover * 0.06).clamp(0.0, 0.50)),
+                .with_alpha((theme.aura_glow.a + hover * 0.05).clamp(0.0, 0.40)),
         )?;
     }
 
-    // 4. Cursor-following radial specular spotlight clipped strictly to the pill corners.
+    // 4. Zero-layer cursor-following specular spotlight.
     if translucent {
-        paint_cursor_spotlight(dc, &d2d.d2d_factory, pill, r, model.cursor_dip, hover)?;
+        paint_cursor_spotlight(dc, pill, r, model.cursor_dip, hover)?;
     }
 
-    // 5. Gradient luminous glass border + inner top specular bevel.
-    paint_gradient_border(
-        dc,
-        pill,
-        r,
-        theme
-            .border_top
-            .with_alpha((theme.border_top.a + hover * 0.14).clamp(0.0, 0.90)),
-        theme.border_bottom,
-        1.1,
-    )?;
-    paint_specular_highlight(dc, pill, r, theme.specular_top)?;
+    // 5. Defined double hairline border (dark outer silhouette + subtle light inner rim).
+    paint_double_rim(dc, brush, pill, r, theme, hover)?;
 
     // 6. State content with smooth geometry gating during morphs.
     match model.state {
         IslandState::Compact => {
-            if pill.w >= 140.0 && pill.h >= 28.0 {
+            if pill.w >= 140.0 && pill.h >= 26.0 {
                 paint_compact(
                     dc,
                     brush,
@@ -536,18 +506,18 @@ fn paint_compact(
     translucent: bool,
     hover: f32,
 ) -> Result<()> {
-    let dot_r = 4.3 + hover * 0.8;
+    let dot_r = 4.0 + hover * 0.7;
     let dot_center = Vector2 {
-        X: pill.x + 20.0,
+        X: pill.x + 19.0,
         Y: pill.center_y(),
     };
-    let halo = set_color(brush, theme.accent.with_alpha(0.28 + hover * 0.22));
+    let halo = set_color(brush, theme.accent.with_alpha(0.24 + hover * 0.22));
     unsafe {
         dc.FillEllipse(
             &D2D1_ELLIPSE {
                 point: dot_center,
-                radiusX: dot_r + 3.2,
-                radiusY: dot_r + 3.2,
+                radiusX: dot_r + 3.0,
+                radiusY: dot_r + 3.0,
             },
             halo,
         );
@@ -564,7 +534,7 @@ fn paint_compact(
         );
     }
 
-    let label_rect = RectF::new(pill.x + 36.0, pill.y, 94.0, pill.h);
+    let label_rect = RectF::new(pill.x + 34.0, pill.y, 94.0, pill.h);
     let label = if hover > 0.35 && model.private_mb > 0.0 {
         format!("{:.1} MB", model.private_mb)
     } else {
@@ -608,7 +578,7 @@ fn paint_orb(
         X: pill.center_x(),
         Y: pill.center_y(),
     };
-    let ring = set_color(brush, theme.accent.with_alpha(0.42 + hover * 0.28));
+    let ring = set_color(brush, theme.accent.with_alpha(0.38 + hover * 0.26));
     unsafe {
         dc.DrawEllipse(
             &D2D1_ELLIPSE {
@@ -617,7 +587,7 @@ fn paint_orb(
                 radiusY: 11.5 + hover * 1.2,
             },
             ring,
-            2.0,
+            1.8,
             None,
         );
     }
@@ -626,8 +596,8 @@ fn paint_orb(
         dc.FillEllipse(
             &D2D1_ELLIPSE {
                 point: center,
-                radiusX: 5.5 + hover * 1.1,
-                radiusY: 5.5 + hover * 1.1,
+                radiusX: 5.2 + hover * 1.0,
+                radiusY: 5.2 + hover * 1.0,
             },
             core,
         );
@@ -728,11 +698,8 @@ fn paint_expanded(
     let sec_col = theme
         .text_secondary
         .with_alpha(theme.text_secondary.a * alpha);
-    let accent_col = theme.accent.with_alpha(alpha);
-    let card_col = theme.card_bg.with_alpha(theme.card_bg.a * alpha);
-    let border_col = theme
-        .border_bottom
-        .with_alpha((theme.border_bottom.a + 0.08) * alpha);
+    let hairline = ColorRgba::new(1.0, 1.0, 1.0, 0.08 * alpha);
+    let active_hairline = ColorRgba::new(1.0, 1.0, 1.0, 0.16 * alpha);
 
     // Header
     draw_text(
@@ -746,20 +713,20 @@ fn paint_expanded(
         RectF::new(pill.x + 18.0, pill.y + 14.0, 220.0, 28.0),
         DWRITE_TEXT_ALIGNMENT_LEADING,
     )?;
-    let badge_rect = RectF::new(pill.right() - 140.0, pill.y + 17.0, 122.0, 22.0);
-    let badge_bg = set_color(brush, theme.accent.with_alpha(0.20 * alpha));
+    let badge_rect = RectF::new(pill.right() - 134.0, pill.y + 17.0, 116.0, 22.0);
+    let badge_bg = set_color(brush, ColorRgba::new(1.0, 1.0, 1.0, 0.08 * alpha));
     unsafe {
         dc.FillRoundedRectangle(&rounded_rect(badge_rect, 11.0), badge_bg);
     }
-    let badge_border = set_color(brush, accent_col.with_alpha(0.45 * alpha));
+    let badge_b = set_color(brush, hairline);
     unsafe {
-        dc.DrawRoundedRectangle(&rounded_rect(badge_rect, 11.0), badge_border, 0.7, None);
+        dc.DrawRoundedRectangle(&rounded_rect(badge_rect, 11.0), badge_b, 0.7, None);
     }
     draw_text(
         dc,
         scratch,
         brush,
-        prim_col,
+        sec_col,
         translucent,
         "Rust • DComp",
         &formats.metric_lbl,
@@ -767,19 +734,19 @@ fn paint_expanded(
         DWRITE_TEXT_ALIGNMENT_CENTER,
     )?;
 
-    // Telemetry card
+    // Telemetry card (soft surface, hairline outline — no harsh bright border).
     let card = RectF::new(pill.x + 18.0, pill.y + 52.0, pill.w - 36.0, 60.0);
-    let card_b = set_color(brush, card_col);
+    let card_b = set_color(brush, theme.card_bg.with_alpha(theme.card_bg.a * alpha));
     unsafe {
         dc.FillRoundedRectangle(&rounded_rect(card, 14.0), card_b);
     }
-    let border_b = set_color(brush, border_col);
+    let border_b = set_color(brush, hairline);
     unsafe {
-        dc.DrawRoundedRectangle(&rounded_rect(card, 14.0), border_b, 0.8, None);
+        dc.DrawRoundedRectangle(&rounded_rect(card, 14.0), border_b, 0.75, None);
     }
     let col_w = card.w / 3.0;
     let backdrop_label = match model.backdrop_mode {
-        "HostBackdropLiquidGlass" => "Liquid GPU",
+        "HostBackdropLiquidGlass" => "Live GPU",
         "HostBackdropGaussianBlur" => "GPU Blur",
         _ => "Solid",
     };
@@ -814,12 +781,15 @@ fn paint_expanded(
         )?;
     }
 
-    // Theme chips
+    // Theme chips (Smooth style: clean tonal pills, zero heavy outline).
     let btns = ExpandedButtons::for_pill(pill);
     for (id, rect) in btns.theme_chips {
         let active = model.theme == id;
+        let hovered = model.hovered_action == Some(ExpandedAction::SetTheme(id));
         let bg = if active {
             theme.chip_active_bg
+        } else if hovered {
+            theme.chip_hover_bg
         } else {
             theme.chip_bg
         };
@@ -827,20 +797,17 @@ fn paint_expanded(
         unsafe {
             dc.FillRoundedRectangle(&rounded_rect(rect, 10.0), bg_b);
         }
-        let stroke = set_color(brush, if active { accent_col } else { border_col });
-        unsafe {
-            dc.DrawRoundedRectangle(
-                &rounded_rect(rect, 10.0),
-                stroke,
-                if active { 1.0 } else { 0.7 },
-                None,
-            );
+        if active {
+            let stroke = set_color(brush, active_hairline);
+            unsafe {
+                dc.DrawRoundedRectangle(&rounded_rect(rect, 10.0), stroke, 0.75, None);
+            }
         }
         draw_text(
             dc,
             scratch,
             brush,
-            if active { prim_col } else { sec_col },
+            if active || hovered { prim_col } else { sec_col },
             translucent,
             id.label(),
             &formats.chip,
@@ -849,14 +816,25 @@ fn paint_expanded(
         )?;
     }
 
+    // Action chips
     let action_items = [
-        (btns.orb_btn, "Bolita", false),
-        (btns.toast_btn, "Toast", false),
-        (btns.collapse_btn, "Contraer", true),
+        (btns.orb_btn, "Bolita", ExpandedAction::EnterOrb, false),
+        (btns.toast_btn, "Toast", ExpandedAction::DemoToast, false),
+        (
+            btns.collapse_btn,
+            "Contraer",
+            ExpandedAction::Collapse,
+            true,
+        ),
     ];
-    for (rect, label, is_primary) in action_items {
+    for (rect, label, action, is_primary) in action_items {
+        let hovered = model.hovered_action == Some(action);
         let bg = if is_primary {
-            theme.accent.with_alpha(0.26 * alpha)
+            theme
+                .accent
+                .with_alpha((if hovered { 0.32 } else { 0.22 }) * alpha)
+        } else if hovered {
+            theme.chip_hover_bg.with_alpha(theme.chip_hover_bg.a * alpha)
         } else {
             theme.chip_bg.with_alpha(theme.chip_bg.a * alpha)
         };
@@ -864,9 +842,11 @@ fn paint_expanded(
         unsafe {
             dc.FillRoundedRectangle(&rounded_rect(rect, 10.0), bg_b);
         }
-        let stroke = set_color(brush, if is_primary { accent_col } else { border_col });
-        unsafe {
-            dc.DrawRoundedRectangle(&rounded_rect(rect, 10.0), stroke, 0.8, None);
+        if is_primary {
+            let stroke = set_color(brush, theme.accent.with_alpha(0.32 * alpha));
+            unsafe {
+                dc.DrawRoundedRectangle(&rounded_rect(rect, 10.0), stroke, 0.75, None);
+            }
         }
         draw_text(
             dc,

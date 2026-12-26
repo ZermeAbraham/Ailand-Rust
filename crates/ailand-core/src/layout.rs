@@ -4,8 +4,8 @@ use crate::state::IslandState;
 use crate::theme::ThemeId;
 
 pub const COMPACT_W: f32 = 216.0;
-pub const COMPACT_H: f32 = 38.0;
-pub const COMPACT_RADIUS: f32 = 19.0;
+pub const COMPACT_H: f32 = 36.0;
+pub const COMPACT_RADIUS: f32 = 18.0;
 
 pub const EXPANDED_W: f32 = 480.0;
 pub const EXPANDED_H: f32 = 216.0;

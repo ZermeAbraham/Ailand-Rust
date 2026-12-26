@@ -7,8 +7,9 @@ use ailand_core::{
     IslandModel, IslandState, ScreenRect, StageMode, ThemeId,
 };
 use ailand_render::{RenderBackend, RenderEngine};
-use windows::core::{w, Result};
+use windows::core::{w, BOOL, Result};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_HOSTBACKDROPBRUSH};
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -229,20 +230,22 @@ impl AppState {
         self.last_tick = now;
 
         let still_animating = self.model.step(dt);
-        let mut shrank = false;
-        if !still_animating && !self.model.hovered {
-            let needed = self.model.required_stage_mode();
-            if needed != self.stage_mode {
-                self.ensure_stage_mode(needed);
-                shrank = needed != StageMode::FullStage;
+        let mut should_trim = false;
+        if !still_animating {
+            if !self.model.hovered {
+                let needed = self.model.required_stage_mode();
+                if needed != self.stage_mode {
+                    self.ensure_stage_mode(needed);
+                }
             }
+            should_trim = true;
         }
-        if shrank {
+        if should_trim {
             self.render.trim_idle();
             self.refresh_telemetry();
         }
         let _ = self.render.render(&self.model, true);
-        if shrank {
+        if should_trim {
             self.render.trim_idle();
         }
         self.sync_anim_timer();
@@ -278,6 +281,11 @@ impl AppState {
 
         if inside {
             self.model.cursor_dip = Some((px, py));
+            self.model.hovered_action = if self.model.state == IslandState::Expanded {
+                hit_test_expanded(pill.rect, px, py)
+            } else {
+                None
+            };
             if self.leave_close_armed {
                 unsafe {
                     let _ = KillTimer(Some(self.hwnd), TIMER_LEAVE_CLOSE);
@@ -426,7 +434,7 @@ fn create_island_hwnd(x: i32, y: i32, w: i32, h: i32) -> Result<HWND> {
     }
     let ex_style =
         WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP;
-    unsafe {
+    let hwnd = unsafe {
         CreateWindowExW(
             ex_style,
             class_name,
@@ -440,8 +448,20 @@ fn create_island_hwnd(x: i32, y: i32, w: i32, h: i32) -> Result<HWND> {
             Some(HMENU::default()),
             Some(hinstance.into()),
             None,
-        )
+        )?
+    };
+    // Required on Windows 11 so `CreateHostBackdropBrush()` samples the live desktop behind us
+    // instead of returning solid black.
+    let use_host_backdrop = BOOL::from(true);
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_HOSTBACKDROPBRUSH,
+            (&use_host_backdrop as *const BOOL).cast(),
+            std::mem::size_of::<BOOL>() as u32,
+        );
     }
+    Ok(hwnd)
 }
 
 unsafe extern "system" fn wnd_proc(

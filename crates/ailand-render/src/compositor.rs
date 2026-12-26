@@ -113,8 +113,8 @@ impl CompositionHost {
     /// Updates the rounded GPU backdrop clip using physical pixels (`rect * dpi_scale`).
     pub fn update_clip(&self, rect_dip: RectF, radius_dip: f32, dpi_scale: f32) -> Result<()> {
         let s = dpi_scale.max(0.5);
-        // Tiny inset keeps the blurred backdrop strictly inside the anti-aliased D2D glass border.
-        let inset = 0.5;
+        // Tight inset aligns the blurred backdrop flush behind our hairline double rim.
+        let inset = 0.25;
         let w = (rect_dip.w - inset * 2.0).max(1.0) * s;
         let h = (rect_dip.h - inset * 2.0).max(1.0) * s;
         let r = (radius_dip - inset).clamp(0.0, rect_dip.w.min(rect_dip.h) * 0.5) * s;

@@ -2,7 +2,6 @@
 
 use ailand_core::RectF;
 use windows::core::{Interface, Result};
-use windows_numerics::Vector2;
 use windows::System::DispatcherQueueController;
 use windows::UI::Composition::Desktop::DesktopWindowTarget;
 use windows::UI::Composition::{
@@ -15,6 +14,7 @@ use windows::Win32::System::WinRT::Composition::{ICompositorDesktopInterop, ICom
 use windows::Win32::System::WinRT::{
     CreateDispatcherQueueController, DispatcherQueueOptions, DQTAT_COM_NONE, DQTYPE_THREAD_CURRENT,
 };
+use windows_numerics::Vector2;
 
 use crate::backdrop::create_backdrop_brush;
 
@@ -27,13 +27,22 @@ pub struct CompositionHost {
     backdrop_geometry: CompositionRoundedRectangleGeometry,
     _backdrop_clip: CompositionGeometricClip,
     content_visual: SpriteVisual,
-    current_sigma: f32,
+    current_key: (i32, i32),
     backdrop_mode: &'static str,
-    brush_cache: Vec<(i32, CompositionBrush, &'static str)>,
+    brush_cache: Vec<((i32, i32), CompositionBrush, &'static str)>,
+}
+
+fn effect_key(blur_sigma: f32, saturation: f32) -> (i32, i32) {
+    ((blur_sigma * 10.0).round() as i32, (saturation * 100.0).round() as i32)
 }
 
 impl CompositionHost {
-    pub fn new(hwnd: HWND, swap_chain: &IDXGISwapChain1, blur_sigma: f32) -> Result<Self> {
+    pub fn new(
+        hwnd: HWND,
+        swap_chain: &IDXGISwapChain1,
+        blur_sigma: f32,
+        saturation: f32,
+    ) -> Result<Self> {
         let dq_options = DispatcherQueueOptions {
             dwSize: std::mem::size_of::<DispatcherQueueOptions>() as u32,
             threadType: DQTYPE_THREAD_CURRENT,
@@ -50,9 +59,11 @@ impl CompositionHost {
 
         // Backdrop visual with rounded geometric clip driven by the exact spring pill rect.
         let backdrop_visual = compositor.CreateSpriteVisual()?;
-        let (backdrop_brush, backdrop_mode) = create_backdrop_brush(&compositor, blur_sigma)?;
+        let (backdrop_brush, backdrop_mode) =
+            create_backdrop_brush(&compositor, blur_sigma, saturation)?;
         backdrop_visual.SetBrush(&backdrop_brush)?;
-        let brush_cache = vec![((blur_sigma * 10.0).round() as i32, backdrop_brush, backdrop_mode)];
+        let key = effect_key(blur_sigma, saturation);
+        let brush_cache = vec![(key, backdrop_brush, backdrop_mode)];
 
         let backdrop_geometry = compositor.CreateRoundedRectangleGeometry()?;
         let backdrop_clip = compositor.CreateGeometricClipWithGeometry(&backdrop_geometry)?;
@@ -78,7 +89,7 @@ impl CompositionHost {
             backdrop_geometry,
             _backdrop_clip: backdrop_clip,
             content_visual,
-            current_sigma: blur_sigma,
+            current_key: key,
             backdrop_mode,
             brush_cache,
         })
@@ -102,7 +113,7 @@ impl CompositionHost {
     /// Updates the rounded GPU backdrop clip using physical pixels (`rect * dpi_scale`).
     pub fn update_clip(&self, rect_dip: RectF, radius_dip: f32, dpi_scale: f32) -> Result<()> {
         let s = dpi_scale.max(0.5);
-        // Inset by 0.5px slightly so the GPU blur never bleeds outside the anti-aliased D2D border.
+        // Tiny inset keeps the blurred backdrop strictly inside the anti-aliased D2D glass border.
         let inset = 0.5;
         let w = (rect_dip.w - inset * 2.0).max(1.0) * s;
         let h = (rect_dip.h - inset * 2.0).max(1.0) * s;
@@ -112,24 +123,36 @@ impl CompositionHost {
             Y: (rect_dip.y + inset) * s,
         })?;
         self.backdrop_geometry.SetSize(Vector2 { X: w, Y: h })?;
-        self.backdrop_geometry.SetCornerRadius(Vector2 { X: r, Y: r })?;
+        self.backdrop_geometry
+            .SetCornerRadius(Vector2 { X: r, Y: r })?;
         Ok(())
     }
 
-    pub fn set_backdrop_theme(&mut self, visible: bool, blur_sigma: f32) -> Result<()> {
+    pub fn set_backdrop_theme(
+        &mut self,
+        visible: bool,
+        blur_sigma: f32,
+        saturation: f32,
+    ) -> Result<()> {
         self.backdrop_visual.SetIsVisible(visible)?;
-        if visible && (blur_sigma - self.current_sigma).abs() > 0.25 {
-            let key = (blur_sigma * 10.0).round() as i32;
-            if let Some((_k, cached_brush, mode)) = self.brush_cache.iter().find(|(k, _, _)| *k == key) {
+        if !visible {
+            return Ok(());
+        }
+        let key = effect_key(blur_sigma, saturation);
+        if key != self.current_key {
+            if let Some((_k, cached_brush, mode)) =
+                self.brush_cache.iter().find(|(k, _, _)| *k == key)
+            {
                 self.backdrop_visual.SetBrush(cached_brush)?;
                 self.backdrop_mode = mode;
             } else {
-                let (brush, mode) = create_backdrop_brush(&self.compositor, blur_sigma)?;
+                let (brush, mode) =
+                    create_backdrop_brush(&self.compositor, blur_sigma, saturation)?;
                 self.backdrop_visual.SetBrush(&brush)?;
                 self.brush_cache.push((key, brush, mode));
                 self.backdrop_mode = mode;
             }
-            self.current_sigma = blur_sigma;
+            self.current_key = key;
         }
         Ok(())
     }

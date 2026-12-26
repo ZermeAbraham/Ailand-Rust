@@ -31,9 +31,14 @@ impl RenderEngine {
     ) -> Result<Self> {
         let spec = theme_spec(initial_theme);
         let d2d = D2dContext::new(width_px, height_px, dpi, backend)?;
-        let mut host = CompositionHost::new(hwnd, &d2d.swap_chain, spec.blur_sigma)?;
+        let mut host =
+            CompositionHost::new(hwnd, &d2d.swap_chain, spec.blur_sigma, spec.blur_saturation)?;
         host.resize_surface(width_px as f32, height_px as f32)?;
-        host.set_backdrop_theme(initial_theme.uses_backdrop_blur(), spec.blur_sigma)?;
+        host.set_backdrop_theme(
+            initial_theme.uses_backdrop_blur(),
+            spec.blur_sigma,
+            spec.blur_saturation,
+        )?;
         Ok(Self {
             d2d,
             host,
@@ -62,8 +67,11 @@ impl RenderEngine {
 
     pub fn render(&mut self, model: &IslandModel, vsync: bool) -> Result<()> {
         let spec = theme_spec(model.theme);
-        self.host
-            .set_backdrop_theme(model.theme.uses_backdrop_blur(), spec.blur_sigma)?;
+        self.host.set_backdrop_theme(
+            model.theme.uses_backdrop_blur(),
+            spec.blur_sigma,
+            spec.blur_saturation,
+        )?;
         let pill = model.current_pill();
         self.host.update_clip(pill.rect, pill.radius, self.dpi_scale)?;
         painter::paint_frame(&mut self.d2d, model)?;

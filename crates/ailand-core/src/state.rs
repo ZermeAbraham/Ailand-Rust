@@ -1,12 +1,12 @@
-//! Pure state machine coordinating island modes, springs, toasts, and telemetry.
+//! Pure state machine coordinating island modes, elastic springs, toasts, and telemetry.
 
 use crate::layout::{
-    compute_target_pill, max_stage_size_dip, stage_size_dip, ExpandedAction, PillGeometry,
-    SHADOW_MARGIN,
+    compute_target_pill, compute_target_pill_in_mode, stage_size_for_mode, ExpandedAction,
+    PillGeometry, RectF, StageMode, SHADOW_MARGIN,
 };
 use crate::motion::{
-    Spring1D, SpringParams, SpringRect, SPRING_COLLAPSE, SPRING_EXPAND, SPRING_HOVER, SPRING_ORB,
-    SPRING_TOAST,
+    Spring1D, SpringParams, SpringRect, SPRING_COLLAPSE, SPRING_EXPAND, SPRING_HOVER,
+    SPRING_HOVER_POP, SPRING_ORB, SPRING_TOAST,
 };
 use crate::theme::ThemeId;
 
@@ -52,6 +52,8 @@ pub struct IslandModel {
     pub theme: ThemeId,
     pub hovered: bool,
     pub hover_spring: Spring1D,
+    pub hover_pop_spring: Spring1D,
+    pub cursor_dip: Option<(f32, f32)>,
     pub pill_spring: SpringRect,
     pub toast: Option<ToastData>,
     pub stage_w_dip: f32,
@@ -71,7 +73,7 @@ impl Default for IslandModel {
 
 impl IslandModel {
     pub fn new() -> Self {
-        let (stage_w_dip, stage_h_dip) = stage_size_dip(IslandState::Compact, true);
+        let (stage_w_dip, stage_h_dip) = stage_size_for_mode(StageMode::TightCompact);
         let initial_pill = compute_target_pill(IslandState::Compact, stage_w_dip, SHADOW_MARGIN);
         Self {
             state: IslandState::Compact,
@@ -79,6 +81,8 @@ impl IslandModel {
             theme: ThemeId::LiquidGlass,
             hovered: false,
             hover_spring: Spring1D::new(0.0),
+            hover_pop_spring: Spring1D::new(0.0),
+            cursor_dip: None,
             pill_spring: SpringRect::from_geometry(initial_pill),
             toast: None,
             stage_w_dip,
@@ -91,26 +95,64 @@ impl IslandModel {
         }
     }
 
+    /// Returns the rendered pill geometry with elastic hover pop-up applied.
     pub fn current_pill(&self) -> PillGeometry {
-        self.pill_spring.current()
+        let base = self.pill_spring.current();
+        let pop = self.hover_pop_spring.value;
+        if pop.abs() < 0.001 || !matches!(self.state, IslandState::Compact | IslandState::Orb) {
+            return base;
+        }
+        let (dw, dh, dy) = match self.state {
+            IslandState::Compact => (16.0 * pop, 5.0 * pop, 1.5 * pop),
+            IslandState::Orb => (7.0 * pop, 7.0 * pop, 1.0 * pop),
+            IslandState::Expanded | IslandState::Toast => (0.0, 0.0, 0.0),
+        };
+        let w = (base.rect.w + dw).max(12.0);
+        let h = (base.rect.h + dh).max(12.0);
+        let r = (base.radius + dh * 0.5).clamp(0.0, w.min(h) * 0.5);
+        PillGeometry {
+            rect: RectF::new(
+                base.rect.center_x() - w * 0.5,
+                base.rect.center_y() - h * 0.5 + dy,
+                w,
+                h,
+            ),
+            radius: r,
+        }
+    }
+
+    /// Exact `StageMode` required for the current state and pill spring.
+    pub fn required_stage_mode(&self) -> StageMode {
+        if matches!(self.state, IslandState::Expanded | IslandState::Toast) {
+            return StageMode::FullStage;
+        }
+        if !self.pill_spring.is_settled() {
+            return StageMode::FullStage;
+        }
+        match self.state {
+            IslandState::Compact => StageMode::TightCompact,
+            IslandState::Orb => StageMode::TightOrb,
+            IslandState::Expanded | IslandState::Toast => StageMode::FullStage,
+        }
     }
 
     pub fn is_settled(&self) -> bool {
         self.pill_spring.is_settled()
             && self.hover_spring.is_settled(0.004, 0.02)
+            && self.hover_pop_spring.is_settled(0.004, 0.02)
             && self.state != IslandState::Toast
     }
 
     pub fn needs_animation_timer(&self) -> bool {
         !self.pill_spring.is_settled()
             || !self.hover_spring.is_settled(0.004, 0.02)
+            || !self.hover_pop_spring.is_settled(0.004, 0.02)
             || self.state == IslandState::Toast
     }
 
-    /// Returns whether the stage HWND should currently be expanded to max size.
+    /// Returns whether the stage HWND should currently be expanded to full size.
     pub fn wants_max_stage(&self) -> bool {
-        matches!(self.state, IslandState::Expanded | IslandState::Toast)
-            || !self.pill_spring.is_settled()
+        self.required_stage_mode() == StageMode::FullStage
     }
 
     /// Updates the logical stage size while preserving the animated pill's visual center.
@@ -122,11 +164,33 @@ impl IslandModel {
         self.stage_w_dip = new_w;
         self.stage_h_dip = new_h;
         self.pill_spring.rebase_center_x(old_w, new_w);
+        if let Some((cx, cy)) = self.cursor_dip {
+            self.cursor_dip = Some((cx + (new_w - old_w) * 0.5, cy));
+        }
         let target = compute_target_pill(self.state, new_w, SHADOW_MARGIN);
         self.pill_spring.set_target(target);
     }
 
-    /// Transitions to a new state and automatically expands the stage if needed.
+    /// Immediately snaps the pill geometry to the target state (used for `--start-expanded`).
+    pub fn snap_to_state(&mut self, next: IslandState) {
+        self.state = next;
+        if next != IslandState::Toast {
+            self.toast = None;
+        }
+        let mode = match next {
+            IslandState::Expanded | IslandState::Toast => StageMode::FullStage,
+            IslandState::Compact => StageMode::TightCompact,
+            IslandState::Orb => StageMode::TightOrb,
+        };
+        let (sw, sh) = stage_size_for_mode(mode);
+        self.stage_w_dip = sw;
+        self.stage_h_dip = sh;
+        let target = compute_target_pill_in_mode(next, sw, SHADOW_MARGIN, 0.0);
+        self.pill_spring.snap(target);
+        self.hover_pop_spring.snap(0.0);
+    }
+
+    /// Transitions to a new state and automatically requests FullStage when needed.
     pub fn transition_to(&mut self, next: IslandState) {
         if next != IslandState::Toast {
             self.toast = None;
@@ -141,8 +205,9 @@ impl IslandModel {
         self.state = next;
 
         if matches!(next, IslandState::Expanded | IslandState::Toast) {
-            let (mw, mh) = max_stage_size_dip();
+            let (mw, mh) = stage_size_for_mode(StageMode::FullStage);
             self.sync_stage_size(mw, mh);
+            self.hover_pop_spring.set_target(0.0);
         }
         let target = compute_target_pill(next, self.stage_w_dip, SHADOW_MARGIN);
         self.pill_spring.set_target(target);
@@ -153,7 +218,16 @@ impl IslandModel {
             return;
         }
         self.hovered = hovered;
-        self.hover_spring.set_target(if hovered { 1.0 } else { 0.0 });
+        let target = if hovered { 1.0 } else { 0.0 };
+        self.hover_spring.set_target(target);
+        if matches!(self.state, IslandState::Compact | IslandState::Orb) {
+            self.hover_pop_spring.set_target(target);
+        } else {
+            self.hover_pop_spring.set_target(0.0);
+        }
+        if !hovered {
+            self.cursor_dip = None;
+        }
     }
 
     pub fn trigger_toast(
@@ -180,7 +254,7 @@ impl IslandModel {
             ExpandedAction::DemoToast => {
                 self.trigger_toast(
                     "Ailand Native • Rust",
-                    "HostBackdropBlur + DirectComposition activo",
+                    "Liquid Glass + DirectComposition activo",
                     3.0,
                 );
             }
@@ -197,6 +271,9 @@ impl IslandModel {
 
         self.hover_spring.step(clamped_dt, SPRING_HOVER);
         let hover_active = !self.hover_spring.settle_if_close(0.004, 0.02);
+
+        self.hover_pop_spring.step(clamped_dt, SPRING_HOVER_POP);
+        let pop_active = !self.hover_pop_spring.settle_if_close(0.004, 0.02);
 
         let mut toast_active = false;
         if self.state == IslandState::Toast {
@@ -215,7 +292,7 @@ impl IslandModel {
             }
         }
 
-        pill_active || hover_active || toast_active
+        pill_active || hover_active || pop_active || toast_active
     }
 }
 
@@ -223,15 +300,16 @@ impl IslandModel {
 mod tests {
     use super::*;
     use crate::layout::{
-        compute_stage_bounds, hit_test_expanded, rounded_rect_contains, ExpandedButtons, RectF,
-        ScreenRect, COMPACT_H, COMPACT_W, EXPANDED_H, EXPANDED_W, ORB_SIZE,
+        compute_stage_bounds, hit_test_expanded, rounded_rect_contains, ExpandedButtons,
+        ScreenRect, COMPACT_H, COMPACT_W, EXPANDED_H, EXPANDED_W, HOVER_POP_H, HOVER_POP_W,
+        ORB_SIZE, OVERSHOOT_PAD,
     };
 
     #[test]
     fn spring_converges_and_settles() {
         let mut s = Spring1D::new(0.0);
         s.set_target(100.0);
-        for _ in 0..180 {
+        for _ in 0..240 {
             s.step(1.0 / 60.0, SPRING_EXPAND);
         }
         assert!(s.is_settled(0.2, 0.5), "spring did not settle: {s:?}");
@@ -242,7 +320,6 @@ mod tests {
     fn rounded_rect_hit_test_rejects_corners() {
         let r = RectF::new(10.0, 10.0, 100.0, 40.0);
         assert!(rounded_rect_contains(r, 20.0, 60.0, 30.0));
-        // Outer corner square inside AABB but outside radius arc.
         assert!(!rounded_rect_contains(r, 20.0, 11.0, 11.0));
         assert!(!rounded_rect_contains(r, 20.0, 5.0, 30.0));
     }
@@ -260,17 +337,59 @@ mod tests {
             compute_stage_bounds(IslandState::Expanded, true, screen, 1.0, 0.0);
         assert!(cw < ew);
         assert!(ch < eh);
-        assert_eq!(cw as f32, COMPACT_W + SHADOW_MARGIN * 2.0);
-        assert_eq!(ch as f32, COMPACT_H + SHADOW_MARGIN * 2.0);
-        assert_eq!(ew as f32, EXPANDED_W + SHADOW_MARGIN * 2.0);
-        assert_eq!(eh as f32, EXPANDED_H + SHADOW_MARGIN * 2.0);
+        assert_eq!(cw as f32, COMPACT_W + HOVER_POP_W + SHADOW_MARGIN * 2.0);
+        assert_eq!(ch as f32, COMPACT_H + HOVER_POP_H + SHADOW_MARGIN * 2.0);
+        assert_eq!(
+            ew as f32,
+            EXPANDED_W + OVERSHOOT_PAD * 2.0 + SHADOW_MARGIN * 2.0
+        );
+        assert_eq!(
+            eh as f32,
+            EXPANDED_H + OVERSHOOT_PAD * 2.0 + SHADOW_MARGIN * 2.0
+        );
         assert_eq!(cx + cw / 2, 1280);
         assert_eq!(ex + ew / 2, 1280);
     }
 
     #[test]
+    fn hovering_compact_then_expanding_always_requests_full_stage() {
+        let mut model = IslandModel::new();
+        assert_eq!(model.required_stage_mode(), StageMode::TightCompact);
+
+        model.set_hovered(true);
+        model.step(1.0 / 60.0);
+        assert!(model.hover_pop_spring.value > 0.0);
+        // Hover bounce stays inside TightCompact while still in Compact.
+        assert_eq!(model.required_stage_mode(), StageMode::TightCompact);
+
+        // Expanding while hovered MUST always request FullStage (regression test for clipping bug).
+        model.transition_to(IslandState::Expanded);
+        assert_eq!(model.required_stage_mode(), StageMode::FullStage);
+        assert!(model.wants_max_stage());
+    }
+
+    #[test]
+    fn expand_overshoot_fits_inside_full_stage() {
+        let mut model = IslandModel::new();
+        model.transition_to(IslandState::Expanded);
+        let (sw, sh) = stage_size_for_mode(StageMode::FullStage);
+        let mut max_w = 0.0f32;
+        let mut max_h = 0.0f32;
+        while model.step(1.0 / 60.0) {
+            let r = model.current_pill().rect;
+            max_w = max_w.max(r.w);
+            max_h = max_h.max(r.h);
+            assert!(r.x >= 0.0 && r.right() <= sw, "horizontal clip: {r:?} in {sw}");
+            assert!(r.y >= 0.0 && r.bottom() <= sh, "vertical clip: {r:?} in {sh}");
+        }
+        assert!(max_w > EXPANDED_W, "expected elastic overshoot width > {EXPANDED_W}, got {max_w}");
+        assert!(max_h > EXPANDED_H, "expected elastic overshoot height > {EXPANDED_H}, got {max_h}");
+    }
+
+    #[test]
     fn expanded_buttons_hit_test_matches_all_controls() {
-        let pill = compute_target_pill(IslandState::Expanded, 508.0, SHADOW_MARGIN).rect;
+        let (sw, _) = stage_size_for_mode(StageMode::FullStage);
+        let pill = compute_target_pill(IslandState::Expanded, sw, SHADOW_MARGIN).rect;
         let btns = ExpandedButtons::for_pill(pill);
         for (id, rect) in btns.theme_chips {
             assert_eq!(
@@ -313,7 +432,7 @@ mod tests {
 
         model.trigger_toast("Hi", "Test", 1.0);
         assert_eq!(model.state, IslandState::Toast);
-        for _ in 0..160 {
+        for _ in 0..200 {
             if !model.step(1.0 / 60.0) {
                 break;
             }

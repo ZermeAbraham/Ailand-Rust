@@ -1,4 +1,4 @@
-//! Damped harmonic spring primitives for fluid island morphs.
+//! Damped harmonic spring primitives for fluid island morphs with elastic bounce.
 
 use crate::layout::{PillGeometry, RectF};
 
@@ -12,34 +12,40 @@ pub struct SpringParams {
     pub damping: f32,
 }
 
-/// Snappy, slightly under-damped spring for expanding into the hub.
+/// Satisfying elastic bounce (~9-10% overshoot) when expanding into the hub.
 pub const SPRING_EXPAND: SpringParams = SpringParams {
-    stiffness: 360.0,
+    stiffness: 390.0,
+    damping: 21.5,
+};
+
+/// Crisp micro-elastic spring when collapsing back to compact.
+pub const SPRING_COLLAPSE: SpringParams = SpringParams {
+    stiffness: 430.0,
     damping: 28.0,
 };
 
-/// Crisp critically-damped spring for collapsing back to compact.
-pub const SPRING_COLLAPSE: SpringParams = SpringParams {
-    stiffness: 420.0,
-    damping: 36.0,
+/// Bouncy pop spring for orb transitions.
+pub const SPRING_ORB: SpringParams = SpringParams {
+    stiffness: 410.0,
+    damping: 20.5,
 };
 
-/// Bouncy spring for orb transitions.
-pub const SPRING_ORB: SpringParams = SpringParams {
-    stiffness: 380.0,
+/// Smooth elastic spring for toast entry/exit.
+pub const SPRING_TOAST: SpringParams = SpringParams {
+    stiffness: 390.0,
     damping: 24.0,
 };
 
-/// Smooth spring for toast entry/exit.
-pub const SPRING_TOAST: SpringParams = SpringParams {
-    stiffness: 390.0,
-    damping: 31.0,
+/// Instant elastic pop spring on hover (inspired by Smooth's taskbar pop-up bounce).
+pub const SPRING_HOVER_POP: SpringParams = SpringParams {
+    stiffness: 520.0,
+    damping: 20.0,
 };
 
-/// Fast spring for hover glow feedback.
+/// Smooth spring for specular hover glow feedback.
 pub const SPRING_HOVER: SpringParams = SpringParams {
-    stiffness: 460.0,
-    damping: 34.0,
+    stiffness: 440.0,
+    damping: 32.0,
 };
 
 /// Scalar damped spring.

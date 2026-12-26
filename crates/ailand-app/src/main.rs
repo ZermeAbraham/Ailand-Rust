@@ -42,6 +42,7 @@ fn parse_backend(args: &[String]) -> RenderBackend {
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     let backend = parse_backend(&args);
+    let start_expanded = args.iter().any(|a| a == "--start-expanded");
 
     if args.iter().any(|a| a == "--smoke-test") {
         let report_path = parse_report_path(&args);
@@ -65,7 +66,7 @@ fn main() {
         return;
     }
 
-    if let Err(err) = IslandApp::run(backend) {
+    if let Err(err) = IslandApp::run(backend, start_expanded) {
         eprintln!("Ailand Native failed to start: {err}");
         std::process::exit(1);
     }

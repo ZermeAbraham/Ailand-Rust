@@ -6,14 +6,16 @@ pub mod state;
 pub mod theme;
 
 pub use layout::{
-    compute_stage_bounds, compute_target_pill, hit_test_expanded, rounded_rect_contains,
-    stage_size_dip, ExpandedAction, ExpandedButtons, PillGeometry, RectF, ScreenRect, COMPACT_H,
-    COMPACT_RADIUS, COMPACT_W, EXPANDED_H, EXPANDED_RADIUS, EXPANDED_W, ORB_SIZE, SHADOW_MARGIN,
-    TOAST_H, TOAST_RADIUS, TOAST_W, TOP_MARGIN,
+    compute_stage_bounds, compute_stage_bounds_for_mode, compute_target_pill,
+    compute_target_pill_in_mode, hit_test_expanded, rounded_rect_contains, stage_size_dip,
+    stage_size_for_mode, ExpandedAction, ExpandedButtons, PillGeometry, RectF, ScreenRect,
+    StageMode, COMPACT_H, COMPACT_RADIUS, COMPACT_W, EXPANDED_H, EXPANDED_RADIUS, EXPANDED_W,
+    HOVER_POP_H, HOVER_POP_W, ORB_SIZE, OVERSHOOT_PAD, SHADOW_MARGIN, TOAST_H, TOAST_RADIUS,
+    TOAST_W, TOP_MARGIN,
 };
 pub use motion::{
-    Spring1D, SpringParams, SpringRect, SPRING_COLLAPSE, SPRING_EXPAND, SPRING_HOVER, SPRING_ORB,
-    SPRING_TOAST,
+    Spring1D, SpringParams, SpringRect, SPRING_COLLAPSE, SPRING_EXPAND, SPRING_HOVER,
+    SPRING_HOVER_POP, SPRING_ORB, SPRING_TOAST,
 };
 pub use state::{IslandModel, IslandState, ToastData};
 pub use theme::{theme_spec, ColorRgba, ThemeId, ThemeSpec};

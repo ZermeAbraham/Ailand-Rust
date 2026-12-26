@@ -1,4 +1,4 @@
-//! Layout constants, dynamic stage sizing, and rounded-rect hit-testing.
+//! Layout constants, explicit StageMode sizing, and rounded-rect hit-testing.
 
 use crate::state::IslandState;
 use crate::theme::ThemeId;
@@ -18,8 +18,19 @@ pub const TOAST_W: f32 = 360.0;
 pub const TOAST_H: f32 = 52.0;
 pub const TOAST_RADIUS: f32 = 26.0;
 
-pub const SHADOW_MARGIN: f32 = 14.0;
+pub const SHADOW_MARGIN: f32 = 22.0;
+pub const HOVER_POP_W: f32 = 18.0;
+pub const HOVER_POP_H: f32 = 6.0;
+pub const OVERSHOOT_PAD: f32 = 34.0;
 pub const TOP_MARGIN: f32 = 8.0;
+
+/// Explicit HWND stage size category to guarantee expanded morphs are never clipped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StageMode {
+    TightCompact,
+    TightOrb,
+    FullStage,
+}
 
 /// Logical DIP rectangle.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -82,43 +93,74 @@ pub const fn state_pill_size(state: IslandState) -> (f32, f32, f32) {
     }
 }
 
-/// Maximum stage dimensions in logical DIPs (used while expanded, showing toast, or morphing).
-pub const fn max_stage_size_dip() -> (f32, f32) {
-    (
-        EXPANDED_W + SHADOW_MARGIN * 2.0,
-        EXPANDED_H + SHADOW_MARGIN * 2.0,
-    )
+/// Logical stage dimensions for each explicit `StageMode`.
+pub const fn stage_size_for_mode(mode: StageMode) -> (f32, f32) {
+    match mode {
+        StageMode::TightCompact => (
+            COMPACT_W + HOVER_POP_W + SHADOW_MARGIN * 2.0,
+            COMPACT_H + HOVER_POP_H + SHADOW_MARGIN * 2.0,
+        ),
+        StageMode::TightOrb => (
+            ORB_SIZE + 14.0 + SHADOW_MARGIN * 2.0,
+            ORB_SIZE + 14.0 + SHADOW_MARGIN * 2.0,
+        ),
+        StageMode::FullStage => (
+            EXPANDED_W + OVERSHOOT_PAD * 2.0 + SHADOW_MARGIN * 2.0,
+            EXPANDED_H + OVERSHOOT_PAD * 2.0 + SHADOW_MARGIN * 2.0,
+        ),
+    }
 }
 
-/// Tight stage dimensions in logical DIPs for a settled compact or orb state.
+/// Tight stage dimensions in logical DIPs for compatibility with existing callers.
 pub const fn stage_size_dip(state: IslandState, settled: bool) -> (f32, f32) {
     if !settled || matches!(state, IslandState::Expanded | IslandState::Toast) {
-        return max_stage_size_dip();
+        return stage_size_for_mode(StageMode::FullStage);
     }
-    let (pw, ph, _) = state_pill_size(state);
-    (pw + SHADOW_MARGIN * 2.0, ph + SHADOW_MARGIN * 2.0)
+    match state {
+        IslandState::Compact => stage_size_for_mode(StageMode::TightCompact),
+        IslandState::Orb => stage_size_for_mode(StageMode::TightOrb),
+        IslandState::Expanded | IslandState::Toast => stage_size_for_mode(StageMode::FullStage),
+    }
 }
 
 /// Computes the target pill rectangle centered horizontally within `stage_w`.
 pub fn compute_target_pill(state: IslandState, stage_w: f32, top_pad: f32) -> PillGeometry {
-    let (pw, ph, r) = state_pill_size(state);
+    compute_target_pill_in_mode(state, stage_w, top_pad, 0.0)
+}
+
+/// Computes the target pill rectangle including elastic hover pop-up scale.
+pub fn compute_target_pill_in_mode(
+    state: IslandState,
+    stage_w: f32,
+    top_pad: f32,
+    hover_pop: f32,
+) -> PillGeometry {
+    let (base_w, base_h, base_r) = state_pill_size(state);
+    let (dw, dh, dy) = match state {
+        IslandState::Compact => (16.0 * hover_pop, 5.0 * hover_pop, 1.5 * hover_pop),
+        IslandState::Orb => (7.0 * hover_pop, 7.0 * hover_pop, 1.0 * hover_pop),
+        IslandState::Expanded | IslandState::Toast => (0.0, 0.0, 0.0),
+    };
+    let pw = (base_w + dw).max(16.0);
+    let ph = (base_h + dh).max(16.0);
+    let r = (base_r + dh * 0.5).clamp(0.0, pw.min(ph) * 0.5);
     let x = ((stage_w - pw) * 0.5).max(0.0);
+    let y = (top_pad + dy).max(0.0);
     PillGeometry {
-        rect: RectF::new(x, top_pad, pw, ph),
+        rect: RectF::new(x, y, pw, ph),
         radius: r,
     }
 }
 
-/// Computes physical window bounds `(x, y, width, height)` for the stage HWND.
-pub fn compute_stage_bounds(
-    state: IslandState,
-    settled: bool,
+/// Computes physical window bounds `(x, y, width, height)` for an explicit `StageMode`.
+pub fn compute_stage_bounds_for_mode(
+    mode: StageMode,
     screen: ScreenRect,
     dpi_scale: f32,
     x_offset_dip: f32,
 ) -> (i32, i32, i32, i32) {
     let scale = dpi_scale.max(0.5);
-    let (dip_w, dip_h) = stage_size_dip(state, settled);
+    let (dip_w, dip_h) = stage_size_for_mode(mode);
     let phys_w = (dip_w * scale).round() as i32;
     let phys_h = (dip_h * scale).round() as i32;
     let center_x = screen.left + screen.width / 2 + (x_offset_dip * scale).round() as i32;
@@ -128,6 +170,24 @@ pub fn compute_stage_bounds(
     let x = raw_x.clamp(min_x, max_x);
     let y = screen.top + (TOP_MARGIN * scale).round() as i32;
     (x, y, phys_w.max(1), phys_h.max(1))
+}
+
+/// Computes physical window bounds `(x, y, width, height)` for state + settled flag.
+pub fn compute_stage_bounds(
+    state: IslandState,
+    settled: bool,
+    screen: ScreenRect,
+    dpi_scale: f32,
+    x_offset_dip: f32,
+) -> (i32, i32, i32, i32) {
+    let mode = if !settled || matches!(state, IslandState::Expanded | IslandState::Toast) {
+        StageMode::FullStage
+    } else if state == IslandState::Orb {
+        StageMode::TightOrb
+    } else {
+        StageMode::TightCompact
+    };
+    compute_stage_bounds_for_mode(mode, screen, dpi_scale, x_offset_dip)
 }
 
 /// Exact hit-test against a rounded rectangle.
@@ -184,7 +244,6 @@ impl ExpandedButtons {
         let pad_x = 18.0;
         let inner_w = pill.w - pad_x * 2.0;
 
-        // Theme chips row
         let theme_y = pill.y + 124.0;
         let theme_h = 30.0;
         let gap = 8.0;
@@ -209,7 +268,6 @@ impl ExpandedButtons {
             ),
         ];
 
-        // Action chips row
         let act_y = pill.y + 166.0;
         let act_h = 32.0;
         let act_w = (inner_w - gap * 2.0) / 3.0;

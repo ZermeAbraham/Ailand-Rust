@@ -1,10 +1,10 @@
-//! Win32 island host window, dynamic stage sizing, zero-polling timers, and smoke test.
+//! Win32 island host window, explicit StageMode management, hover bounce, and smoke test.
 
 use std::time::Instant;
 
 use ailand_core::{
-    compute_stage_bounds, hit_test_expanded, rounded_rect_contains, stage_size_dip, IslandModel,
-    IslandState, ScreenRect, ThemeId,
+    compute_stage_bounds_for_mode, hit_test_expanded, rounded_rect_contains, stage_size_for_mode,
+    IslandModel, IslandState, ScreenRect, StageMode, ThemeId,
 };
 use ailand_render::{RenderBackend, RenderEngine};
 use windows::core::{w, Result};
@@ -15,14 +15,13 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, KillTimer,
-    PostQuitMessage, RegisterClassExW, SetTimer, SetWindowPos, ShowWindow, TranslateMessage,
-    CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HMENU, HWND_TOPMOST, MSG, SWP_NOACTIVATE, SWP_NOZORDER,
-    SW_SHOWNOACTIVATE, WM_COMMAND, WM_DESTROY, WM_DPICHANGED, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
+    GetWindowLongPtrW, KillTimer, PostQuitMessage, RegisterClassExW, SetTimer, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HMENU,
+    HWND_TOPMOST, MSG, SWP_NOACTIVATE, SWP_NOZORDER, SW_SHOWNOACTIVATE, WM_COMMAND, WM_DESTROY,
+    WM_DPICHANGED, WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW,
+    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
-use windows::Win32::UI::WindowsAndMessaging::{GetWindowLongPtrW, SetWindowLongPtrW};
 
 use crate::monitor::{enable_per_monitor_dpi, primary_monitor_metrics};
 use crate::telemetry::{local_time_hhmm, sample_memory};
@@ -33,8 +32,12 @@ use crate::tray::{
 
 const TIMER_ANIM: usize = 1;
 const TIMER_MINUTE: usize = 2;
+const TIMER_HOVER_OPEN: usize = 3;
+const TIMER_LEAVE_CLOSE: usize = 4;
 const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
 const ANIM_INTERVAL_MS: u32 = 8; // ~120 Hz spring stepping while animating; killed immediately on settle.
+const HOVER_OPEN_DELAY_MS: u32 = 260;
+const LEAVE_CLOSE_DELAY_MS: u32 = 220;
 
 struct AppState {
     hwnd: HWND,
@@ -43,7 +46,10 @@ struct AppState {
     screen: ScreenRect,
     dpi: f32,
     scale: f32,
+    stage_mode: StageMode,
     anim_timer_active: bool,
+    hover_open_armed: bool,
+    leave_close_armed: bool,
     tracking_leave: bool,
     last_tick: Instant,
     x_offset_dip: f32,
@@ -56,8 +62,15 @@ impl AppState {
         dpi: f32,
         scale: f32,
         backend: RenderBackend,
+        start_expanded: bool,
     ) -> Result<Self> {
         let mut model = IslandModel::new();
+        let initial_mode = if start_expanded {
+            model.snap_to_state(IslandState::Expanded);
+            StageMode::FullStage
+        } else {
+            StageMode::TightCompact
+        };
         let (clock, _ms) = local_time_hhmm();
         model.clock_text = clock;
         let mem = sample_memory();
@@ -65,7 +78,7 @@ impl AppState {
         model.ws_mb = mem.working_set_mb;
 
         let (_x, _y, phys_w, phys_h) =
-            compute_stage_bounds(model.state, true, screen, scale, 0.0);
+            compute_stage_bounds_for_mode(initial_mode, screen, scale, 0.0);
         let render = RenderEngine::new(
             hwnd,
             phys_w as u32,
@@ -83,12 +96,15 @@ impl AppState {
             screen,
             dpi,
             scale,
+            stage_mode: initial_mode,
             anim_timer_active: false,
+            hover_open_armed: false,
+            leave_close_armed: false,
             tracking_leave: false,
             last_tick: Instant::now(),
             x_offset_dip: 0.0,
         };
-        app.apply_stage_geometry(true);
+        app.force_stage_geometry(initial_mode);
         app.refresh_telemetry();
         let _ = app.render.render(&app.model, true);
         Ok(app)
@@ -98,12 +114,46 @@ impl AppState {
         let mem = sample_memory();
         self.model.private_mb = mem.private_mb;
         self.model.ws_mb = mem.working_set_mb;
+        self.model.backdrop_mode = self.render.backdrop_mode();
     }
 
     fn schedule_minute_timer(&self) {
         let (_text, ms) = local_time_hhmm();
         unsafe {
             let _ = SetTimer(Some(self.hwnd), TIMER_MINUTE, ms, None);
+        }
+    }
+
+    fn cancel_hover_timers(&mut self) {
+        if self.hover_open_armed {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), TIMER_HOVER_OPEN);
+            }
+            self.hover_open_armed = false;
+        }
+        if self.leave_close_armed {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), TIMER_LEAVE_CLOSE);
+            }
+            self.leave_close_armed = false;
+        }
+    }
+
+    fn arm_hover_open(&mut self) {
+        if !self.hover_open_armed {
+            unsafe {
+                let _ = SetTimer(Some(self.hwnd), TIMER_HOVER_OPEN, HOVER_OPEN_DELAY_MS, None);
+            }
+            self.hover_open_armed = true;
+        }
+    }
+
+    fn arm_leave_close(&mut self) {
+        if !self.leave_close_armed {
+            unsafe {
+                let _ = SetTimer(Some(self.hwnd), TIMER_LEAVE_CLOSE, LEAVE_CLOSE_DELAY_MS, None);
+            }
+            self.leave_close_armed = true;
         }
     }
 
@@ -123,15 +173,11 @@ impl AppState {
         }
     }
 
-    fn apply_stage_geometry(&mut self, settled: bool) {
-        let (x, y, phys_w, phys_h) = compute_stage_bounds(
-            self.model.state,
-            settled,
-            self.screen,
-            self.scale,
-            self.x_offset_dip,
-        );
-        let (dip_w, dip_h) = stage_size_dip(self.model.state, settled);
+    fn force_stage_geometry(&mut self, mode: StageMode) {
+        self.stage_mode = mode;
+        let (x, y, phys_w, phys_h) =
+            compute_stage_bounds_for_mode(mode, self.screen, self.scale, self.x_offset_dip);
+        let (dip_w, dip_h) = stage_size_for_mode(mode);
         self.model.sync_stage_size(dip_w, dip_h);
         unsafe {
             let _ = SetWindowPos(
@@ -147,25 +193,32 @@ impl AppState {
         let _ = self.render.resize(phys_w as u32, phys_h as u32, self.dpi);
     }
 
-    fn transition_to(&mut self, next: IslandState) {
-        let was_max = !self.model.is_settled()
-            || matches!(self.model.state, IslandState::Expanded | IslandState::Toast);
-        self.model.transition_to(next);
-        if self.model.wants_max_stage() && !was_max {
-            self.apply_stage_geometry(false);
+    /// Single source of truth for stage transitions: guarantees the HWND always matches `target`.
+    fn ensure_stage_mode(&mut self, target: StageMode) {
+        if self.stage_mode == target {
+            return;
         }
+        self.force_stage_geometry(target);
+    }
+
+    fn transition_to(&mut self, next: IslandState) {
+        self.cancel_hover_timers();
+        if matches!(next, IslandState::Expanded | IslandState::Toast) {
+            self.ensure_stage_mode(StageMode::FullStage);
+        } else if self.stage_mode != StageMode::FullStage {
+            // Growing briefly during Orb/Compact transition keeps bounce overshoot unclipped.
+            self.ensure_stage_mode(StageMode::FullStage);
+        }
+        self.model.transition_to(next);
         self.refresh_telemetry();
         let _ = self.render.render(&self.model, true);
         self.sync_anim_timer();
     }
 
     fn trigger_toast(&mut self, title: &str, subtitle: &str, dur_sec: f32) {
-        let was_max = !self.model.is_settled()
-            || matches!(self.model.state, IslandState::Expanded | IslandState::Toast);
+        self.cancel_hover_timers();
+        self.ensure_stage_mode(StageMode::FullStage);
         self.model.trigger_toast(title, subtitle, dur_sec);
-        if !was_max {
-            self.apply_stage_geometry(false);
-        }
         let _ = self.render.render(&self.model, true);
         self.sync_anim_timer();
     }
@@ -176,14 +229,20 @@ impl AppState {
         self.last_tick = now;
 
         let still_animating = self.model.step(dt);
-        let settled_compact = !still_animating && !self.model.wants_max_stage();
-        if settled_compact {
-            self.apply_stage_geometry(true);
+        let mut shrank = false;
+        if !still_animating && !self.model.hovered {
+            let needed = self.model.required_stage_mode();
+            if needed != self.stage_mode {
+                self.ensure_stage_mode(needed);
+                shrank = needed != StageMode::FullStage;
+            }
+        }
+        if shrank {
             self.render.trim_idle();
             self.refresh_telemetry();
         }
         let _ = self.render.render(&self.model, true);
-        if settled_compact {
+        if shrank {
             self.render.trim_idle();
         }
         self.sync_anim_timer();
@@ -216,22 +275,48 @@ impl AppState {
         let py = py_phys / self.scale;
         let pill = self.model.current_pill();
         let inside = rounded_rect_contains(pill.rect, pill.radius, px, py);
-        if inside != self.model.hovered {
-            self.model.set_hovered(inside);
-            if inside {
-                self.refresh_telemetry();
+
+        if inside {
+            self.model.cursor_dip = Some((px, py));
+            if self.leave_close_armed {
+                unsafe {
+                    let _ = KillTimer(Some(self.hwnd), TIMER_LEAVE_CLOSE);
+                }
+                self.leave_close_armed = false;
             }
-            self.sync_anim_timer();
+            if !self.model.hovered {
+                self.model.set_hovered(true);
+                self.refresh_telemetry();
+                if self.model.state == IslandState::Compact {
+                    self.arm_hover_open();
+                }
+                self.sync_anim_timer();
+            }
             let _ = self.render.render(&self.model, false);
+        } else if self.model.hovered {
+            self.on_cursor_exited_pill();
         }
+    }
+
+    fn on_cursor_exited_pill(&mut self) {
+        self.model.set_hovered(false);
+        if self.hover_open_armed {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), TIMER_HOVER_OPEN);
+            }
+            self.hover_open_armed = false;
+        }
+        if self.model.state == IslandState::Expanded {
+            self.arm_leave_close();
+        }
+        self.sync_anim_timer();
+        let _ = self.render.render(&self.model, false);
     }
 
     fn on_mouse_leave(&mut self) {
         self.tracking_leave = false;
         if self.model.hovered {
-            self.model.set_hovered(false);
-            self.sync_anim_timer();
-            let _ = self.render.render(&self.model, false);
+            self.on_cursor_exited_pill();
         }
     }
 
@@ -250,8 +335,9 @@ impl AppState {
                 if let Some(action) = hit_test_expanded(pill.rect, px, py) {
                     let prev_state = self.model.state;
                     self.model.handle_expanded_action(action);
-                    if self.model.state != prev_state && self.model.wants_max_stage() {
-                        self.apply_stage_geometry(false);
+                    if self.model.state != prev_state {
+                        self.cancel_hover_timers();
+                        self.ensure_stage_mode(StageMode::FullStage);
                     }
                     self.refresh_telemetry();
                     let _ = self.render.render(&self.model, true);
@@ -275,19 +361,22 @@ impl AppState {
             CMD_MODE_ORB => self.transition_to(IslandState::Orb),
             CMD_DEMO_TOAST => self.trigger_toast(
                 "Ailand Native • Rust",
-                "HostBackdropBlur + DirectComposition activo",
+                "Liquid Glass + DirectComposition activo",
                 3.0,
             ),
             CMD_THEME_GLASS => {
                 self.model.theme = ThemeId::LiquidGlass;
+                self.refresh_telemetry();
                 let _ = self.render.render(&self.model, true);
             }
             CMD_THEME_AURA => {
                 self.model.theme = ThemeId::AlbumAura;
+                self.refresh_telemetry();
                 let _ = self.render.render(&self.model, true);
             }
             CMD_THEME_OLED => {
                 self.model.theme = ThemeId::OledPure;
+                self.refresh_telemetry();
                 let _ = self.render.render(&self.model, true);
             }
             CMD_QUIT => unsafe {
@@ -301,8 +390,7 @@ impl AppState {
         self.dpi = new_dpi.max(48.0);
         self.scale = (self.dpi / 96.0).max(0.5);
         self.screen = primary_monitor_metrics().screen;
-        let settled = !self.model.wants_max_stage();
-        self.apply_stage_geometry(settled);
+        self.force_stage_geometry(self.stage_mode);
         let _ = self.render.render(&self.model, true);
     }
 }
@@ -370,6 +458,20 @@ unsafe extern "system" fn wnd_proc(
                 match wparam.0 {
                     TIMER_ANIM => app.on_anim_tick(),
                     TIMER_MINUTE => app.on_minute_tick(),
+                    TIMER_HOVER_OPEN => {
+                        app.hover_open_armed = false;
+                        let _ = unsafe { KillTimer(Some(hwnd), TIMER_HOVER_OPEN) };
+                        if app.model.hovered && app.model.state == IslandState::Compact {
+                            app.transition_to(IslandState::Expanded);
+                        }
+                    }
+                    TIMER_LEAVE_CLOSE => {
+                        app.leave_close_armed = false;
+                        let _ = unsafe { KillTimer(Some(hwnd), TIMER_LEAVE_CLOSE) };
+                        if !app.model.hovered && app.model.state == IslandState::Expanded {
+                            app.transition_to(IslandState::Compact);
+                        }
+                    }
                     _ => {}
                 }
                 return LRESULT(0);
@@ -414,8 +516,9 @@ unsafe extern "system" fn wnd_proc(
                 return LRESULT(0);
             }
             WM_DESTROY => {
-                let _ = unsafe { KillTimer(Some(hwnd), TIMER_ANIM) };
-                let _ = unsafe { KillTimer(Some(hwnd), TIMER_MINUTE) };
+                for tid in [TIMER_ANIM, TIMER_MINUTE, TIMER_HOVER_OPEN, TIMER_LEAVE_CLOSE] {
+                    let _ = unsafe { KillTimer(Some(hwnd), tid) };
+                }
                 unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) };
                 unsafe { PostQuitMessage(0) };
                 return LRESULT(0);
@@ -434,12 +537,16 @@ pub struct IslandApp;
 
 impl IslandApp {
     /// Starts the interactive island message loop (0% CPU when springs settle).
-    pub fn run(backend: RenderBackend) -> Result<()> {
+    pub fn run(backend: RenderBackend, start_expanded: bool) -> Result<()> {
         enable_per_monitor_dpi();
         let _com = ComGuard::init()?;
         let metrics = primary_monitor_metrics();
-        let (x, y, w, h) =
-            compute_stage_bounds(IslandState::Compact, true, metrics.screen, metrics.scale, 0.0);
+        let mode = if start_expanded {
+            StageMode::FullStage
+        } else {
+            StageMode::TightCompact
+        };
+        let (x, y, w, h) = compute_stage_bounds_for_mode(mode, metrics.screen, metrics.scale, 0.0);
         let hwnd = create_island_hwnd(x, y, w, h)?;
 
         let mut state = Box::new(AppState::new(
@@ -448,6 +555,7 @@ impl IslandApp {
             metrics.dpi,
             metrics.scale,
             backend,
+            start_expanded,
         )?);
         let state_ptr: *mut AppState = &mut *state;
         unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize) };
@@ -477,10 +585,17 @@ impl IslandApp {
         let _com = ComGuard::init()?;
         let metrics = primary_monitor_metrics();
         let (x, y, w, h) =
-            compute_stage_bounds(IslandState::Compact, true, metrics.screen, metrics.scale, 0.0);
+            compute_stage_bounds_for_mode(StageMode::TightCompact, metrics.screen, metrics.scale, 0.0);
         let hwnd = create_island_hwnd(x, y, w, h)?;
 
-        let mut state = AppState::new(hwnd, metrics.screen, metrics.dpi, metrics.scale, backend)?;
+        let mut state = AppState::new(
+            hwnd,
+            metrics.screen,
+            metrics.dpi,
+            metrics.scale,
+            backend,
+            false,
+        )?;
         unsafe {
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         }
@@ -498,25 +613,26 @@ impl IslandApp {
             Ok(())
         };
 
-        // Initial compact frame
+        // Initial compact frame + hover pop bounce before expanding (regression test!)
+        timed_render(&mut state)?;
+        state.model.set_hovered(true);
+        state.model.step(1.0 / 60.0);
         timed_render(&mut state)?;
 
-        // Morph cycle: Compact -> Expanded -> Orb -> Toast -> Compact
+        // Morph cycle: Compact (hovered) -> Expanded -> Orb -> Toast -> Compact
         for target in [
             IslandState::Expanded,
             IslandState::Orb,
             IslandState::Toast,
             IslandState::Compact,
         ] {
+            state.ensure_stage_mode(StageMode::FullStage);
             if target == IslandState::Toast {
                 state.model.trigger_toast("Smoke", "Testing toast morph", 0.5);
             } else {
                 state.model.transition_to(target);
             }
-            if state.model.wants_max_stage() {
-                state.apply_stage_geometry(false);
-            }
-            for _ in 0..90 {
+            for _ in 0..110 {
                 let active = state.model.step(1.0 / 60.0);
                 timed_render(&mut state)?;
                 if !active {
@@ -524,7 +640,8 @@ impl IslandApp {
                 }
             }
             if !state.model.wants_max_stage() {
-                state.apply_stage_geometry(true);
+                state.model.set_hovered(false);
+                state.ensure_stage_mode(state.model.required_stage_mode());
             }
         }
 

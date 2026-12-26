@@ -7,8 +7,9 @@ Ailand Native v5 is a ground-up Rust + native Windows composition rewrite of Ail
 ```text
 ailand-app (thin binary entry point, CLI flags, --smoke-test)
     └── ailand-platform (Win32 HWND, DPI, tray, telemetry, zero-polling message loop)
+            ├── ailand-media (event-driven SMTC, WIC artwork, WASAPI loopback, WinHTTP+winsqlite3 lyrics)
             ├── ailand-render (Windows.UI.Composition, HostBackdropBlur, D3D11, D2D1, DWrite)
-            └── ailand-core (pure Rust: state machine, springs, layout, hit-testing, themes)
+            └── ailand-core (pure Rust: state machine, springs, layout, hit-testing, themes, LRC, aura)
 ```
 
 ### Rules

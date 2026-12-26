@@ -15,10 +15,20 @@ name = "ailand-core"
 version = "0.1.0"
 
 [[package]]
+name = "ailand-media"
+version = "0.1.0"
+dependencies = [
+ "ailand-core",
+ "windows",
+ "windows-core",
+]
+
+[[package]]
 name = "ailand-platform"
 version = "0.1.0"
 dependencies = [
  "ailand-core",
+ "ailand-media",
  "ailand-render",
  "windows",
 ]

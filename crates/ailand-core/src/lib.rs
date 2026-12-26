@@ -1,6 +1,7 @@
-//! Pure Rust core for Ailand Native: themes, spring physics, layout, hit-testing, and state.
+//! Pure Rust core for Ailand Native: themes, media, spring physics, layout, and state.
 
 pub mod layout;
+pub mod media;
 pub mod motion;
 pub mod state;
 pub mod theme;
@@ -9,9 +10,13 @@ pub use layout::{
     compute_stage_bounds, compute_stage_bounds_for_mode, compute_target_pill,
     compute_target_pill_in_mode, hit_test_expanded, rounded_rect_contains, stage_size_dip,
     stage_size_for_mode, ExpandedAction, ExpandedButtons, PillGeometry, RectF, ScreenRect,
-    StageMode, COMPACT_H, COMPACT_RADIUS, COMPACT_W, EXPANDED_H, EXPANDED_RADIUS, EXPANDED_W,
-    HOVER_POP_H, HOVER_POP_W, ORB_SIZE, OVERSHOOT_PAD, SHADOW_MARGIN, TOAST_H, TOAST_RADIUS,
-    TOAST_W, TOP_MARGIN,
+    StageMode, COMPACT_H, COMPACT_MEDIA_H, COMPACT_MEDIA_RADIUS, COMPACT_MEDIA_W, COMPACT_RADIUS,
+    COMPACT_W, EXPANDED_H, EXPANDED_RADIUS, EXPANDED_W, HOVER_POP_H, HOVER_POP_W, ORB_SIZE,
+    OVERSHOOT_PAD, SHADOW_MARGIN, TOAST_H, TOAST_RADIUS, TOAST_W, TOP_MARGIN,
+};
+pub use media::{
+    active_lyric_at, extract_dominant_color, extract_json_string_field, format_duration_ms,
+    parse_lrc, LyricLine, MediaArtwork, MediaCommand, MediaSnapshot,
 };
 pub use motion::{
     Spring1D, SpringParams, SpringRect, SPRING_COLLAPSE, SPRING_EXPAND, SPRING_HOVER,

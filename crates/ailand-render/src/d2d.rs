@@ -1,13 +1,15 @@
 //! Direct3D 11 + Direct2D + DirectWrite device and composition swapchain management.
 
+use ailand_core::MediaArtwork;
 use windows::core::{Interface, Result};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT,
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1Bitmap1, ID2D1Device, ID2D1DeviceContext, ID2D1Factory1,
-    ID2D1SolidColorBrush, D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_TARGET,
-    D2D1_BITMAP_PROPERTIES1, D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_FACTORY_TYPE_SINGLE_THREADED,
+    ID2D1SolidColorBrush, D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_NONE,
+    D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED,
 };
 use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
@@ -40,6 +42,7 @@ pub enum RenderBackend {
 pub struct TextFormats {
     pub clock: IDWriteTextFormat,
     pub label: IDWriteTextFormat,
+    pub sub: IDWriteTextFormat,
     pub title: IDWriteTextFormat,
     pub metric_val: IDWriteTextFormat,
     pub metric_lbl: IDWriteTextFormat,
@@ -65,8 +68,9 @@ impl TextFormats {
         };
         Ok(Self {
             clock: make(14.0, DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
-            label: make(12.0, DWRITE_FONT_WEIGHT_REGULAR)?,
-            title: make(16.0, DWRITE_FONT_WEIGHT_BOLD)?,
+            label: make(12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
+            sub: make(10.5, DWRITE_FONT_WEIGHT_REGULAR)?,
+            title: make(15.5, DWRITE_FONT_WEIGHT_BOLD)?,
             metric_val: make(14.5, DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
             metric_lbl: make(10.5, DWRITE_FONT_WEIGHT_REGULAR)?,
             chip: make(11.5, DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
@@ -86,6 +90,7 @@ pub struct D2dContext {
     pub dc: ID2D1DeviceContext,
     pub solid_brush: ID2D1SolidColorBrush,
     pub utf16_scratch: Vec<u16>,
+    pub artwork_cache: Option<(u64, ID2D1Bitmap1)>,
     target_bitmap: Option<ID2D1Bitmap1>,
     _dwrite: IDWriteFactory,
     pub formats: TextFormats,
@@ -157,6 +162,7 @@ impl D2dContext {
             dc,
             solid_brush,
             utf16_scratch: Vec::with_capacity(64),
+            artwork_cache: None,
             target_bitmap: None,
             _dwrite: dwrite,
             formats,
@@ -175,6 +181,48 @@ impl D2dContext {
     pub fn trim(&self) {
         if let Some(dxgi3) = &self.dxgi_device3 {
             unsafe { dxgi3.Trim() };
+        }
+    }
+
+    /// Uploads decoded PBGRA artwork to a cached D2D bitmap only when `art.id` changes.
+    pub fn sync_artwork(&mut self, art: Option<&MediaArtwork>) {
+        let Some(a) = art else {
+            self.artwork_cache = None;
+            return;
+        };
+        if a.width == 0 || a.height == 0 || a.pbgra.len() < (a.width * a.height * 4) as usize {
+            self.artwork_cache = None;
+            return;
+        }
+        let needs_upload = match &self.artwork_cache {
+            Some((id, _)) => *id != a.id,
+            None => true,
+        };
+        if needs_upload {
+            let props = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+                ..Default::default()
+            };
+            let bmp = unsafe {
+                self.dc
+                    .CreateBitmap(
+                        D2D_SIZE_U {
+                            width: a.width,
+                            height: a.height,
+                        },
+                        Some(a.pbgra.as_ptr().cast()),
+                        a.width * 4,
+                        &props,
+                    )
+                    .ok()
+            };
+            self.artwork_cache = bmp.map(|b| (a.id, b));
         }
     }
 

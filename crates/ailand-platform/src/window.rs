@@ -1,11 +1,13 @@
-//! Win32 island host window, explicit StageMode management, hover bounce, and smoke test.
+//! Win32 island host window, explicit StageMode management, hover bounce, SMTC media, and smoke test.
 
 use std::time::Instant;
 
 use ailand_core::{
-    compute_stage_bounds_for_mode, hit_test_expanded, rounded_rect_contains, stage_size_for_mode,
-    IslandModel, IslandState, ScreenRect, StageMode, ThemeId,
+    compute_stage_bounds_for_mode, extract_dominant_color, hit_test_expanded, parse_lrc,
+    rounded_rect_contains, stage_size_for_mode, ExpandedAction, IslandModel, IslandState,
+    MediaArtwork, MediaCommand, MediaSnapshot, ScreenRect, StageMode, ThemeId,
 };
+use ailand_media::MediaService;
 use ailand_render::{RenderBackend, RenderEngine};
 use windows::core::{w, BOOL, Result};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -19,8 +21,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
     GetWindowLongPtrW, KillTimer, PostQuitMessage, RegisterClassExW, SetTimer, SetWindowLongPtrW,
     SetWindowPos, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HMENU,
-    HWND_TOPMOST, MSG, SWP_NOACTIVATE, SWP_NOZORDER, SW_SHOWNOACTIVATE, WM_COMMAND, WM_DESTROY,
-    WM_DPICHANGED, WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW,
+    HWND_TOPMOST, MSG, SWP_NOACTIVATE, SWP_NOZORDER, SW_SHOWNOACTIVATE, WM_APP, WM_COMMAND,
+    WM_DESTROY, WM_DPICHANGED, WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW,
     WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
@@ -31,28 +33,34 @@ use crate::tray::{
     CMD_THEME_GLASS, CMD_THEME_OLED, CMD_TOGGLE_EXPAND, WM_APP_TRAY,
 };
 
+const WM_APP_MEDIA: u32 = WM_APP + 2;
 const TIMER_ANIM: usize = 1;
 const TIMER_MINUTE: usize = 2;
 const TIMER_HOVER_OPEN: usize = 3;
 const TIMER_LEAVE_CLOSE: usize = 4;
+const TIMER_MEDIA_UI: usize = 5;
 const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
-const ANIM_INTERVAL_MS: u32 = 8; // ~120 Hz spring stepping while animating; killed immediately on settle.
+const ANIM_INTERVAL_MS: u32 = 8;
 const HOVER_OPEN_DELAY_MS: u32 = 260;
 const LEAVE_CLOSE_DELAY_MS: u32 = 220;
+const MEDIA_UI_INTERVAL_MS: u32 = 33; // ~30 Hz only while audio is actively playing.
 
 struct AppState {
     hwnd: HWND,
     model: IslandModel,
     render: RenderEngine,
+    media_service: Option<MediaService>,
     screen: ScreenRect,
     dpi: f32,
     scale: f32,
     stage_mode: StageMode,
     anim_timer_active: bool,
+    media_timer_active: bool,
     hover_open_armed: bool,
     leave_close_armed: bool,
     tracking_leave: bool,
     last_tick: Instant,
+    last_media_tick: Instant,
     x_offset_dip: f32,
 }
 
@@ -94,21 +102,31 @@ impl AppState {
             hwnd,
             model,
             render,
+            media_service: None,
             screen,
             dpi,
             scale,
             stage_mode: initial_mode,
             anim_timer_active: false,
+            media_timer_active: false,
             hover_open_armed: false,
             leave_close_armed: false,
             tracking_leave: false,
             last_tick: Instant::now(),
+            last_media_tick: Instant::now(),
             x_offset_dip: 0.0,
         };
         app.force_stage_geometry(initial_mode);
         app.refresh_telemetry();
         let _ = app.render.render(&app.model, true);
         Ok(app)
+    }
+
+    fn start_media_service(&mut self) {
+        if self.media_service.is_none() {
+            let svc = MediaService::start(self.hwnd.0 as isize, WM_APP_MEDIA);
+            self.media_service = Some(svc);
+        }
     }
 
     fn refresh_telemetry(&mut self) {
@@ -174,6 +192,22 @@ impl AppState {
         }
     }
 
+    fn sync_media_timer(&mut self) {
+        let want = self.model.media.has_media && self.model.media.is_playing;
+        if want && !self.media_timer_active {
+            self.last_media_tick = Instant::now();
+            unsafe {
+                let _ = SetTimer(Some(self.hwnd), TIMER_MEDIA_UI, MEDIA_UI_INTERVAL_MS, None);
+            }
+            self.media_timer_active = true;
+        } else if !want && self.media_timer_active {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), TIMER_MEDIA_UI);
+            }
+            self.media_timer_active = false;
+        }
+    }
+
     fn force_stage_geometry(&mut self, mode: StageMode) {
         self.stage_mode = mode;
         let (x, y, phys_w, phys_h) =
@@ -194,7 +228,6 @@ impl AppState {
         let _ = self.render.resize(phys_w as u32, phys_h as u32, self.dpi);
     }
 
-    /// Single source of truth for stage transitions: guarantees the HWND always matches `target`.
     fn ensure_stage_mode(&mut self, target: StageMode) {
         if self.stage_mode == target {
             return;
@@ -202,14 +235,41 @@ impl AppState {
         self.force_stage_geometry(target);
     }
 
+    fn on_media_update(&mut self) {
+        let Some(svc) = &self.media_service else {
+            return;
+        };
+        let snap = svc.snapshot();
+        let had_media = self.model.media.has_media;
+        let has_media = snap.has_media;
+        if had_media != has_media && self.model.state == IslandState::Compact && has_media {
+            self.ensure_stage_mode(StageMode::TightCompactMedia);
+        }
+        self.model.apply_media_snapshot(snap);
+        self.sync_media_timer();
+        self.sync_anim_timer();
+        self.refresh_telemetry();
+        let _ = self.render.render(&self.model, false);
+    }
+
+    fn on_media_ui_tick(&mut self) {
+        let now = Instant::now();
+        let dt = now.duration_since(self.last_media_tick).as_secs_f32();
+        self.last_media_tick = now;
+        if !self.model.media.is_playing {
+            self.sync_media_timer();
+            return;
+        }
+        self.model.playback_elapsed_sec += dt.clamp(0.0, 0.25);
+        if let Some(svc) = &self.media_service {
+            self.model.media.audio_bars = svc.audio_bars();
+        }
+        let _ = self.render.render(&self.model, false);
+    }
+
     fn transition_to(&mut self, next: IslandState) {
         self.cancel_hover_timers();
-        if matches!(next, IslandState::Expanded | IslandState::Toast) {
-            self.ensure_stage_mode(StageMode::FullStage);
-        } else if self.stage_mode != StageMode::FullStage {
-            // Growing briefly during Orb/Compact transition keeps bounce overshoot unclipped.
-            self.ensure_stage_mode(StageMode::FullStage);
-        }
+        self.ensure_stage_mode(StageMode::FullStage);
         self.model.transition_to(next);
         self.refresh_telemetry();
         let _ = self.render.render(&self.model, true);
@@ -282,7 +342,7 @@ impl AppState {
         if inside {
             self.model.cursor_dip = Some((px, py));
             self.model.hovered_action = if self.model.state == IslandState::Expanded {
-                hit_test_expanded(pill.rect, px, py)
+                hit_test_expanded(pill.rect, self.model.media.has_media, px, py)
             } else {
                 None
             };
@@ -340,12 +400,30 @@ impl AppState {
                 self.transition_to(IslandState::Expanded);
             }
             IslandState::Expanded => {
-                if let Some(action) = hit_test_expanded(pill.rect, px, py) {
-                    let prev_state = self.model.state;
-                    self.model.handle_expanded_action(action);
-                    if self.model.state != prev_state {
-                        self.cancel_hover_timers();
-                        self.ensure_stage_mode(StageMode::FullStage);
+                if let Some(action) =
+                    hit_test_expanded(pill.rect, self.model.media.has_media, px, py)
+                {
+                    match action {
+                        a @ (ExpandedAction::MediaPrev
+                        | ExpandedAction::MediaPlayPause
+                        | ExpandedAction::MediaNext) => {
+                            if let Some(svc) = &self.media_service {
+                                let cmd = match a {
+                                    ExpandedAction::MediaPrev => MediaCommand::PrevTrack,
+                                    ExpandedAction::MediaPlayPause => MediaCommand::TogglePlayPause,
+                                    _ => MediaCommand::NextTrack,
+                                };
+                                svc.send_command(cmd);
+                            }
+                        }
+                        other => {
+                            let prev_state = self.model.state;
+                            self.model.handle_expanded_action(other);
+                            if self.model.state != prev_state {
+                                self.cancel_hover_timers();
+                                self.ensure_stage_mode(StageMode::FullStage);
+                            }
+                        }
                     }
                     self.refresh_telemetry();
                     let _ = self.render.render(&self.model, true);
@@ -369,7 +447,7 @@ impl AppState {
             CMD_MODE_ORB => self.transition_to(IslandState::Orb),
             CMD_DEMO_TOAST => self.trigger_toast(
                 "Ailand Native • Rust",
-                "Liquid Glass + DirectComposition activo",
+                "Live Glass + SMTC nativo activo",
                 3.0,
             ),
             CMD_THEME_GLASS => {
@@ -450,8 +528,7 @@ fn create_island_hwnd(x: i32, y: i32, w: i32, h: i32) -> Result<HWND> {
             None,
         )?
     };
-    // Required on Windows 11 so `CreateHostBackdropBrush()` samples the live desktop behind us
-    // instead of returning solid black.
+    // Required on Windows 11 so `CreateHostBackdropBrush()` samples the live desktop behind us.
     let use_host_backdrop = BOOL::from(true);
     unsafe {
         let _ = DwmSetWindowAttribute(
@@ -474,10 +551,15 @@ unsafe extern "system" fn wnd_proc(
     if !ptr.is_null() {
         let app = unsafe { &mut *ptr };
         match msg {
+            WM_APP_MEDIA => {
+                app.on_media_update();
+                return LRESULT(0);
+            }
             WM_TIMER => {
                 match wparam.0 {
                     TIMER_ANIM => app.on_anim_tick(),
                     TIMER_MINUTE => app.on_minute_tick(),
+                    TIMER_MEDIA_UI => app.on_media_ui_tick(),
                     TIMER_HOVER_OPEN => {
                         app.hover_open_armed = false;
                         let _ = unsafe { KillTimer(Some(hwnd), TIMER_HOVER_OPEN) };
@@ -536,9 +618,16 @@ unsafe extern "system" fn wnd_proc(
                 return LRESULT(0);
             }
             WM_DESTROY => {
-                for tid in [TIMER_ANIM, TIMER_MINUTE, TIMER_HOVER_OPEN, TIMER_LEAVE_CLOSE] {
+                for tid in [
+                    TIMER_ANIM,
+                    TIMER_MINUTE,
+                    TIMER_HOVER_OPEN,
+                    TIMER_LEAVE_CLOSE,
+                    TIMER_MEDIA_UI,
+                ] {
                     let _ = unsafe { KillTimer(Some(hwnd), tid) };
                 }
+                app.media_service = None;
                 unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) };
                 unsafe { PostQuitMessage(0) };
                 return LRESULT(0);
@@ -552,11 +641,48 @@ unsafe extern "system" fn wnd_proc(
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
+fn synthetic_media_snapshot() -> MediaSnapshot {
+    let dim = 64u32;
+    let mut pbgra = vec![0u8; (dim * dim * 4) as usize];
+    for y in 0..dim {
+        for x in 0..dim {
+            let idx = ((y * dim + x) * 4) as usize;
+            let r = 180 + (x * 75 / dim) as u8;
+            let g = 40 + (y * 110 / dim) as u8;
+            let b = 140 + ((dim - x) * 80 / dim) as u8;
+            pbgra[idx] = b;
+            pbgra[idx + 1] = g;
+            pbgra[idx + 2] = r;
+            pbgra[idx + 3] = 255;
+        }
+    }
+    let aura = extract_dominant_color(&pbgra);
+    MediaSnapshot {
+        has_media: true,
+        is_playing: true,
+        title: "15 Step".into(),
+        artist: "Radiohead".into(),
+        album: "In Rainbows".into(),
+        position_ms: 42_000,
+        duration_ms: 237_000,
+        aura_color: aura,
+        artwork: Some(MediaArtwork {
+            id: 999,
+            width: dim,
+            height: dim,
+            pbgra,
+        }),
+        lyrics: parse_lrc("[00:35.00]How come I end up where I started\n[00:50.00]How come I end up where I went wrong"),
+        lyrics_track_key: "radiohead|15 step".into(),
+        audio_bars: [0.45, 0.85, 0.65, 0.92, 0.50],
+    }
+}
+
 /// Top-level native Ailand host runner.
 pub struct IslandApp;
 
 impl IslandApp {
-    /// Starts the interactive island message loop (0% CPU when springs settle).
+    /// Starts the interactive island message loop with event-driven SMTC media.
     pub fn run(backend: RenderBackend, start_expanded: bool) -> Result<()> {
         enable_per_monitor_dpi();
         let _com = ComGuard::init()?;
@@ -581,6 +707,7 @@ impl IslandApp {
         unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize) };
 
         let _tray = TrayIcon::add(hwnd);
+        state.start_media_service();
         state.render.trim_idle();
         state.schedule_minute_timer();
         unsafe {
@@ -599,7 +726,7 @@ impl IslandApp {
         Ok(())
     }
 
-    /// Executes a full GPU + DirectComposition + morph cycle smoke test and returns a summary line.
+    /// Executes a deterministic GPU + DirectComposition + Media/Aura/Lyrics smoke test.
     pub fn run_smoke_test(backend: RenderBackend) -> Result<String> {
         enable_per_monitor_dpi();
         let _com = ComGuard::init()?;
@@ -633,13 +760,24 @@ impl IslandApp {
             Ok(())
         };
 
-        // Initial compact frame + hover pop bounce before expanding (regression test!)
+        // Idle compact frame + hover pop bounce
         timed_render(&mut state)?;
         state.model.set_hovered(true);
         state.model.step(1.0 / 60.0);
         timed_render(&mut state)?;
 
-        // Morph cycle: Compact (hovered) -> Expanded -> Orb -> Toast -> Compact
+        // Inject synthetic media to verify artwork upload, AlbumAura, lyrics, and widened pill.
+        state.ensure_stage_mode(StageMode::TightCompactMedia);
+        state.model.apply_media_snapshot(synthetic_media_snapshot());
+        for _ in 0..40 {
+            let active = state.model.step(1.0 / 60.0);
+            timed_render(&mut state)?;
+            if !active {
+                break;
+            }
+        }
+
+        // Morph cycle: Compact (media) -> Expanded -> Orb -> Toast -> Compact (idle)
         for target in [
             IslandState::Expanded,
             IslandState::Orb,
@@ -647,6 +785,9 @@ impl IslandApp {
             IslandState::Compact,
         ] {
             state.ensure_stage_mode(StageMode::FullStage);
+            if target == IslandState::Compact {
+                state.model.apply_media_snapshot(MediaSnapshot::default());
+            }
             if target == IslandState::Toast {
                 state.model.trigger_toast("Smoke", "Testing toast morph", 0.5);
             } else {

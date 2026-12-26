@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 ailand-core = { workspace = true }
+ailand-media = { workspace = true }
 ailand-render = { workspace = true }
 windows = { workspace = true, features = [
     "Win32_Foundation",

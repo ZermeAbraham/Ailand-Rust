@@ -7,8 +7,12 @@ pub const COMPACT_W: f32 = 216.0;
 pub const COMPACT_H: f32 = 36.0;
 pub const COMPACT_RADIUS: f32 = 18.0;
 
+pub const COMPACT_MEDIA_W: f32 = 296.0;
+pub const COMPACT_MEDIA_H: f32 = 40.0;
+pub const COMPACT_MEDIA_RADIUS: f32 = 20.0;
+
 pub const EXPANDED_W: f32 = 480.0;
-pub const EXPANDED_H: f32 = 216.0;
+pub const EXPANDED_H: f32 = 246.0;
 pub const EXPANDED_RADIUS: f32 = 26.0;
 
 pub const ORB_SIZE: f32 = 46.0;
@@ -18,16 +22,17 @@ pub const TOAST_W: f32 = 360.0;
 pub const TOAST_H: f32 = 52.0;
 pub const TOAST_RADIUS: f32 = 26.0;
 
-pub const SHADOW_MARGIN: f32 = 22.0;
+pub const SHADOW_MARGIN: f32 = 16.0;
 pub const HOVER_POP_W: f32 = 18.0;
 pub const HOVER_POP_H: f32 = 6.0;
 pub const OVERSHOOT_PAD: f32 = 34.0;
 pub const TOP_MARGIN: f32 = 8.0;
 
-/// Explicit HWND stage size category to guarantee expanded morphs are never clipped.
+/// Explicit HWND stage size category to guarantee morphs are never clipped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum StageMode {
     TightCompact,
+    TightCompactMedia,
     TightOrb,
     FullStage,
 }
@@ -83,14 +88,21 @@ pub struct ScreenRect {
     pub height: i32,
 }
 
-/// Logical size of the pill for a given state.
-pub const fn state_pill_size(state: IslandState) -> (f32, f32, f32) {
+/// Logical size of the pill for a given state and whether media is active.
+pub const fn state_pill_size_with_media(state: IslandState, has_media: bool) -> (f32, f32, f32) {
     match state {
+        IslandState::Compact if has_media => {
+            (COMPACT_MEDIA_W, COMPACT_MEDIA_H, COMPACT_MEDIA_RADIUS)
+        }
         IslandState::Compact => (COMPACT_W, COMPACT_H, COMPACT_RADIUS),
         IslandState::Expanded => (EXPANDED_W, EXPANDED_H, EXPANDED_RADIUS),
         IslandState::Orb => (ORB_SIZE, ORB_SIZE, ORB_RADIUS),
         IslandState::Toast => (TOAST_W, TOAST_H, TOAST_RADIUS),
     }
+}
+
+pub const fn state_pill_size(state: IslandState) -> (f32, f32, f32) {
+    state_pill_size_with_media(state, false)
 }
 
 /// Logical stage dimensions for each explicit `StageMode`.
@@ -99,6 +111,10 @@ pub const fn stage_size_for_mode(mode: StageMode) -> (f32, f32) {
         StageMode::TightCompact => (
             COMPACT_W + HOVER_POP_W + SHADOW_MARGIN * 2.0,
             COMPACT_H + HOVER_POP_H + SHADOW_MARGIN * 2.0,
+        ),
+        StageMode::TightCompactMedia => (
+            COMPACT_MEDIA_W + HOVER_POP_W + SHADOW_MARGIN * 2.0,
+            COMPACT_MEDIA_H + HOVER_POP_H + SHADOW_MARGIN * 2.0,
         ),
         StageMode::TightOrb => (
             ORB_SIZE + 14.0 + SHADOW_MARGIN * 2.0,
@@ -111,7 +127,6 @@ pub const fn stage_size_for_mode(mode: StageMode) -> (f32, f32) {
     }
 }
 
-/// Tight stage dimensions in logical DIPs for compatibility with existing callers.
 pub const fn stage_size_dip(state: IslandState, settled: bool) -> (f32, f32) {
     if !settled || matches!(state, IslandState::Expanded | IslandState::Toast) {
         return stage_size_for_mode(StageMode::FullStage);
@@ -123,19 +138,19 @@ pub const fn stage_size_dip(state: IslandState, settled: bool) -> (f32, f32) {
     }
 }
 
-/// Computes the target pill rectangle centered horizontally within `stage_w`.
 pub fn compute_target_pill(state: IslandState, stage_w: f32, top_pad: f32) -> PillGeometry {
-    compute_target_pill_in_mode(state, stage_w, top_pad, 0.0)
+    compute_target_pill_in_mode(state, false, stage_w, top_pad, 0.0)
 }
 
-/// Computes the target pill rectangle including elastic hover pop-up scale.
+/// Computes the target pill rectangle including media state and elastic hover pop-up scale.
 pub fn compute_target_pill_in_mode(
     state: IslandState,
+    has_media: bool,
     stage_w: f32,
     top_pad: f32,
     hover_pop: f32,
 ) -> PillGeometry {
-    let (base_w, base_h, base_r) = state_pill_size(state);
+    let (base_w, base_h, base_r) = state_pill_size_with_media(state, has_media);
     let (dw, dh, dy) = match state {
         IslandState::Compact => (16.0 * hover_pop, 5.0 * hover_pop, 1.5 * hover_pop),
         IslandState::Orb => (7.0 * hover_pop, 7.0 * hover_pop, 1.0 * hover_pop),
@@ -152,7 +167,6 @@ pub fn compute_target_pill_in_mode(
     }
 }
 
-/// Computes physical window bounds `(x, y, width, height)` for an explicit `StageMode`.
 pub fn compute_stage_bounds_for_mode(
     mode: StageMode,
     screen: ScreenRect,
@@ -172,7 +186,6 @@ pub fn compute_stage_bounds_for_mode(
     (x, y, phys_w.max(1), phys_h.max(1))
 }
 
-/// Computes physical window bounds `(x, y, width, height)` for state + settled flag.
 pub fn compute_stage_bounds(
     state: IslandState,
     settled: bool,
@@ -221,9 +234,12 @@ pub fn rounded_rect_contains(rect: RectF, radius: f32, px: f32, py: f32) -> bool
     dx * dx + dy * dy <= r * r
 }
 
-/// Interactive actions exposed inside the expanded Milestone 0 panel.
+/// Interactive actions exposed inside the expanded hub.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExpandedAction {
+    MediaPrev,
+    MediaPlayPause,
+    MediaNext,
     SetTheme(ThemeId),
     EnterOrb,
     DemoToast,
@@ -233,6 +249,10 @@ pub enum ExpandedAction {
 /// Precomputed button rectangles inside the expanded hub.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ExpandedButtons {
+    pub media_card: RectF,
+    pub media_prev: RectF,
+    pub media_play: RectF,
+    pub media_next: RectF,
     pub theme_chips: [(ThemeId, RectF); 3],
     pub orb_btn: RectF,
     pub toast_btn: RectF,
@@ -244,9 +264,18 @@ impl ExpandedButtons {
         let pad_x = 18.0;
         let inner_w = pill.w - pad_x * 2.0;
 
-        let theme_y = pill.y + 124.0;
-        let theme_h = 30.0;
+        let media_card = RectF::new(pill.x + pad_x, pill.y + 50.0, inner_w, 84.0);
+        let btn_s = 30.0;
+        let btn_gap = 6.0;
+        let btn_y = media_card.y + 20.0;
+        let btn_right = media_card.right() - 12.0;
+        let media_next = RectF::new(btn_right - btn_s, btn_y, btn_s, btn_s);
+        let media_play = RectF::new(media_next.x - btn_gap - btn_s, btn_y, btn_s, btn_s);
+        let media_prev = RectF::new(media_play.x - btn_gap - btn_s, btn_y, btn_s, btn_s);
+
         let gap = 8.0;
+        let theme_y = pill.y + 148.0;
+        let theme_h = 32.0;
         let chip_w = (inner_w - gap * 2.0) / 3.0;
         let theme_chips = [
             (
@@ -268,14 +297,18 @@ impl ExpandedButtons {
             ),
         ];
 
-        let act_y = pill.y + 166.0;
-        let act_h = 32.0;
+        let act_y = pill.y + 190.0;
+        let act_h = 34.0;
         let act_w = (inner_w - gap * 2.0) / 3.0;
         let orb_btn = RectF::new(pill.x + pad_x, act_y, act_w, act_h);
         let toast_btn = RectF::new(pill.x + pad_x + act_w + gap, act_y, act_w, act_h);
         let collapse_btn = RectF::new(pill.x + pad_x + (act_w + gap) * 2.0, act_y, act_w, act_h);
 
         Self {
+            media_card,
+            media_prev,
+            media_play,
+            media_next,
             theme_chips,
             orb_btn,
             toast_btn,
@@ -285,8 +318,19 @@ impl ExpandedButtons {
 }
 
 /// Returns which action was clicked inside the expanded hub, if any.
-pub fn hit_test_expanded(pill: RectF, px: f32, py: f32) -> Option<ExpandedAction> {
+pub fn hit_test_expanded(pill: RectF, has_media: bool, px: f32, py: f32) -> Option<ExpandedAction> {
     let btns = ExpandedButtons::for_pill(pill);
+    if has_media {
+        if rounded_rect_contains(btns.media_prev, 15.0, px, py) {
+            return Some(ExpandedAction::MediaPrev);
+        }
+        if rounded_rect_contains(btns.media_play, 15.0, px, py) {
+            return Some(ExpandedAction::MediaPlayPause);
+        }
+        if rounded_rect_contains(btns.media_next, 15.0, px, py) {
+            return Some(ExpandedAction::MediaNext);
+        }
+    }
     for (id, r) in btns.theme_chips {
         if rounded_rect_contains(r, 10.0, px, py) {
             return Some(ExpandedAction::SetTheme(id));

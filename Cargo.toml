@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "crates/ailand-core",
+    "crates/ailand-media",
     "crates/ailand-render",
     "crates/ailand-platform",
     "crates/ailand-app",
@@ -16,6 +17,7 @@ license = "Proprietary"
 windows = "0.62.2"
 windows-core = "0.62.2"
 ailand-core = { path = "crates/ailand-core" }
+ailand-media = { path = "crates/ailand-media" }
 ailand-render = { path = "crates/ailand-render" }
 ailand-platform = { path = "crates/ailand-platform" }
 

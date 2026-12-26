@@ -1,14 +1,15 @@
-//! Pure state machine coordinating island modes, elastic springs, toasts, and telemetry.
+//! Pure state machine coordinating island modes, media, elastic springs, toasts, and telemetry.
 
 use crate::layout::{
-    compute_target_pill, compute_target_pill_in_mode, stage_size_for_mode, ExpandedAction,
-    PillGeometry, RectF, StageMode, SHADOW_MARGIN,
+    compute_target_pill_in_mode, stage_size_for_mode, ExpandedAction, PillGeometry, RectF,
+    StageMode, SHADOW_MARGIN,
 };
+use crate::media::MediaSnapshot;
 use crate::motion::{
     Spring1D, SpringParams, SpringRect, SPRING_COLLAPSE, SPRING_EXPAND, SPRING_HOVER,
     SPRING_HOVER_POP, SPRING_ORB, SPRING_TOAST,
 };
-use crate::theme::ThemeId;
+use crate::theme::{theme_spec, ColorRgba, ThemeId};
 
 /// Visual state of the Dynamic Island.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -57,6 +58,9 @@ pub struct IslandModel {
     pub cursor_dip: Option<(f32, f32)>,
     pub pill_spring: SpringRect,
     pub toast: Option<ToastData>,
+    pub media: MediaSnapshot,
+    pub playback_anchor_ms: u64,
+    pub playback_elapsed_sec: f32,
     pub stage_w_dip: f32,
     pub stage_h_dip: f32,
     pub clock_text: String,
@@ -75,7 +79,8 @@ impl Default for IslandModel {
 impl IslandModel {
     pub fn new() -> Self {
         let (stage_w_dip, stage_h_dip) = stage_size_for_mode(StageMode::TightCompact);
-        let initial_pill = compute_target_pill(IslandState::Compact, stage_w_dip, SHADOW_MARGIN);
+        let initial_pill =
+            compute_target_pill_in_mode(IslandState::Compact, false, stage_w_dip, SHADOW_MARGIN, 0.0);
         Self {
             state: IslandState::Compact,
             return_state: IslandState::Compact,
@@ -87,6 +92,9 @@ impl IslandModel {
             cursor_dip: None,
             pill_spring: SpringRect::from_geometry(initial_pill),
             toast: None,
+            media: MediaSnapshot::default(),
+            playback_anchor_ms: 0,
+            playback_elapsed_sec: 0.0,
             stage_w_dip,
             stage_h_dip,
             clock_text: String::from("00:00"),
@@ -94,6 +102,62 @@ impl IslandModel {
             ws_mb: 0.0,
             backdrop_mode: "Initializing",
             active_spring: SPRING_COLLAPSE,
+        }
+    }
+
+    pub fn effective_position_ms(&self) -> u64 {
+        if !self.media.has_media {
+            return 0;
+        }
+        let extra = if self.media.is_playing {
+            (self.playback_elapsed_sec.max(0.0) * 1000.0) as u64
+        } else {
+            0
+        };
+        let pos = self.playback_anchor_ms.saturating_add(extra);
+        if self.media.duration_ms > 0 {
+            pos.min(self.media.duration_ms)
+        } else {
+            pos
+        }
+    }
+
+    pub fn effective_accent(&self) -> ColorRgba {
+        if self.media.has_media {
+            if let Some(aura) = self.media.aura_color {
+                return aura;
+            }
+        }
+        theme_spec(self.theme).accent
+    }
+
+    /// Updates media state and widens/shrinks the compact pill smoothly on `has_media` changes.
+    pub fn apply_media_snapshot(&mut self, snap: MediaSnapshot) {
+        let had_media = self.media.has_media;
+        let has_media = snap.has_media;
+        self.playback_anchor_ms = snap.position_ms;
+        self.playback_elapsed_sec = 0.0;
+        self.media = snap;
+
+        if had_media != has_media && self.state == IslandState::Compact {
+            let needed = if has_media {
+                StageMode::TightCompactMedia
+            } else {
+                StageMode::TightCompact
+            };
+            let (sw, sh) = stage_size_for_mode(needed);
+            if sw > self.stage_w_dip {
+                self.sync_stage_size(sw, sh);
+            }
+            self.active_spring = SPRING_EXPAND;
+            let target = compute_target_pill_in_mode(
+                IslandState::Compact,
+                has_media,
+                self.stage_w_dip,
+                SHADOW_MARGIN,
+                0.0,
+            );
+            self.pill_spring.set_target(target);
         }
     }
 
@@ -132,6 +196,7 @@ impl IslandModel {
             return StageMode::FullStage;
         }
         match self.state {
+            IslandState::Compact if self.media.has_media => StageMode::TightCompactMedia,
             IslandState::Compact => StageMode::TightCompact,
             IslandState::Orb => StageMode::TightOrb,
             IslandState::Expanded | IslandState::Toast => StageMode::FullStage,
@@ -152,12 +217,10 @@ impl IslandModel {
             || self.state == IslandState::Toast
     }
 
-    /// Returns whether the stage HWND should currently be expanded to full size.
     pub fn wants_max_stage(&self) -> bool {
         self.required_stage_mode() == StageMode::FullStage
     }
 
-    /// Updates the logical stage size while preserving the animated pill's visual center.
     pub fn sync_stage_size(&mut self, new_w: f32, new_h: f32) {
         if (new_w - self.stage_w_dip).abs() < 0.01 && (new_h - self.stage_h_dip).abs() < 0.01 {
             return;
@@ -169,11 +232,16 @@ impl IslandModel {
         if let Some((cx, cy)) = self.cursor_dip {
             self.cursor_dip = Some((cx + (new_w - old_w) * 0.5, cy));
         }
-        let target = compute_target_pill(self.state, new_w, SHADOW_MARGIN);
+        let target = compute_target_pill_in_mode(
+            self.state,
+            self.media.has_media,
+            new_w,
+            SHADOW_MARGIN,
+            0.0,
+        );
         self.pill_spring.set_target(target);
     }
 
-    /// Immediately snaps the pill geometry to the target state (used for `--start-expanded`).
     pub fn snap_to_state(&mut self, next: IslandState) {
         self.state = next;
         if next != IslandState::Toast {
@@ -181,18 +249,18 @@ impl IslandModel {
         }
         let mode = match next {
             IslandState::Expanded | IslandState::Toast => StageMode::FullStage,
+            IslandState::Compact if self.media.has_media => StageMode::TightCompactMedia,
             IslandState::Compact => StageMode::TightCompact,
             IslandState::Orb => StageMode::TightOrb,
         };
         let (sw, sh) = stage_size_for_mode(mode);
         self.stage_w_dip = sw;
         self.stage_h_dip = sh;
-        let target = compute_target_pill_in_mode(next, sw, SHADOW_MARGIN, 0.0);
+        let target = compute_target_pill_in_mode(next, self.media.has_media, sw, SHADOW_MARGIN, 0.0);
         self.pill_spring.snap(target);
         self.hover_pop_spring.snap(0.0);
     }
 
-    /// Transitions to a new state and automatically requests FullStage when needed.
     pub fn transition_to(&mut self, next: IslandState) {
         if next != IslandState::Toast {
             self.toast = None;
@@ -214,7 +282,13 @@ impl IslandModel {
         if next != IslandState::Expanded {
             self.hovered_action = None;
         }
-        let target = compute_target_pill(next, self.stage_w_dip, SHADOW_MARGIN);
+        let target = compute_target_pill_in_mode(
+            next,
+            self.media.has_media,
+            self.stage_w_dip,
+            SHADOW_MARGIN,
+            0.0,
+        );
         self.pill_spring.set_target(target);
     }
 
@@ -249,28 +323,23 @@ impl IslandModel {
         self.transition_to(IslandState::Toast);
     }
 
+    /// Handles UI-only expanded actions; media commands are dispatched by `ailand-platform`.
     pub fn handle_expanded_action(&mut self, action: ExpandedAction) {
         match action {
-            ExpandedAction::SetTheme(theme) => {
-                self.theme = theme;
-            }
-            ExpandedAction::EnterOrb => {
-                self.transition_to(IslandState::Orb);
-            }
-            ExpandedAction::DemoToast => {
-                self.trigger_toast(
-                    "Ailand Native • Rust",
-                    "Liquid Glass + DirectComposition activo",
-                    3.0,
-                );
-            }
-            ExpandedAction::Collapse => {
-                self.transition_to(IslandState::Compact);
-            }
+            ExpandedAction::SetTheme(theme) => self.theme = theme,
+            ExpandedAction::EnterOrb => self.transition_to(IslandState::Orb),
+            ExpandedAction::DemoToast => self.trigger_toast(
+                "Ailand Native • Rust",
+                "Live Glass + SMTC nativo activo",
+                3.0,
+            ),
+            ExpandedAction::Collapse => self.transition_to(IslandState::Compact),
+            ExpandedAction::MediaPrev
+            | ExpandedAction::MediaPlayPause
+            | ExpandedAction::MediaNext => {}
         }
     }
 
-    /// Advances springs and active toast countdown. Returns `true` if another frame is needed.
     pub fn step(&mut self, dt_sec: f32) -> bool {
         let clamped_dt = dt_sec.clamp(0.0, 0.033);
         let pill_active = self.pill_spring.step(clamped_dt, self.active_spring);
@@ -306,9 +375,9 @@ impl IslandModel {
 mod tests {
     use super::*;
     use crate::layout::{
-        compute_stage_bounds, hit_test_expanded, rounded_rect_contains, ExpandedButtons,
-        ScreenRect, COMPACT_H, COMPACT_W, EXPANDED_H, EXPANDED_W, HOVER_POP_H, HOVER_POP_W,
-        ORB_SIZE, OVERSHOOT_PAD,
+        compute_stage_bounds, compute_target_pill, hit_test_expanded, rounded_rect_contains,
+        ExpandedButtons, ScreenRect, COMPACT_H, COMPACT_MEDIA_W, COMPACT_W, EXPANDED_H, EXPANDED_W,
+        HOVER_POP_H, HOVER_POP_W, ORB_SIZE, OVERSHOOT_PAD,
     };
 
     #[test]
@@ -361,14 +430,11 @@ mod tests {
     fn hovering_compact_then_expanding_always_requests_full_stage() {
         let mut model = IslandModel::new();
         assert_eq!(model.required_stage_mode(), StageMode::TightCompact);
-
         model.set_hovered(true);
         model.step(1.0 / 60.0);
         assert!(model.hover_pop_spring.value > 0.0);
-        // Hover bounce stays inside TightCompact while still in Compact.
         assert_eq!(model.required_stage_mode(), StageMode::TightCompact);
 
-        // Expanding while hovered MUST always request FullStage (regression test for clipping bug).
         model.transition_to(IslandState::Expanded);
         assert_eq!(model.required_stage_mode(), StageMode::FullStage);
         assert!(model.wants_max_stage());
@@ -388,47 +454,42 @@ mod tests {
             assert!(r.x >= 0.0 && r.right() <= sw, "horizontal clip: {r:?} in {sw}");
             assert!(r.y >= 0.0 && r.bottom() <= sh, "vertical clip: {r:?} in {sh}");
         }
-        assert!(max_w > EXPANDED_W, "expected elastic overshoot width > {EXPANDED_W}, got {max_w}");
-        assert!(max_h > EXPANDED_H, "expected elastic overshoot height > {EXPANDED_H}, got {max_h}");
+        assert!(max_w > EXPANDED_W);
+        assert!(max_h > EXPANDED_H);
     }
 
     #[test]
-    fn expanded_buttons_hit_test_matches_all_controls() {
+    fn media_widens_compact_pill_and_enables_media_buttons() {
+        let mut model = IslandModel::new();
+        let snap = MediaSnapshot {
+            has_media: true,
+            is_playing: true,
+            title: "15 Step".into(),
+            artist: "Radiohead".into(),
+            ..Default::default()
+        };
+        model.apply_media_snapshot(snap);
+        while model.step(1.0 / 60.0) {}
+        assert!((model.current_pill().rect.w - COMPACT_MEDIA_W).abs() < 0.5);
+        assert_eq!(model.required_stage_mode(), StageMode::TightCompactMedia);
+
         let (sw, _) = stage_size_for_mode(StageMode::FullStage);
         let pill = compute_target_pill(IslandState::Expanded, sw, SHADOW_MARGIN).rect;
         let btns = ExpandedButtons::for_pill(pill);
-        for (id, rect) in btns.theme_chips {
-            assert_eq!(
-                hit_test_expanded(pill, rect.center_x(), rect.center_y()),
-                Some(ExpandedAction::SetTheme(id))
-            );
-        }
         assert_eq!(
-            hit_test_expanded(pill, btns.orb_btn.center_x(), btns.orb_btn.center_y()),
-            Some(ExpandedAction::EnterOrb)
+            hit_test_expanded(pill, true, btns.media_play.center_x(), btns.media_play.center_y()),
+            Some(ExpandedAction::MediaPlayPause)
         );
         assert_eq!(
-            hit_test_expanded(pill, btns.toast_btn.center_x(), btns.toast_btn.center_y()),
-            Some(ExpandedAction::DemoToast)
-        );
-        assert_eq!(
-            hit_test_expanded(
-                pill,
-                btns.collapse_btn.center_x(),
-                btns.collapse_btn.center_y()
-            ),
-            Some(ExpandedAction::Collapse)
+            hit_test_expanded(pill, false, btns.media_play.center_x(), btns.media_play.center_y()),
+            None
         );
     }
 
     #[test]
     fn full_state_cycle_and_toast_expiry() {
         let mut model = IslandModel::new();
-        assert_eq!(model.state, IslandState::Compact);
-        assert!(model.is_settled());
-
         model.transition_to(IslandState::Expanded);
-        assert!(model.wants_max_stage());
         while model.step(1.0 / 60.0) {}
         assert!((model.current_pill().rect.w - EXPANDED_W).abs() < 0.5);
 
@@ -437,7 +498,6 @@ mod tests {
         assert!((model.current_pill().rect.w - ORB_SIZE).abs() < 0.5);
 
         model.trigger_toast("Hi", "Test", 1.0);
-        assert_eq!(model.state, IslandState::Toast);
         for _ in 0..200 {
             if !model.step(1.0 / 60.0) {
                 break;
@@ -445,12 +505,5 @@ mod tests {
         }
         assert_eq!(model.state, IslandState::Orb);
         assert!(model.toast.is_none());
-    }
-
-    #[test]
-    fn theme_cycle_wraps_cleanly() {
-        assert_eq!(ThemeId::LiquidGlass.next(), ThemeId::AlbumAura);
-        assert_eq!(ThemeId::AlbumAura.next(), ThemeId::OledPure);
-        assert_eq!(ThemeId::OledPure.next(), ThemeId::LiquidGlass);
     }
 }

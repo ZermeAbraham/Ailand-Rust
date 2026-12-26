@@ -1,0 +1,185 @@
+//! Damped harmonic spring primitives for fluid island morphs.
+
+use crate::layout::{PillGeometry, RectF};
+
+/// Maximum simulated timestep per tick to guarantee numerical stability after stalls.
+pub const MAX_DT_SEC: f32 = 0.033;
+
+/// Spring tuning constants (`stiffness`, `damping`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SpringParams {
+    pub stiffness: f32,
+    pub damping: f32,
+}
+
+/// Snappy, slightly under-damped spring for expanding into the hub.
+pub const SPRING_EXPAND: SpringParams = SpringParams {
+    stiffness: 360.0,
+    damping: 28.0,
+};
+
+/// Crisp critically-damped spring for collapsing back to compact.
+pub const SPRING_COLLAPSE: SpringParams = SpringParams {
+    stiffness: 420.0,
+    damping: 36.0,
+};
+
+/// Bouncy spring for orb transitions.
+pub const SPRING_ORB: SpringParams = SpringParams {
+    stiffness: 380.0,
+    damping: 24.0,
+};
+
+/// Smooth spring for toast entry/exit.
+pub const SPRING_TOAST: SpringParams = SpringParams {
+    stiffness: 390.0,
+    damping: 31.0,
+};
+
+/// Fast spring for hover glow feedback.
+pub const SPRING_HOVER: SpringParams = SpringParams {
+    stiffness: 460.0,
+    damping: 34.0,
+};
+
+/// Scalar damped spring.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Spring1D {
+    pub value: f32,
+    pub target: f32,
+    pub velocity: f32,
+}
+
+impl Spring1D {
+    pub const fn new(initial: f32) -> Self {
+        Self {
+            value: initial,
+            target: initial,
+            velocity: 0.0,
+        }
+    }
+
+    pub fn snap(&mut self, value: f32) {
+        self.value = value;
+        self.target = value;
+        self.velocity = 0.0;
+    }
+
+    pub fn set_target(&mut self, target: f32) {
+        self.target = target;
+    }
+
+    /// Advances the spring using semi-implicit Euler integration with sub-stepping.
+    pub fn step(&mut self, dt_sec: f32, params: SpringParams) {
+        let clamped_dt = dt_sec.clamp(0.0, MAX_DT_SEC);
+        if clamped_dt <= 0.0 {
+            return;
+        }
+        // Two sub-steps keep high-stiffness springs rock-solid at any refresh rate.
+        let sub_steps = 2;
+        let h = clamped_dt / sub_steps as f32;
+        for _ in 0..sub_steps {
+            let disp = self.value - self.target;
+            let accel = -params.stiffness * disp - params.damping * self.velocity;
+            self.velocity += accel * h;
+            self.value += self.velocity * h;
+        }
+    }
+
+    pub fn is_settled(&self, pos_eps: f32, vel_eps: f32) -> bool {
+        (self.value - self.target).abs() <= pos_eps && self.velocity.abs() <= vel_eps
+    }
+
+    pub fn settle_if_close(&mut self, pos_eps: f32, vel_eps: f32) -> bool {
+        if self.is_settled(pos_eps, vel_eps) {
+            self.value = self.target;
+            self.velocity = 0.0;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Center-anchored spring animating `(cx, cy, w, h, radius)` simultaneously.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SpringRect {
+    pub cx: Spring1D,
+    pub cy: Spring1D,
+    pub w: Spring1D,
+    pub h: Spring1D,
+    pub radius: Spring1D,
+}
+
+impl SpringRect {
+    pub fn from_geometry(geom: PillGeometry) -> Self {
+        Self {
+            cx: Spring1D::new(geom.rect.center_x()),
+            cy: Spring1D::new(geom.rect.center_y()),
+            w: Spring1D::new(geom.rect.w),
+            h: Spring1D::new(geom.rect.h),
+            radius: Spring1D::new(geom.radius),
+        }
+    }
+
+    pub fn snap(&mut self, geom: PillGeometry) {
+        self.cx.snap(geom.rect.center_x());
+        self.cy.snap(geom.rect.center_y());
+        self.w.snap(geom.rect.w);
+        self.h.snap(geom.rect.h);
+        self.radius.snap(geom.radius);
+    }
+
+    /// Shifts the horizontal center instantaneously (used when resizing the HWND stage).
+    pub fn rebase_center_x(&mut self, old_stage_w: f32, new_stage_w: f32) {
+        let delta = (new_stage_w - old_stage_w) * 0.5;
+        self.cx.value += delta;
+        self.cx.target += delta;
+    }
+
+    pub fn set_target(&mut self, geom: PillGeometry) {
+        self.cx.set_target(geom.rect.center_x());
+        self.cy.set_target(geom.rect.center_y());
+        self.w.set_target(geom.rect.w);
+        self.h.set_target(geom.rect.h);
+        self.radius.set_target(geom.radius);
+    }
+
+    pub fn step(&mut self, dt_sec: f32, params: SpringParams) -> bool {
+        self.cx.step(dt_sec, params);
+        self.cy.step(dt_sec, params);
+        self.w.step(dt_sec, params);
+        self.h.step(dt_sec, params);
+        self.radius.step(dt_sec, params);
+
+        let settled = self.cx.settle_if_close(0.15, 0.35)
+            & self.cy.settle_if_close(0.15, 0.35)
+            & self.w.settle_if_close(0.20, 0.40)
+            & self.h.settle_if_close(0.20, 0.40)
+            & self.radius.settle_if_close(0.15, 0.35);
+        !settled
+    }
+
+    pub fn current(&self) -> PillGeometry {
+        let w = self.w.value.max(12.0);
+        let h = self.h.value.max(12.0);
+        let r = self.radius.value.clamp(0.0, w.min(h) * 0.5);
+        PillGeometry {
+            rect: RectF {
+                x: self.cx.value - w * 0.5,
+                y: self.cy.value - h * 0.5,
+                w,
+                h,
+            },
+            radius: r,
+        }
+    }
+
+    pub fn is_settled(&self) -> bool {
+        self.cx.is_settled(0.15, 0.35)
+            && self.cy.is_settled(0.15, 0.35)
+            && self.w.is_settled(0.20, 0.40)
+            && self.h.is_settled(0.20, 0.40)
+            && self.radius.is_settled(0.15, 0.35)
+    }
+}

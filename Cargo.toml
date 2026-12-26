@@ -1,0 +1,27 @@
+[workspace]
+members = [
+    "crates/ailand-core",
+    "crates/ailand-render",
+    "crates/ailand-platform",
+    "crates/ailand-app",
+]
+resolver = "2"
+
+[workspace.package]
+edition = "2021"
+version = "0.1.0"
+license = "Proprietary"
+
+[workspace.dependencies]
+windows = "0.62.2"
+windows-core = "0.62.2"
+ailand-core = { path = "crates/ailand-core" }
+ailand-render = { path = "crates/ailand-render" }
+ailand-platform = { path = "crates/ailand-platform" }
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

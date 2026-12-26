@@ -1,0 +1,13 @@
+[package]
+name = "ailand-app"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "ailand"
+path = "src/main.rs"
+
+[dependencies]
+ailand-core = { workspace = true }
+ailand-platform = { workspace = true }

@@ -3,7 +3,8 @@
 use std::time::Instant;
 
 use ailand_core::{
-    compute_stage_bounds_for_mode, extract_dominant_color, hit_test_expanded, parse_lrc,
+    build_aura_wash, compute_compact_media_width, compute_stage_bounds_for_mode,
+    extract_aura_palette, extract_dominant_color, hit_test_expanded, parse_lrc,
     rounded_rect_contains, stage_size_for_mode, ExpandedAction, IslandModel, IslandState,
     MediaArtwork, MediaCommand, MediaSnapshot, ScreenRect, StageMode, ThemeId,
 };
@@ -19,11 +20,13 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-    GetWindowLongPtrW, KillTimer, PostQuitMessage, RegisterClassExW, SetTimer, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HMENU,
-    HWND_TOPMOST, MSG, SWP_NOACTIVATE, SWP_NOZORDER, SW_SHOWNOACTIVATE, WM_APP, WM_COMMAND,
-    WM_DESTROY, WM_DPICHANGED, WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW,
-    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    GetWindowLongPtrW, KillTimer, LoadCursorW, PostQuitMessage, RegisterClassExW, SetCursor,
+    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, CS_HREDRAW,
+    CS_VREDRAW, GWLP_USERDATA, HMENU, HTCLIENT, HWND_TOPMOST, IDC_ARROW, IDC_HAND, MSG,
+    SWP_NOACTIVATE, SWP_NOZORDER, SW_SHOWNOACTIVATE, WM_APP, WM_COMMAND, WM_DESTROY,
+    WM_DPICHANGED, WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER,
+    WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_POPUP,
 };
 
 use crate::monitor::{enable_per_monitor_dpi, primary_monitor_metrics};
@@ -72,8 +75,10 @@ impl AppState {
         scale: f32,
         backend: RenderBackend,
         start_expanded: bool,
+        start_theme: ThemeId,
     ) -> Result<Self> {
         let mut model = IslandModel::new();
+        model.theme = start_theme;
         let initial_mode = if start_expanded {
             model.snap_to_state(IslandState::Expanded);
             StageMode::FullStage
@@ -235,6 +240,39 @@ impl AppState {
         self.force_stage_geometry(target);
     }
 
+    fn desired_cursor_is_hand(&self) -> bool {
+        self.model.hovered
+            && (self.model.state != IslandState::Expanded || self.model.hovered_action.is_some())
+    }
+
+    fn apply_cursor(&self) {
+        let cid = if self.desired_cursor_is_hand() {
+            IDC_HAND
+        } else {
+            IDC_ARROW
+        };
+        if let Ok(cur) = unsafe { LoadCursorW(None, cid) } {
+            unsafe {
+                SetCursor(Some(cur));
+            }
+        }
+    }
+
+    fn sync_compact_media_width(&mut self) {
+        let Some((top, sub)) = self.model.active_compact_display_lines() else {
+            return;
+        };
+        let cache_key = format!("{top}\n{sub}");
+        if cache_key == self.model.last_compact_text {
+            return;
+        }
+        let measured = self.render.measure_compact_text_width(top, sub);
+        let target_w = compute_compact_media_width(measured);
+        self.model.last_compact_text = cache_key;
+        self.model.set_compact_media_width(target_w);
+        self.sync_anim_timer();
+    }
+
     fn on_media_update(&mut self) {
         let Some(svc) = &self.media_service else {
             return;
@@ -246,6 +284,7 @@ impl AppState {
             self.ensure_stage_mode(StageMode::TightCompactMedia);
         }
         self.model.apply_media_snapshot(snap);
+        self.sync_compact_media_width();
         self.sync_media_timer();
         self.sync_anim_timer();
         self.refresh_telemetry();
@@ -257,6 +296,7 @@ impl AppState {
         let dt = now.duration_since(self.last_media_tick).as_secs_f32();
         self.last_media_tick = now;
         if !self.model.media.is_playing {
+            self.model.update_audio_aura(dt);
             self.sync_media_timer();
             return;
         }
@@ -264,6 +304,8 @@ impl AppState {
         if let Some(svc) = &self.media_service {
             self.model.media.audio_bars = svc.audio_bars();
         }
+        self.model.update_audio_aura(dt);
+        self.sync_compact_media_width();
         let _ = self.render.render(&self.model, false);
     }
 
@@ -340,6 +382,7 @@ impl AppState {
         let inside = rounded_rect_contains(pill.rect, pill.radius, px, py);
 
         if inside {
+            let prev_hand = self.desired_cursor_is_hand();
             self.model.cursor_dip = Some((px, py));
             self.model.hovered_action = if self.model.state == IslandState::Expanded {
                 hit_test_expanded(pill.rect, self.model.media.has_media, px, py)
@@ -360,9 +403,13 @@ impl AppState {
                 }
                 self.sync_anim_timer();
             }
+            if self.desired_cursor_is_hand() != prev_hand {
+                self.apply_cursor();
+            }
             let _ = self.render.render(&self.model, false);
         } else if self.model.hovered {
             self.on_cursor_exited_pill();
+            self.apply_cursor();
         }
     }
 
@@ -504,6 +551,7 @@ fn create_island_hwnd(x: i32, y: i32, w: i32, h: i32) -> Result<HWND> {
         style: CS_HREDRAW | CS_VREDRAW,
         lpfnWndProc: Some(wnd_proc),
         hInstance: hinstance.into(),
+        hCursor: unsafe { LoadCursorW(None, IDC_ARROW).unwrap_or_default() },
         lpszClassName: class_name,
         ..Default::default()
     };
@@ -577,6 +625,13 @@ unsafe extern "system" fn wnd_proc(
                     _ => {}
                 }
                 return LRESULT(0);
+            }
+            WM_SETCURSOR => {
+                let hit_test = (lparam.0 & 0xFFFF) as u32;
+                if hit_test == HTCLIENT {
+                    app.apply_cursor();
+                    return LRESULT(1);
+                }
             }
             WM_MOUSEMOVE => {
                 let x = (lparam.0 & 0xFFFF) as i16 as f32;
@@ -657,24 +712,50 @@ fn synthetic_media_snapshot() -> MediaSnapshot {
         }
     }
     let aura = extract_dominant_color(&pbgra);
+    let palette = extract_aura_palette(&pbgra);
+    let wash = build_aura_wash(&pbgra, dim, dim, 999);
     MediaSnapshot {
         has_media: true,
         is_playing: true,
-        title: "15 Step".into(),
+        title: "All I Need".into(),
         artist: "Radiohead".into(),
         album: "In Rainbows".into(),
         position_ms: 42_000,
-        duration_ms: 237_000,
+        duration_ms: 229_000,
         aura_color: aura,
+        aura_palette: palette,
+        aura_wash: wash,
         artwork: Some(MediaArtwork {
             id: 999,
             width: dim,
             height: dim,
             pbgra,
         }),
-        lyrics: parse_lrc("[00:35.00]How come I end up where I started\n[00:50.00]How come I end up where I went wrong"),
-        lyrics_track_key: "radiohead|15 step".into(),
-        audio_bars: [0.45, 0.85, 0.65, 0.92, 0.50],
+        lyrics: parse_lrc(
+            "[00:35.00]I only stick with you because there are no others\n[00:52.00]You are all I need",
+        ),
+        lyrics_track_key: "radiohead|all i need".into(),
+        audio_bars: [0.68, 0.90, 0.72, 0.86, 0.58],
+    }
+}
+
+/// Optional launch configuration for `IslandApp::run`.
+#[derive(Debug, Clone, Copy)]
+pub struct RunOptions {
+    pub backend: RenderBackend,
+    pub start_expanded: bool,
+    pub start_theme: ThemeId,
+    pub demo_media: bool,
+}
+
+impl Default for RunOptions {
+    fn default() -> Self {
+        Self {
+            backend: RenderBackend::Warp,
+            start_expanded: false,
+            start_theme: ThemeId::LiquidGlass,
+            demo_media: false,
+        }
     }
 }
 
@@ -683,12 +764,14 @@ pub struct IslandApp;
 
 impl IslandApp {
     /// Starts the interactive island message loop with event-driven SMTC media.
-    pub fn run(backend: RenderBackend, start_expanded: bool) -> Result<()> {
+    pub fn run(opts: RunOptions) -> Result<()> {
         enable_per_monitor_dpi();
         let _com = ComGuard::init()?;
         let metrics = primary_monitor_metrics();
-        let mode = if start_expanded {
+        let mode = if opts.start_expanded {
             StageMode::FullStage
+        } else if opts.demo_media {
+            StageMode::TightCompactMedia
         } else {
             StageMode::TightCompact
         };
@@ -700,14 +783,34 @@ impl IslandApp {
             metrics.screen,
             metrics.dpi,
             metrics.scale,
-            backend,
-            start_expanded,
+            opts.backend,
+            opts.start_expanded,
+            opts.start_theme,
         )?);
         let state_ptr: *mut AppState = &mut *state;
         unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize) };
 
         let _tray = TrayIcon::add(hwnd);
-        state.start_media_service();
+        if opts.demo_media {
+            let snap = synthetic_media_snapshot();
+            if state.model.state == IslandState::Compact {
+                state.ensure_stage_mode(StageMode::TightCompactMedia);
+            }
+            state.model.apply_media_snapshot(snap);
+            state.sync_compact_media_width();
+            for _ in 0..90 {
+                if !state.model.step(1.0 / 60.0) {
+                    break;
+                }
+            }
+            for _ in 0..20 {
+                state.model.update_audio_aura(0.033);
+            }
+            state.refresh_telemetry();
+            let _ = state.render.render(&state.model, true);
+        } else {
+            state.start_media_service();
+        }
         state.render.trim_idle();
         state.schedule_minute_timer();
         unsafe {
@@ -742,6 +845,7 @@ impl IslandApp {
             metrics.scale,
             backend,
             false,
+            ThemeId::LiquidGlass,
         )?;
         unsafe {
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
@@ -766,10 +870,13 @@ impl IslandApp {
         state.model.step(1.0 / 60.0);
         timed_render(&mut state)?;
 
-        // Inject synthetic media to verify artwork upload, AlbumAura, lyrics, and widened pill.
+        // Inject synthetic media to verify artwork upload, AlbumAura wash, lyrics, and dynamic pill width.
         state.ensure_stage_mode(StageMode::TightCompactMedia);
+        state.model.theme = ThemeId::AlbumAura;
         state.model.apply_media_snapshot(synthetic_media_snapshot());
-        for _ in 0..40 {
+        state.sync_compact_media_width();
+        for _ in 0..45 {
+            state.model.update_audio_aura(1.0 / 60.0);
             let active = state.model.step(1.0 / 60.0);
             timed_render(&mut state)?;
             if !active {

@@ -7,9 +7,19 @@ pub const COMPACT_W: f32 = 216.0;
 pub const COMPACT_H: f32 = 36.0;
 pub const COMPACT_RADIUS: f32 = 18.0;
 
+pub const COMPACT_MEDIA_MIN_W: f32 = 248.0;
 pub const COMPACT_MEDIA_W: f32 = 296.0;
-pub const COMPACT_MEDIA_H: f32 = 40.0;
-pub const COMPACT_MEDIA_RADIUS: f32 = 20.0;
+pub const COMPACT_MEDIA_MAX_W: f32 = 468.0;
+pub const COMPACT_MEDIA_H: f32 = 42.0;
+pub const COMPACT_MEDIA_RADIUS: f32 = 21.0;
+
+/// Computes the quantized compact media pill width for a measured label width in DIPs.
+pub fn compute_compact_media_width(text_w_dip: f32) -> f32 {
+    // Chrome overhead: left pad 8 + artwork 26 + art-text gap 9 + text-bars gap 12
+    // + 5 bars 24 + right pad 12 + safety slack 9 = 100.0 DIP.
+    let raw = (text_w_dip.max(0.0) + 100.0).clamp(COMPACT_MEDIA_MIN_W, COMPACT_MEDIA_MAX_W);
+    ((raw / 4.0).ceil() * 4.0).clamp(COMPACT_MEDIA_MIN_W, COMPACT_MEDIA_MAX_W)
+}
 
 pub const EXPANDED_W: f32 = 480.0;
 pub const EXPANDED_H: f32 = 246.0;
@@ -113,7 +123,7 @@ pub const fn stage_size_for_mode(mode: StageMode) -> (f32, f32) {
             COMPACT_H + HOVER_POP_H + SHADOW_MARGIN * 2.0,
         ),
         StageMode::TightCompactMedia => (
-            COMPACT_MEDIA_W + HOVER_POP_W + SHADOW_MARGIN * 2.0,
+            COMPACT_MEDIA_MAX_W + HOVER_POP_W + SHADOW_MARGIN * 2.0,
             COMPACT_MEDIA_H + HOVER_POP_H + SHADOW_MARGIN * 2.0,
         ),
         StageMode::TightOrb => (
@@ -142,15 +152,23 @@ pub fn compute_target_pill(state: IslandState, stage_w: f32, top_pad: f32) -> Pi
     compute_target_pill_in_mode(state, false, stage_w, top_pad, 0.0)
 }
 
-/// Computes the target pill rectangle including media state and elastic hover pop-up scale.
-pub fn compute_target_pill_in_mode(
+/// Computes the target pill rectangle including media state, dynamic compact width, and hover pop.
+pub fn compute_target_pill_with_compact_w(
     state: IslandState,
     has_media: bool,
+    compact_media_w: f32,
     stage_w: f32,
     top_pad: f32,
     hover_pop: f32,
 ) -> PillGeometry {
-    let (base_w, base_h, base_r) = state_pill_size_with_media(state, has_media);
+    let (base_w, base_h, base_r) = match state {
+        IslandState::Compact if has_media => (
+            compact_media_w.clamp(COMPACT_MEDIA_MIN_W, COMPACT_MEDIA_MAX_W),
+            COMPACT_MEDIA_H,
+            COMPACT_MEDIA_RADIUS,
+        ),
+        _ => state_pill_size_with_media(state, has_media),
+    };
     let (dw, dh, dy) = match state {
         IslandState::Compact => (16.0 * hover_pop, 5.0 * hover_pop, 1.5 * hover_pop),
         IslandState::Orb => (7.0 * hover_pop, 7.0 * hover_pop, 1.0 * hover_pop),
@@ -165,6 +183,24 @@ pub fn compute_target_pill_in_mode(
         rect: RectF::new(x, y, pw, ph),
         radius: r,
     }
+}
+
+/// Computes the target pill rectangle including media state and elastic hover pop-up scale.
+pub fn compute_target_pill_in_mode(
+    state: IslandState,
+    has_media: bool,
+    stage_w: f32,
+    top_pad: f32,
+    hover_pop: f32,
+) -> PillGeometry {
+    compute_target_pill_with_compact_w(
+        state,
+        has_media,
+        COMPACT_MEDIA_W,
+        stage_w,
+        top_pad,
+        hover_pop,
+    )
 }
 
 pub fn compute_stage_bounds_for_mode(

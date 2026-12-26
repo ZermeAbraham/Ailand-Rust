@@ -58,6 +58,10 @@ impl RenderEngine {
         self.d2d.trim();
     }
 
+    pub fn measure_compact_text_width(&mut self, top: &str, sub: &str) -> f32 {
+        self.d2d.measure_compact_text_width(top, sub)
+    }
+
     pub fn resize(&mut self, width_px: u32, height_px: u32, dpi: f32) -> Result<()> {
         self.d2d.resize(width_px, height_px, dpi)?;
         self.dpi_scale = (dpi / 96.0).max(0.5);

@@ -20,7 +20,8 @@ use windows::Win32::Graphics::Direct3D11::{
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_BOLD,
-    DWRITE_FONT_WEIGHT_REGULAR, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+    DWRITE_FONT_WEIGHT_REGULAR, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_METRICS,
+    DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_UNKNOWN,
@@ -55,7 +56,7 @@ impl TextFormats {
     fn new(dwrite: &IDWriteFactory) -> Result<Self> {
         let make = |size: f32, weight| -> Result<IDWriteTextFormat> {
             unsafe {
-                dwrite.CreateTextFormat(
+                let fmt = dwrite.CreateTextFormat(
                     windows::core::w!("Segoe UI"),
                     None,
                     weight,
@@ -63,7 +64,17 @@ impl TextFormats {
                     DWRITE_FONT_STRETCH_NORMAL,
                     size,
                     windows::core::w!("es-MX"),
-                )
+                )?;
+                fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+                if let Ok(sign) = dwrite.CreateEllipsisTrimmingSign(&fmt) {
+                    let trimming = DWRITE_TRIMMING {
+                        granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                        delimiter: 0,
+                        delimiterCount: 0,
+                    };
+                    let _ = fmt.SetTrimming(&trimming, Some(&sign));
+                }
+                Ok(fmt)
             }
         };
         Ok(Self {
@@ -91,8 +102,9 @@ pub struct D2dContext {
     pub solid_brush: ID2D1SolidColorBrush,
     pub utf16_scratch: Vec<u16>,
     pub artwork_cache: Option<(u64, ID2D1Bitmap1)>,
+    pub wash_cache: Option<(u64, ID2D1Bitmap1)>,
     target_bitmap: Option<ID2D1Bitmap1>,
-    _dwrite: IDWriteFactory,
+    dwrite: IDWriteFactory,
     pub formats: TextFormats,
     width_px: u32,
     height_px: u32,
@@ -163,8 +175,9 @@ impl D2dContext {
             solid_brush,
             utf16_scratch: Vec::with_capacity(64),
             artwork_cache: None,
+            wash_cache: None,
             target_bitmap: None,
-            _dwrite: dwrite,
+            dwrite,
             formats,
             width_px: w,
             height_px: h,
@@ -186,44 +199,29 @@ impl D2dContext {
 
     /// Uploads decoded PBGRA artwork to a cached D2D bitmap only when `art.id` changes.
     pub fn sync_artwork(&mut self, art: Option<&MediaArtwork>) {
-        let Some(a) = art else {
-            self.artwork_cache = None;
-            return;
-        };
-        if a.width == 0 || a.height == 0 || a.pbgra.len() < (a.width * a.height * 4) as usize {
-            self.artwork_cache = None;
-            return;
-        }
-        let needs_upload = match &self.artwork_cache {
-            Some((id, _)) => *id != a.id,
-            None => true,
-        };
-        if needs_upload {
-            let props = D2D1_BITMAP_PROPERTIES1 {
-                pixelFormat: D2D1_PIXEL_FORMAT {
-                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-                },
-                dpiX: 96.0,
-                dpiY: 96.0,
-                bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
-                ..Default::default()
-            };
-            let bmp = unsafe {
-                self.dc
-                    .CreateBitmap(
-                        D2D_SIZE_U {
-                            width: a.width,
-                            height: a.height,
-                        },
-                        Some(a.pbgra.as_ptr().cast()),
-                        a.width * 4,
-                        &props,
-                    )
-                    .ok()
-            };
-            self.artwork_cache = bmp.map(|b| (a.id, b));
-        }
+        sync_cached_pbgra(&self.dc, &mut self.artwork_cache, art);
+    }
+
+    /// Uploads the tiny 16x12 blurred Album Aura wash texture only when `wash.id` changes.
+    pub fn sync_aura_wash(&mut self, wash: Option<&MediaArtwork>) {
+        sync_cached_pbgra(&self.dc, &mut self.wash_cache, wash);
+    }
+
+    /// Measures the single-line rendered width (in DIPs) needed for compact media `(top, sub)`.
+    pub fn measure_compact_text_width(&mut self, top: &str, sub: &str) -> f32 {
+        let w_top = measure_one_line(
+            &self.dwrite,
+            &mut self.utf16_scratch,
+            top,
+            &self.formats.label,
+        );
+        let w_sub = measure_one_line(
+            &self.dwrite,
+            &mut self.utf16_scratch,
+            sub,
+            &self.formats.sub,
+        );
+        w_top.max(w_sub)
     }
 
     fn attach_backbuffer(&mut self, dpi: f32) -> Result<()> {
@@ -322,4 +320,70 @@ fn create_d3d_device(backend: RenderBackend) -> Result<(ID3D11Device, &'static s
     Err(windows::core::Error::from(
         windows::Win32::Foundation::E_FAIL,
     ))
+}
+
+fn sync_cached_pbgra(
+    dc: &ID2D1DeviceContext,
+    slot: &mut Option<(u64, ID2D1Bitmap1)>,
+    art: Option<&MediaArtwork>,
+) {
+    let Some(a) = art else {
+        *slot = None;
+        return;
+    };
+    if a.width == 0 || a.height == 0 || a.pbgra.len() < (a.width * a.height * 4) as usize {
+        *slot = None;
+        return;
+    }
+    let needs_upload = match slot {
+        Some((id, _)) => *id != a.id,
+        None => true,
+    };
+    if needs_upload {
+        let props = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+            bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+            ..Default::default()
+        };
+        let bmp = unsafe {
+            dc.CreateBitmap(
+                D2D_SIZE_U {
+                    width: a.width,
+                    height: a.height,
+                },
+                Some(a.pbgra.as_ptr().cast()),
+                a.width * 4,
+                &props,
+            )
+            .ok()
+        };
+        *slot = bmp.map(|b| (a.id, b));
+    }
+}
+
+fn measure_one_line(
+    dwrite: &IDWriteFactory,
+    scratch: &mut Vec<u16>,
+    text: &str,
+    format: &IDWriteTextFormat,
+) -> f32 {
+    if text.is_empty() {
+        return 0.0;
+    }
+    scratch.clear();
+    scratch.extend(text.encode_utf16());
+    let Ok(layout) = (unsafe { dwrite.CreateTextLayout(scratch, format, 2000.0, 32.0) }) else {
+        return 0.0;
+    };
+    let mut metrics = DWRITE_TEXT_METRICS::default();
+    if unsafe { layout.GetMetrics(&mut metrics) }.is_ok() {
+        metrics.widthIncludingTrailingWhitespace.max(0.0)
+    } else {
+        0.0
+    }
 }

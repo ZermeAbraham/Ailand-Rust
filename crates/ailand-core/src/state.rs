@@ -1,13 +1,14 @@
 //! Pure state machine coordinating island modes, media, elastic springs, toasts, and telemetry.
 
 use crate::layout::{
-    compute_target_pill_in_mode, stage_size_for_mode, ExpandedAction, PillGeometry, RectF,
-    StageMode, SHADOW_MARGIN,
+    compute_target_pill_with_compact_w, stage_size_for_mode, ExpandedAction, PillGeometry, RectF,
+    StageMode, COMPACT_MEDIA_H, COMPACT_MEDIA_MAX_W, COMPACT_MEDIA_MIN_W, COMPACT_MEDIA_W,
+    SHADOW_MARGIN,
 };
 use crate::media::MediaSnapshot;
 use crate::motion::{
     Spring1D, SpringParams, SpringRect, SPRING_COLLAPSE, SPRING_EXPAND, SPRING_HOVER,
-    SPRING_HOVER_POP, SPRING_ORB, SPRING_TOAST,
+    SPRING_HOVER_POP, SPRING_LYRIC_GLIDE, SPRING_ORB, SPRING_TOAST,
 };
 use crate::theme::{theme_spec, ColorRgba, ThemeId};
 
@@ -59,6 +60,12 @@ pub struct IslandModel {
     pub pill_spring: SpringRect,
     pub toast: Option<ToastData>,
     pub media: MediaSnapshot,
+    pub compact_media_w_dip: f32,
+    pub last_compact_text: String,
+    pub aura_phase: f32,
+    pub aura_bass: f32,
+    pub aura_mid: f32,
+    pub aura_high: f32,
     pub playback_anchor_ms: u64,
     pub playback_elapsed_sec: f32,
     pub stage_w_dip: f32,
@@ -79,8 +86,14 @@ impl Default for IslandModel {
 impl IslandModel {
     pub fn new() -> Self {
         let (stage_w_dip, stage_h_dip) = stage_size_for_mode(StageMode::TightCompact);
-        let initial_pill =
-            compute_target_pill_in_mode(IslandState::Compact, false, stage_w_dip, SHADOW_MARGIN, 0.0);
+        let initial_pill = compute_target_pill_with_compact_w(
+            IslandState::Compact,
+            false,
+            COMPACT_MEDIA_W,
+            stage_w_dip,
+            SHADOW_MARGIN,
+            0.0,
+        );
         Self {
             state: IslandState::Compact,
             return_state: IslandState::Compact,
@@ -93,6 +106,12 @@ impl IslandModel {
             pill_spring: SpringRect::from_geometry(initial_pill),
             toast: None,
             media: MediaSnapshot::default(),
+            compact_media_w_dip: COMPACT_MEDIA_W,
+            last_compact_text: String::new(),
+            aura_phase: 0.0,
+            aura_bass: 0.0,
+            aura_mid: 0.0,
+            aura_high: 0.0,
             playback_anchor_ms: 0,
             playback_elapsed_sec: 0.0,
             stage_w_dip,
@@ -131,6 +150,76 @@ impl IslandModel {
         theme_spec(self.theme).accent
     }
 
+    /// Active `(top_line, sub_line)` rendered inside the compact media pill.
+    pub fn active_compact_display_lines(&self) -> Option<(&str, &str)> {
+        if !self.media.has_media {
+            return None;
+        }
+        let pos_ms = self.effective_position_ms();
+        if self.media.is_playing {
+            if let Some(lyric) = self.media.active_lyric(pos_ms) {
+                return Some((lyric, self.media.title.as_str()));
+            }
+        }
+        let sub = if !self.media.artist.is_empty() {
+            self.media.artist.as_str()
+        } else {
+            "Reproduciendo"
+        };
+        Some((self.media.title.as_str(), sub))
+    }
+
+    /// Smoothly updates the compact media pill width to fit the current lyric verse.
+    pub fn set_compact_media_width(&mut self, width_dip: f32) {
+        let clamped = width_dip.clamp(COMPACT_MEDIA_MIN_W, COMPACT_MEDIA_MAX_W);
+        if (clamped - self.compact_media_w_dip).abs() < 1.0 {
+            return;
+        }
+        self.compact_media_w_dip = clamped;
+        if self.state == IslandState::Compact && self.media.has_media {
+            // Do not override SPRING_COLLAPSE if a lyric changes mid-collapse.
+            if (self.pill_spring.h.value - COMPACT_MEDIA_H).abs() < 8.0 {
+                self.active_spring = SPRING_LYRIC_GLIDE;
+            }
+            let target = compute_target_pill_with_compact_w(
+                IslandState::Compact,
+                true,
+                self.compact_media_w_dip,
+                self.stage_w_dip,
+                SHADOW_MARGIN,
+                0.0,
+            );
+            self.pill_spring.set_target(target);
+        }
+    }
+
+    /// Advances smoothed bass/mid/high audio-reactive aura envelopes and drift phase.
+    pub fn update_audio_aura(&mut self, dt_sec: f32) {
+        let dt = dt_sec.clamp(0.0, 0.1);
+        let (raw_b, raw_m, raw_h) = if self.media.has_media && self.media.is_playing {
+            let bars = self.media.audio_bars;
+            (
+                (bars[0] * 0.60 + bars[1] * 0.40).clamp(0.0, 1.0),
+                (bars[2] * 0.65 + bars[3] * 0.35).clamp(0.0, 1.0),
+                bars[4].clamp(0.0, 1.0),
+            )
+        } else {
+            (0.0, 0.0, 0.0)
+        };
+        let smooth = |cur: &mut f32, raw: f32| {
+            let alpha = if raw > *cur { 0.38 } else { 0.14 };
+            *cur += (raw - *cur) * alpha;
+        };
+        smooth(&mut self.aura_bass, raw_b);
+        smooth(&mut self.aura_mid, raw_m);
+        smooth(&mut self.aura_high, raw_h);
+        if self.media.has_media && self.media.is_playing {
+            self.aura_phase = (self.aura_phase
+                + dt * (0.95 + self.aura_bass * 1.45 + self.aura_mid * 0.75))
+                % std::f32::consts::TAU;
+        }
+    }
+
     /// Updates media state and widens/shrinks the compact pill smoothly on `has_media` changes.
     pub fn apply_media_snapshot(&mut self, snap: MediaSnapshot) {
         let had_media = self.media.has_media;
@@ -138,6 +227,14 @@ impl IslandModel {
         self.playback_anchor_ms = snap.position_ms;
         self.playback_elapsed_sec = 0.0;
         self.media = snap;
+
+        if !has_media {
+            self.compact_media_w_dip = COMPACT_MEDIA_W;
+            self.last_compact_text.clear();
+            self.aura_bass = 0.0;
+            self.aura_mid = 0.0;
+            self.aura_high = 0.0;
+        }
 
         if had_media != has_media && self.state == IslandState::Compact {
             let needed = if has_media {
@@ -150,9 +247,10 @@ impl IslandModel {
                 self.sync_stage_size(sw, sh);
             }
             self.active_spring = SPRING_EXPAND;
-            let target = compute_target_pill_in_mode(
+            let target = compute_target_pill_with_compact_w(
                 IslandState::Compact,
                 has_media,
+                self.compact_media_w_dip,
                 self.stage_w_dip,
                 SHADOW_MARGIN,
                 0.0,
@@ -232,9 +330,10 @@ impl IslandModel {
         if let Some((cx, cy)) = self.cursor_dip {
             self.cursor_dip = Some((cx + (new_w - old_w) * 0.5, cy));
         }
-        let target = compute_target_pill_in_mode(
+        let target = compute_target_pill_with_compact_w(
             self.state,
             self.media.has_media,
+            self.compact_media_w_dip,
             new_w,
             SHADOW_MARGIN,
             0.0,
@@ -256,7 +355,14 @@ impl IslandModel {
         let (sw, sh) = stage_size_for_mode(mode);
         self.stage_w_dip = sw;
         self.stage_h_dip = sh;
-        let target = compute_target_pill_in_mode(next, self.media.has_media, sw, SHADOW_MARGIN, 0.0);
+        let target = compute_target_pill_with_compact_w(
+            next,
+            self.media.has_media,
+            self.compact_media_w_dip,
+            sw,
+            SHADOW_MARGIN,
+            0.0,
+        );
         self.pill_spring.snap(target);
         self.hover_pop_spring.snap(0.0);
     }
@@ -282,9 +388,10 @@ impl IslandModel {
         if next != IslandState::Expanded {
             self.hovered_action = None;
         }
-        let target = compute_target_pill_in_mode(
+        let target = compute_target_pill_with_compact_w(
             next,
             self.media.has_media,
+            self.compact_media_w_dip,
             self.stage_w_dip,
             SHADOW_MARGIN,
             0.0,
@@ -505,5 +612,45 @@ mod tests {
         }
         assert_eq!(model.state, IslandState::Orb);
         assert!(model.toast.is_none());
+    }
+
+    #[test]
+    fn compact_media_width_clamps_and_buckets() {
+        use crate::layout::{compute_compact_media_width, COMPACT_MEDIA_MAX_W, COMPACT_MEDIA_MIN_W};
+        assert_eq!(compute_compact_media_width(0.0), COMPACT_MEDIA_MIN_W);
+        assert_eq!(compute_compact_media_width(40.0), COMPACT_MEDIA_MIN_W);
+        let mid = compute_compact_media_width(221.0);
+        assert_eq!(mid, 324.0); // 221 + 100 = 321 -> ceil to 4px bucket = 324
+        assert_eq!(compute_compact_media_width(900.0), COMPACT_MEDIA_MAX_W);
+    }
+
+    #[test]
+    fn lyric_glide_and_collapse_preserve_dynamic_width() {
+        let mut model = IslandModel::new();
+        model.apply_media_snapshot(MediaSnapshot {
+            has_media: true,
+            is_playing: true,
+            title: "All I Need".into(),
+            artist: "Radiohead".into(),
+            ..Default::default()
+        });
+        while model.step(1.0 / 60.0) {}
+
+        // Dynamic lyric resize while compact glides smoothly to the verse width.
+        model.set_compact_media_width(412.0);
+        assert_eq!(model.active_spring, SPRING_LYRIC_GLIDE);
+        while model.step(1.0 / 60.0) {}
+        assert!((model.current_pill().rect.w - 412.0).abs() < 0.5);
+
+        // Expand then collapse; a lyric change mid-collapse must NOT override SPRING_COLLAPSE.
+        model.transition_to(IslandState::Expanded);
+        while model.step(1.0 / 60.0) {}
+        model.transition_to(IslandState::Compact);
+        model.step(1.0 / 60.0);
+        assert_eq!(model.active_spring, SPRING_COLLAPSE);
+        model.set_compact_media_width(380.0);
+        assert_eq!(model.active_spring, SPRING_COLLAPSE);
+        while model.step(1.0 / 60.0) {}
+        assert!((model.current_pill().rect.w - 380.0).abs() < 0.5);
     }
 }

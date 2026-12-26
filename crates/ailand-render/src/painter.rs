@@ -2,7 +2,7 @@
 
 use ailand_core::{
     format_duration_ms, theme_spec, ColorRgba, ExpandedAction, ExpandedButtons, IslandModel,
-    IslandState, RectF, ThemeId, ThemeSpec, EXPANDED_W, ORB_SIZE, TOAST_W,
+    IslandState, RectF, ThemeId, ThemeSpec, EXPANDED_H, EXPANDED_W, ORB_SIZE, TOAST_W,
 };
 use windows::core::{Interface, Result};
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D1_GRADIENT_STOP, D2D_RECT_F};
@@ -108,9 +108,10 @@ fn paint_rounded_bitmap(
     bitmap: &ID2D1Bitmap1,
     dest: RectF,
     radius: f32,
+    opacity: f32,
 ) -> Result<()> {
     let sz = unsafe { bitmap.GetSize() };
-    if sz.width < 1.0 || sz.height < 1.0 {
+    if sz.width < 1.0 || sz.height < 1.0 || opacity <= 0.004 {
         return Ok(());
     }
     let sx = dest.w / sz.width;
@@ -129,7 +130,7 @@ fn paint_rounded_bitmap(
         interpolationMode: D2D1_INTERPOLATION_MODE_LINEAR,
     };
     let b_props = D2D1_BRUSH_PROPERTIES {
-        opacity: 1.0,
+        opacity: opacity.clamp(0.0, 1.0),
         transform,
     };
     let base_bmp: ID2D1Bitmap = bitmap.cast()?;
@@ -219,6 +220,246 @@ fn paint_glass_sheen(
     unsafe {
         dc.FillRoundedRectangle(&rounded_rect(pill, radius), &brush);
     }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_soft_spot(
+    dc: &ID2D1DeviceContext,
+    pill: RectF,
+    radius: f32,
+    cx: f32,
+    cy: f32,
+    rx: f32,
+    ry: f32,
+    color: ColorRgba,
+    peak_alpha: f32,
+) -> Result<()> {
+    let peak = peak_alpha.clamp(0.0, 0.85);
+    if peak <= 0.004 || rx <= 1.0 || ry <= 1.0 {
+        return Ok(());
+    }
+    let stops = [
+        D2D1_GRADIENT_STOP {
+            position: 0.0,
+            color: to_d2d_color(color.with_alpha(peak)),
+        },
+        D2D1_GRADIENT_STOP {
+            position: 0.36,
+            color: to_d2d_color(color.with_alpha(peak * 0.62)),
+        },
+        D2D1_GRADIENT_STOP {
+            position: 0.70,
+            color: to_d2d_color(color.with_alpha(peak * 0.20)),
+        },
+        D2D1_GRADIENT_STOP {
+            position: 1.0,
+            color: to_d2d_color(color.with_alpha(0.0)),
+        },
+    ];
+    let collection = unsafe {
+        ID2D1RenderTarget::CreateGradientStopCollection(
+            dc,
+            &stops,
+            D2D1_GAMMA_2_2,
+            D2D1_EXTEND_MODE_CLAMP,
+        )?
+    };
+    let props = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
+        center: Vector2 { X: cx, Y: cy },
+        gradientOriginOffset: Vector2 { X: 0.0, Y: 0.0 },
+        radiusX: rx,
+        radiusY: ry,
+    };
+    let brush_props = D2D1_BRUSH_PROPERTIES {
+        opacity: 1.0,
+        transform: Matrix3x2::identity(),
+    };
+    let brush: ID2D1RadialGradientBrush =
+        unsafe { dc.CreateRadialGradientBrush(&props, Some(&brush_props), &collection)? };
+    unsafe {
+        dc.FillRoundedRectangle(&rounded_rect(pill, radius), &brush);
+    }
+    Ok(())
+}
+
+/// Paints the audio-reactive blurred Album Aura wash + drifting radial orbs (zero PushLayer).
+fn paint_reactive_album_aura(
+    dc: &ID2D1DeviceContext,
+    pill: RectF,
+    radius: f32,
+    model: &IslandModel,
+    theme: ThemeSpec,
+    wash_bmp: Option<&ID2D1Bitmap1>,
+) -> Result<()> {
+    let fallback = model.media.aura_color.unwrap_or(theme.accent);
+    let [c_main, c_left, c_mid] = model
+        .media
+        .aura_palette
+        .unwrap_or([fallback, fallback, fallback]);
+
+    let is_compact = model.state == IslandState::Compact && pill.h <= 64.0;
+    let b = model.aura_bass;
+    let m = model.aura_mid;
+    let hi = model.aura_high;
+    let phase = model.aura_phase;
+    let reactive = model.media.is_playing;
+
+    if let Some(wb) = wash_bmp {
+        let wash_opacity = if is_compact {
+            0.30 + b * 0.14
+        } else {
+            0.14 + b * 0.07
+        };
+        let _ = paint_rounded_bitmap(dc, wb, pill, radius, wash_opacity);
+    }
+
+    if is_compact {
+        let drive = (b * 0.62 + m * 0.30 + hi * 0.14).clamp(0.0, 1.0);
+        let glow = if reactive { 0.56 + 0.44 * drive } else { 0.50 };
+
+        // 1) Primary warm/dominant orb lower-right
+        let main_cx = pill.x + pill.w * (0.82 - 0.04 * (phase * 0.65).sin() - m * 0.03);
+        let main_cy = pill.y + pill.h * (0.88 + 0.05 * (phase * 0.45).cos());
+        paint_soft_spot(
+            dc,
+            pill,
+            radius,
+            main_cx,
+            main_cy,
+            pill.w * (0.42 + b * 0.16),
+            pill.h * (1.25 + b * 0.35),
+            c_main,
+            (0.28 + 0.30 * b) * glow,
+        )?;
+
+        // 2) Secondary ambient orb under the album artwork
+        let left_cx = pill.x + pill.w * (0.16 + 0.04 * (phase * 0.55).sin() * (0.35 + m));
+        let left_cy = pill.y + pill.h * 0.90;
+        paint_soft_spot(
+            dc,
+            pill,
+            radius,
+            left_cx,
+            left_cy,
+            pill.w * (0.36 + m * 0.10),
+            pill.h * 1.25,
+            c_left,
+            (0.24 + 0.22 * m + 0.12 * hi) * glow,
+        )?;
+
+        // 3) Tertiary drifting mid orb along the bottom edge
+        let mid_cx = pill.x + pill.w * (0.50 + 0.12 * (phase * 0.85).sin() * (0.30 + 0.60 * m));
+        let mid_cy = pill.y + pill.h * (0.96 - 0.06 * (phase * 0.70).cos());
+        paint_soft_spot(
+            dc,
+            pill,
+            radius,
+            mid_cx,
+            mid_cy,
+            pill.w * (0.32 + m * 0.12),
+            pill.h * 1.15,
+            c_mid,
+            (0.12 + 0.22 * m) * glow,
+        )?;
+
+        // 4) Subtle high-frequency shimmer near the artwork
+        if hi > 0.05 {
+            let hi_cx = pill.x + pill.w * (0.14 + 0.05 * (phase * 1.05).sin());
+            let hi_cy = pill.y + pill.h * 0.72;
+            paint_soft_spot(
+                dc,
+                pill,
+                radius,
+                hi_cx,
+                hi_cy,
+                pill.w * 0.24,
+                pill.h * 0.90,
+                c_left,
+                0.20 * hi * glow,
+            )?;
+        }
+
+        // Subtle dark top veil to keep single-line lyrics razor-sharp over bright covers.
+        let veil_stops = [
+            D2D1_GRADIENT_STOP {
+                position: 0.0,
+                color: to_d2d_color(ColorRgba::new(0.027, 0.035, 0.055, 0.42)),
+            },
+            D2D1_GRADIENT_STOP {
+                position: 0.65,
+                color: to_d2d_color(ColorRgba::new(0.031, 0.039, 0.063, 0.16)),
+            },
+            D2D1_GRADIENT_STOP {
+                position: 1.0,
+                color: to_d2d_color(ColorRgba::new(0.0, 0.0, 0.0, 0.0)),
+            },
+        ];
+        let v_col = unsafe {
+            ID2D1RenderTarget::CreateGradientStopCollection(
+                dc,
+                &veil_stops,
+                D2D1_GAMMA_2_2,
+                D2D1_EXTEND_MODE_CLAMP,
+            )?
+        };
+        let v_props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+            startPoint: Vector2 {
+                X: pill.center_x(),
+                Y: pill.y,
+            },
+            endPoint: Vector2 {
+                X: pill.center_x(),
+                Y: pill.y + pill.h * 0.58,
+            },
+        };
+        let v_brush = unsafe { dc.CreateLinearGradientBrush(&v_props, None, &v_col)? };
+        unsafe {
+            dc.FillRoundedRectangle(&rounded_rect(pill, radius), &v_brush);
+        }
+    } else {
+        let drift = if reactive {
+            (phase * 0.55).sin() * pill.w * 0.035
+        } else {
+            0.0
+        };
+        let bass_boost = if reactive { 1.0 + 0.42 * b } else { 1.0 };
+
+        paint_soft_spot(
+            dc,
+            pill,
+            radius,
+            pill.x + pill.w * 0.18 + drift,
+            pill.y + pill.h * 0.48,
+            pill.w * (0.44 + 0.06 * b),
+            pill.h * 0.72,
+            c_main,
+            (0.28 * bass_boost).min(0.46),
+        )?;
+        paint_soft_spot(
+            dc,
+            pill,
+            radius,
+            pill.x + pill.w * 0.54 - drift * 0.5,
+            pill.y + pill.h * 0.92,
+            pill.w * 0.46,
+            pill.h * 0.62,
+            c_left,
+            (0.18 + 0.14 * m).min(0.34),
+        )?;
+        paint_soft_spot(
+            dc,
+            pill,
+            radius,
+            pill.x + pill.w * 0.84,
+            pill.y + pill.h * 0.82,
+            pill.w * 0.34,
+            pill.h * 0.55,
+            c_mid,
+            (0.12 + 0.10 * hi).min(0.24),
+        )?;
+    }
+
     Ok(())
 }
 
@@ -320,6 +561,7 @@ fn paint_cursor_spotlight(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_double_rim(
     dc: &ID2D1DeviceContext,
     brush: &ID2D1SolidColorBrush,
@@ -328,6 +570,7 @@ fn paint_double_rim(
     theme: ThemeSpec,
     aura_override: Option<ColorRgba>,
     hover: f32,
+    aura_bass: f32,
 ) -> Result<()> {
     if theme.outer_rim.a > 0.01 {
         let outer = RectF::new(pill.x - 0.5, pill.y - 0.5, pill.w + 1.0, pill.h + 1.0);
@@ -340,7 +583,12 @@ fn paint_double_rim(
     let base_top = aura_override
         .map(|a| ColorRgba::new(a.r * 0.5 + 0.5, a.g * 0.5 + 0.5, a.b * 0.5 + 0.5, theme.border_top.a))
         .unwrap_or(theme.border_top);
-    let top_col = base_top.with_alpha((base_top.a + hover * 0.06).clamp(0.0, 0.36));
+    let bass_boost = if aura_override.is_some() {
+        aura_bass * 0.10
+    } else {
+        0.0
+    };
+    let top_col = base_top.with_alpha((base_top.a + hover * 0.06 + bass_boost).clamp(0.0, 0.42));
     let mid_col = top_col.with_alpha(top_col.a * 0.42);
     let bot_col = theme.border_bottom;
     let stops = [
@@ -424,12 +672,14 @@ fn paint_double_rim(
 }
 
 pub fn paint_frame(d2d: &mut D2dContext, model: &IslandModel) -> Result<()> {
-    // Upload/cache artwork bitmap BEFORE grabbing immutable borrows to `dc` and `solid_brush`.
+    // Upload/cache artwork and blurred wash bitmaps BEFORE grabbing immutable borrows.
     d2d.sync_artwork(model.media.artwork.as_ref());
+    d2d.sync_aura_wash(model.media.aura_wash.as_ref());
 
     let dc = &d2d.dc;
     let brush = &d2d.solid_brush;
     let art_bmp = d2d.artwork_cache.as_ref().map(|(_, b)| b);
+    let wash_bmp = d2d.wash_cache.as_ref().map(|(_, b)| b);
     let theme = theme_spec(model.theme);
     let translucent = model.theme.uses_backdrop_blur();
     let geom = model.current_pill();
@@ -489,17 +739,13 @@ pub fn paint_frame(d2d: &mut D2dContext, model: &IslandModel) -> Result<()> {
     }
     paint_glass_sheen(dc, pill, r, theme.sheen_top, theme.sheen_bottom)?;
 
-    // 3. Soft radial aura glow matching exact radius `r` (uses live album color in Album Aura!).
-    let glow_col = if let Some(aura) = aura_override {
-        aura.with_alpha(0.22 + hover * 0.05)
+    // 3. Audio-reactive blurred Album Aura wash + drifting radial orbs (or static fallback glow).
+    if model.theme == ThemeId::AlbumAura && model.media.has_media {
+        paint_reactive_album_aura(dc, pill, r, model, theme, wash_bmp)?;
     } else if theme.aura_glow.a > 0.01 {
-        theme
+        let glow_col = theme
             .aura_glow
-            .with_alpha((theme.aura_glow.a + hover * 0.05).clamp(0.0, 0.40))
-    } else {
-        ColorRgba::new(0.0, 0.0, 0.0, 0.0)
-    };
-    if glow_col.a > 0.01 {
+            .with_alpha((theme.aura_glow.a + hover * 0.05).clamp(0.0, 0.40));
         paint_aura_glow(dc, pill, r, glow_col)?;
     }
 
@@ -508,13 +754,23 @@ pub fn paint_frame(d2d: &mut D2dContext, model: &IslandModel) -> Result<()> {
         paint_cursor_spotlight(dc, pill, r, model.cursor_dip, hover)?;
     }
 
-    // 5. Defined double hairline border.
-    paint_double_rim(dc, brush, pill, r, theme, aura_override, hover)?;
+    // 5. Defined double hairline border (subtly pulses with bass in Album Aura).
+    paint_double_rim(
+        dc,
+        brush,
+        pill,
+        r,
+        theme,
+        aura_override,
+        hover,
+        model.aura_bass,
+    )?;
 
-    // 6. State content.
+    // 6. State content (mutually exclusive collapse/expand fade so text never collides).
     match model.state {
         IslandState::Compact => {
-            if pill.w >= 140.0 && pill.h >= 26.0 {
+            let compact_alpha = ((72.0 - pill.h) / 24.0).clamp(0.0, 1.0);
+            if compact_alpha > 0.04 && pill.w >= 140.0 && pill.h >= 26.0 {
                 if model.media.has_media && pill.w >= 210.0 {
                     paint_compact_media(
                         dc,
@@ -526,6 +782,7 @@ pub fn paint_frame(d2d: &mut D2dContext, model: &IslandModel) -> Result<()> {
                         theme,
                         accent_col,
                         translucent,
+                        compact_alpha,
                         art_bmp,
                     )?;
                 } else {
@@ -540,12 +797,15 @@ pub fn paint_frame(d2d: &mut D2dContext, model: &IslandModel) -> Result<()> {
                         accent_col,
                         translucent,
                         hover,
+                        compact_alpha,
                     )?;
                 }
             }
         }
         IslandState::Expanded => {
-            let alpha = ((pill.w - 290.0) / (EXPANDED_W - 290.0)).clamp(0.0, 1.0);
+            let w_alpha = ((pill.w - 310.0) / (EXPANDED_W - 310.0)).clamp(0.0, 1.0);
+            let h_alpha = ((pill.h - 110.0) / (EXPANDED_H - 110.0)).clamp(0.0, 1.0);
+            let alpha = w_alpha.min(h_alpha);
             if alpha > 0.05 {
                 paint_expanded(
                     dc,
@@ -601,13 +861,14 @@ fn paint_compact_idle(
     accent_col: ColorRgba,
     translucent: bool,
     hover: f32,
+    alpha: f32,
 ) -> Result<()> {
     let dot_r = 4.0 + hover * 0.7;
     let dot_center = Vector2 {
         X: pill.x + 19.0,
         Y: pill.center_y(),
     };
-    let halo = set_color(brush, accent_col.with_alpha(0.24 + hover * 0.22));
+    let halo = set_color(brush, accent_col.with_alpha((0.24 + hover * 0.22) * alpha));
     unsafe {
         dc.FillEllipse(
             &D2D1_ELLIPSE {
@@ -618,7 +879,7 @@ fn paint_compact_idle(
             halo,
         );
     }
-    let accent = set_color(brush, accent_col);
+    let accent = set_color(brush, accent_col.with_alpha(accent_col.a * alpha));
     unsafe {
         dc.FillEllipse(
             &D2D1_ELLIPSE {
@@ -640,7 +901,9 @@ fn paint_compact_idle(
         dc,
         scratch,
         brush,
-        theme.text_secondary,
+        theme
+            .text_secondary
+            .with_alpha(theme.text_secondary.a * alpha),
         translucent,
         &label,
         &formats.label,
@@ -653,7 +916,7 @@ fn paint_compact_idle(
         dc,
         scratch,
         brush,
-        theme.text_primary,
+        theme.text_primary.with_alpha(theme.text_primary.a * alpha),
         translucent,
         &model.clock_text,
         &formats.clock,
@@ -674,14 +937,15 @@ fn paint_compact_media(
     theme: ThemeSpec,
     accent_col: ColorRgba,
     translucent: bool,
+    alpha: f32,
     artwork: Option<&ID2D1Bitmap1>,
 ) -> Result<()> {
     let art_s = 26.0;
     let art_rect = RectF::new(pill.x + 8.0, pill.center_y() - art_s * 0.5, art_s, art_s);
     if let Some(bmp) = artwork {
-        let _ = paint_rounded_bitmap(dc, bmp, art_rect, 13.0);
+        let _ = paint_rounded_bitmap(dc, bmp, art_rect, 13.0, alpha);
     } else {
-        let bg = set_color(brush, accent_col.with_alpha(0.28));
+        let bg = set_color(brush, accent_col.with_alpha(0.28 * alpha));
         unsafe {
             dc.FillRoundedRectangle(&rounded_rect(art_rect, 13.0), bg);
         }
@@ -689,7 +953,7 @@ fn paint_compact_media(
             dc,
             scratch,
             brush,
-            theme.text_primary,
+            theme.text_primary.with_alpha(theme.text_primary.a * alpha),
             false,
             "♪",
             &formats.label,
@@ -702,43 +966,32 @@ fn paint_compact_media(
     let text_x = art_rect.right() + 9.0;
     let text_w = (bars_right - 34.0 - text_x).max(40.0);
 
-    let pos_ms = model.effective_position_ms();
-    let top_line = if model.media.is_playing {
-        model
-            .media
-            .active_lyric(pos_ms)
-            .unwrap_or(model.media.title.as_str())
-    } else {
-        model.media.title.as_str()
-    };
-    let sub_line = if model.media.is_playing && model.media.active_lyric(pos_ms).is_some() {
-        model.media.title.as_str()
-    } else if !model.media.artist.is_empty() {
-        model.media.artist.as_str()
-    } else {
-        "Reproduciendo"
-    };
+    let (top_line, sub_line) = model
+        .active_compact_display_lines()
+        .unwrap_or((model.media.title.as_str(), model.media.artist.as_str()));
 
     draw_text(
         dc,
         scratch,
         brush,
-        theme.text_primary,
+        theme.text_primary.with_alpha(theme.text_primary.a * alpha),
         translucent,
         top_line,
         &formats.label,
-        RectF::new(text_x, pill.y + 4.0, text_w, 17.0),
+        RectF::new(text_x, pill.center_y() - 16.5, text_w, 17.5),
         DWRITE_TEXT_ALIGNMENT_LEADING,
     )?;
     draw_text(
         dc,
         scratch,
         brush,
-        theme.text_secondary,
+        theme
+            .text_secondary
+            .with_alpha(theme.text_secondary.a * alpha),
         translucent,
         sub_line,
         &formats.sub,
-        RectF::new(text_x, pill.y + 19.0, text_w, 15.0),
+        RectF::new(text_x, pill.center_y() + 0.5, text_w, 15.0),
         DWRITE_TEXT_ALIGNMENT_LEADING,
     )?;
 
@@ -750,7 +1003,7 @@ fn paint_compact_media(
         18.0,
         model.media.audio_bars,
         model.media.is_playing,
-        accent_col,
+        accent_col.with_alpha(accent_col.a * alpha),
     );
     Ok(())
 }
@@ -1004,7 +1257,7 @@ fn paint_expanded(
     if model.media.has_media {
         let art_rect = RectF::new(card.x + 12.0, card.y + 12.0, 56.0, 56.0);
         if let Some(bmp) = artwork {
-            let _ = paint_rounded_bitmap(dc, bmp, art_rect, 12.0);
+            let _ = paint_rounded_bitmap(dc, bmp, art_rect, 12.0, alpha);
         } else {
             let bg = set_color(brush, accent_col.with_alpha(0.24 * alpha));
             unsafe {

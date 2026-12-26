@@ -48,6 +48,12 @@ pub const SPRING_HOVER: SpringParams = SpringParams {
     damping: 32.0,
 };
 
+/// Smooth, critically-damped width glide when switching between lyric verses.
+pub const SPRING_LYRIC_GLIDE: SpringParams = SpringParams {
+    stiffness: 260.0,
+    damping: 29.0,
+};
+
 /// Scalar damped spring.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Spring1D {

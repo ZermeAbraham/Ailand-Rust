@@ -5,7 +5,10 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
-use ailand_core::{extract_dominant_color, parse_lrc, MediaArtwork, MediaCommand, MediaSnapshot};
+use ailand_core::{
+    build_aura_wash, extract_aura_palette, extract_dominant_color, parse_lrc, MediaArtwork,
+    MediaCommand, MediaSnapshot,
+};
 use windows::core::Interface;
 use windows::Foundation::TypedEventHandler;
 use windows::Media::Control::{
@@ -169,6 +172,8 @@ fn run_smtc_loop(
     let mut last_track_key = String::new();
     let mut last_artwork: Option<MediaArtwork> = None;
     let mut last_aura = None;
+    let mut last_palette = None;
+    let mut last_wash: Option<MediaArtwork> = None;
     let mut last_lyrics_key = String::new();
     let mut last_playing = false;
 
@@ -194,6 +199,8 @@ fn run_smtc_loop(
             last_track_key.clear();
             last_artwork = None;
             last_aura = None;
+            last_palette = None;
+            last_wash = None;
             if last_playing {
                 last_playing = false;
                 on_playing(false);
@@ -252,18 +259,26 @@ fn run_smtc_loop(
             if let Some(t_ref) = thumb {
                 if let Some(art) = decode_thumbnail_wic(&t_ref) {
                     last_aura = extract_dominant_color(&art.pbgra);
+                    last_palette = extract_aura_palette(&art.pbgra);
+                    last_wash = build_aura_wash(&art.pbgra, art.width, art.height, art.id);
                     last_artwork = Some(art);
                 } else if track_changed {
                     last_artwork = None;
                     last_aura = None;
+                    last_palette = None;
+                    last_wash = None;
                 }
             } else if track_changed {
                 last_artwork = None;
                 last_aura = None;
+                last_palette = None;
+                last_wash = None;
             }
         }
         snap.artwork = last_artwork.clone();
         snap.aura_color = last_aura;
+        snap.aura_palette = last_palette;
+        snap.aura_wash = last_wash.clone();
 
         if track_changed {
             last_track_key = new_key.clone();

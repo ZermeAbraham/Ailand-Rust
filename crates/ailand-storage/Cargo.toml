@@ -1,0 +1,12 @@
+[package]
+name = "ailand-storage"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+ailand-core = { workspace = true }
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_System_LibraryLoader",
+] }

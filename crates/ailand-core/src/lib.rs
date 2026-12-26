@@ -1,19 +1,24 @@
-//! Pure Rust core for Ailand Native: themes, media, spring physics, layout, and state.
+//! Pure Rust core for Ailand Native: themes, media, productivity, spring physics, layout, and state.
 
+pub mod json;
 pub mod layout;
 pub mod media;
 pub mod motion;
+pub mod productivity;
 pub mod state;
 pub mod theme;
 
+pub use json::{json_escape, parse_json, JsonValue};
 pub use layout::{
     compute_compact_media_width, compute_stage_bounds, compute_stage_bounds_for_mode,
     compute_target_pill, compute_target_pill_in_mode, compute_target_pill_with_compact_w,
-    hit_test_expanded, rounded_rect_contains, stage_size_dip, stage_size_for_mode, ExpandedAction,
-    ExpandedButtons, PillGeometry, RectF, ScreenRect, StageMode, COMPACT_H, COMPACT_MEDIA_H,
-    COMPACT_MEDIA_MAX_W, COMPACT_MEDIA_MIN_W, COMPACT_MEDIA_RADIUS, COMPACT_MEDIA_W,
-    COMPACT_RADIUS, COMPACT_W, EXPANDED_H, EXPANDED_RADIUS, EXPANDED_W, HOVER_POP_H, HOVER_POP_W,
-    ORB_SIZE, OVERSHOOT_PAD, SHADOW_MARGIN, TOAST_H, TOAST_RADIUS, TOAST_W, TOP_MARGIN,
+    hit_test_expanded, hit_test_expanded_hub, rounded_rect_contains, stage_size_dip,
+    stage_size_for_mode, ClipboardLayout, ClipboardRowRects, ExpandedAction, ExpandedButtons,
+    ExpandedHeaderLayout, HubTab, PillGeometry, RectF, ScreenRect, ShelfLayout, ShelfTileRects,
+    StageMode, WeatherLayout, COMPACT_H, COMPACT_MEDIA_H, COMPACT_MEDIA_MAX_W, COMPACT_MEDIA_MIN_W,
+    COMPACT_MEDIA_RADIUS, COMPACT_MEDIA_W, COMPACT_RADIUS, COMPACT_W, EXPANDED_H, EXPANDED_RADIUS,
+    EXPANDED_W, HOVER_POP_H, HOVER_POP_W, ORB_SIZE, OVERSHOOT_PAD, SHADOW_MARGIN, TOAST_H,
+    TOAST_RADIUS, TOAST_W, TOP_MARGIN,
 };
 pub use media::{
     active_lyric_at, build_aura_wash, extract_aura_palette, extract_dominant_color,
@@ -23,6 +28,12 @@ pub use media::{
 pub use motion::{
     Spring1D, SpringParams, SpringRect, SPRING_COLLAPSE, SPRING_EXPAND, SPRING_HOVER,
     SPRING_HOVER_POP, SPRING_LYRIC_GLIDE, SPRING_ORB, SPRING_TOAST,
+};
+pub use productivity::{
+    default_city_for_country, format_file_size, parse_open_meteo_response, sha256_hex,
+    shelf_badge_label, weekday_from_ymd, wmo_to_icon, wmo_to_spanish, ClipboardFilter,
+    ClipboardItem, ClipboardItemKind, ShelfItem, ShelfKind, TempUnit, WeatherCity, WeatherDay,
+    WeatherHour, WeatherIcon, WeatherSnapshot, CLIPBOARD_VISIBLE_ROWS, SHELF_VISIBLE_TILES,
 };
 pub use state::{IslandModel, IslandState, ToastData};
 pub use theme::{theme_spec, ColorRgba, ThemeId, ThemeSpec};

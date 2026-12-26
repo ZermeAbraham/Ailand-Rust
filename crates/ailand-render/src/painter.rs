@@ -1,8 +1,11 @@
 //! Direct2D painting logic: discreet Smooth-style shadow, Live Glass, and Media Hub UI.
 
 use ailand_core::{
-    format_duration_ms, theme_spec, ColorRgba, ExpandedAction, ExpandedButtons, IslandModel,
-    IslandState, RectF, ThemeId, ThemeSpec, EXPANDED_H, EXPANDED_W, ORB_SIZE, TOAST_W,
+    format_duration_ms, format_file_size, shelf_badge_label, theme_spec, wmo_to_icon, ColorRgba,
+    ClipboardItemKind, ClipboardLayout, ExpandedAction, ExpandedButtons, ExpandedHeaderLayout,
+    HubTab, IslandModel, IslandState, RectF, ShelfKind, ShelfLayout, ThemeId, ThemeSpec,
+    WeatherIcon, WeatherLayout, CLIPBOARD_VISIBLE_ROWS, EXPANDED_H, EXPANDED_W, ORB_SIZE,
+    SHELF_VISIBLE_TILES, TOAST_W,
 };
 use windows::core::{Interface, Result};
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D1_GRADIENT_STOP, D2D_RECT_F};
@@ -846,6 +849,29 @@ pub fn paint_frame(d2d: &mut D2dContext, model: &IslandModel) -> Result<()> {
         }
     }
 
+    // 7. Zero-PushLayer drag-hover spotlight and elastic drop-burst ring.
+    if model.drag_active {
+        paint_drag_overlay(
+            dc,
+            brush,
+            &mut d2d.utf16_scratch,
+            &d2d.formats,
+            pill,
+            r,
+            accent_col,
+            model.drag_pos_dip,
+        )?;
+    } else if model.drop_burst_progress > 0.0 {
+        paint_drop_burst(
+            dc,
+            pill,
+            r,
+            accent_col,
+            model.drop_burst_progress,
+            model.drop_burst_origin_dip,
+        )?;
+    }
+
     unsafe { dc.EndDraw(None, None) }
 }
 
@@ -1202,34 +1228,69 @@ fn paint_expanded(
         .with_alpha(theme.text_secondary.a * alpha);
     let hairline = ColorRgba::new(1.0, 1.0, 1.0, 0.08 * alpha);
     let active_hairline = ColorRgba::new(1.0, 1.0, 1.0, 0.16 * alpha);
-    let btns = ExpandedButtons::for_pill(pill);
 
-    // Header
-    draw_text(
-        dc,
-        scratch,
-        brush,
-        prim_col,
-        translucent,
-        "Ailand Native",
-        &formats.title,
-        RectF::new(pill.x + 18.0, pill.y + 13.0, 200.0, 28.0),
-        DWRITE_TEXT_ALIGNMENT_LEADING,
-    )?;
-    let backdrop_short = match model.backdrop_mode {
-        "HostBackdropLiquidGlass" => "Live GPU",
-        "HostBackdropGaussianBlur" => "GPU Blur",
-        _ => "Solid",
-    };
-    let badge_text = format!("{:.1} MB • {backdrop_short}", model.private_mb);
-    let badge_rect = RectF::new(pill.right() - 166.0, pill.y + 16.0, 148.0, 22.0);
-    let badge_bg = set_color(brush, ColorRgba::new(1.0, 1.0, 1.0, 0.07 * alpha));
+    // 4-tab capsule header (Inicio | Portapapeles | Estante | Clima) + compact status badge.
+    let header = ExpandedHeaderLayout::for_pill(pill);
+    let cap_bg = set_color(brush, ColorRgba::new(1.0, 1.0, 1.0, 0.055 * alpha));
     unsafe {
-        dc.FillRoundedRectangle(&rounded_rect(badge_rect, 11.0), badge_bg);
+        dc.FillRoundedRectangle(&rounded_rect(header.capsule, 14.0), cap_bg);
+    }
+    let cap_stroke = set_color(brush, hairline);
+    unsafe {
+        dc.DrawRoundedRectangle(&rounded_rect(header.capsule, 14.0), cap_stroke, 0.7, None);
+    }
+    for (tab, rect) in header.tabs {
+        let active = model.active_tab == tab;
+        let hovered = model.hovered_action == Some(ExpandedAction::SelectTab(tab));
+        if active {
+            let ab = set_color(brush, accent_col.with_alpha(0.28 * alpha));
+            unsafe {
+                dc.FillRoundedRectangle(&rounded_rect(rect, 11.0), ab);
+            }
+            let st = set_color(brush, accent_col.with_alpha(0.42 * alpha));
+            unsafe {
+                dc.DrawRoundedRectangle(&rounded_rect(rect, 11.0), st, 0.7, None);
+            }
+        } else if hovered {
+            let hb = set_color(brush, ColorRgba::new(1.0, 1.0, 1.0, 0.08 * alpha));
+            unsafe {
+                dc.FillRoundedRectangle(&rounded_rect(rect, 11.0), hb);
+            }
+        }
+        draw_text(
+            dc,
+            scratch,
+            brush,
+            if active || hovered { prim_col } else { sec_col },
+            translucent,
+            tab.label(),
+            &formats.metric_lbl,
+            rect,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+        )?;
+    }
+
+    let badge_text = if let Some(ref w) = model.weather {
+        format!(
+            "{} · {:.1} MB",
+            model.weather_unit.format(w.temp_c),
+            model.private_mb
+        )
+    } else {
+        let backdrop_short = match model.backdrop_mode {
+            "HostBackdropLiquidGlass" => "GPU",
+            "HostBackdropGaussianBlur" => "Blur",
+            _ => "OLED",
+        };
+        format!("{:.1} MB · {backdrop_short}", model.private_mb)
+    };
+    let badge_bg = set_color(brush, ColorRgba::new(1.0, 1.0, 1.0, 0.055 * alpha));
+    unsafe {
+        dc.FillRoundedRectangle(&rounded_rect(header.badge, 12.0), badge_bg);
     }
     let badge_b = set_color(brush, hairline);
     unsafe {
-        dc.DrawRoundedRectangle(&rounded_rect(badge_rect, 11.0), badge_b, 0.7, None);
+        dc.DrawRoundedRectangle(&rounded_rect(header.badge, 12.0), badge_b, 0.7, None);
     }
     draw_text(
         dc,
@@ -1239,11 +1300,95 @@ fn paint_expanded(
         translucent,
         &badge_text,
         &formats.metric_lbl,
-        badge_rect,
+        header.badge,
         DWRITE_TEXT_ALIGNMENT_CENTER,
     )?;
 
-    // Top Card: Live Media Hub when playing/loaded, otherwise crisp Telemetry Card.
+    match model.active_tab {
+        HubTab::Home => paint_tab_home(
+            dc,
+            brush,
+            scratch,
+            formats,
+            pill,
+            model,
+            theme,
+            accent_col,
+            translucent,
+            alpha,
+            hairline,
+            active_hairline,
+            prim_col,
+            sec_col,
+            artwork,
+        ),
+        HubTab::Clipboard => paint_tab_clipboard(
+            dc,
+            brush,
+            scratch,
+            formats,
+            pill,
+            model,
+            theme,
+            accent_col,
+            translucent,
+            alpha,
+            hairline,
+            prim_col,
+            sec_col,
+        ),
+        HubTab::Shelf => paint_tab_shelf(
+            dc,
+            brush,
+            scratch,
+            formats,
+            pill,
+            model,
+            theme,
+            accent_col,
+            translucent,
+            alpha,
+            hairline,
+            prim_col,
+            sec_col,
+        ),
+        HubTab::Weather => paint_tab_weather(
+            dc,
+            brush,
+            scratch,
+            formats,
+            pill,
+            model,
+            theme,
+            accent_col,
+            translucent,
+            alpha,
+            hairline,
+            prim_col,
+            sec_col,
+        ),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_tab_home(
+    dc: &ID2D1DeviceContext,
+    brush: &ID2D1SolidColorBrush,
+    scratch: &mut Vec<u16>,
+    formats: &crate::d2d::TextFormats,
+    pill: RectF,
+    model: &IslandModel,
+    theme: ThemeSpec,
+    accent_col: ColorRgba,
+    translucent: bool,
+    alpha: f32,
+    hairline: ColorRgba,
+    active_hairline: ColorRgba,
+    prim_col: ColorRgba,
+    sec_col: ColorRgba,
+    artwork: Option<&ID2D1Bitmap1>,
+) -> Result<()> {
+    let btns = ExpandedButtons::for_pill(pill);
     let card = btns.media_card;
     let card_b = set_color(brush, theme.card_bg.with_alpha(theme.card_bg.a * alpha));
     unsafe {
@@ -1255,7 +1400,7 @@ fn paint_expanded(
     }
 
     if model.media.has_media {
-        let art_rect = RectF::new(card.x + 12.0, card.y + 12.0, 56.0, 56.0);
+        let art_rect = RectF::new(card.x + 12.0, card.y + 15.0, 58.0, 58.0);
         if let Some(bmp) = artwork {
             let _ = paint_rounded_bitmap(dc, bmp, art_rect, 12.0, alpha);
         } else {
@@ -1286,7 +1431,7 @@ fn paint_expanded(
             translucent,
             &model.media.title,
             &formats.clock,
-            RectF::new(tx, card.y + 11.0, tw, 20.0),
+            RectF::new(tx, card.y + 14.0, tw, 20.0),
             DWRITE_TEXT_ALIGNMENT_LEADING,
         )?;
         let pos_ms = model.effective_position_ms();
@@ -1302,11 +1447,10 @@ fn paint_expanded(
             translucent,
             artist_or_lyric,
             &formats.sub,
-            RectF::new(tx, card.y + 30.0, tw, 17.0),
+            RectF::new(tx, card.y + 33.0, tw, 17.0),
             DWRITE_TEXT_ALIGNMENT_LEADING,
         )?;
 
-        // Time + progress bar
         let time_str = if model.media.duration_ms > 0 {
             format!(
                 "{} / {}",
@@ -1324,7 +1468,7 @@ fn paint_expanded(
             translucent,
             &time_str,
             &formats.metric_lbl,
-            RectF::new(tx, card.y + 49.0, tw, 14.0),
+            RectF::new(tx, card.y + 52.0, tw, 14.0),
             DWRITE_TEXT_ALIGNMENT_LEADING,
         )?;
 
@@ -1333,7 +1477,7 @@ fn paint_expanded(
         } else {
             0.0
         };
-        let track_rect = RectF::new(tx, card.bottom() - 12.0, card.right() - 12.0 - tx, 3.0);
+        let track_rect = RectF::new(tx, card.bottom() - 13.0, card.right() - 12.0 - tx, 3.0);
         let track_bg = set_color(brush, ColorRgba::new(1.0, 1.0, 1.0, 0.14 * alpha));
         unsafe {
             dc.FillRoundedRectangle(&rounded_rect(track_rect, 1.5), track_bg);
@@ -1346,7 +1490,6 @@ fn paint_expanded(
             }
         }
 
-        // Vector media buttons
         paint_media_button(
             dc,
             brush,
@@ -1378,6 +1521,11 @@ fn paint_expanded(
             alpha,
         );
     } else {
+        let backdrop_short = match model.backdrop_mode {
+            "HostBackdropLiquidGlass" => "Live GPU",
+            "HostBackdropGaussianBlur" => "GPU Blur",
+            _ => "Solid",
+        };
         let col_w = card.w / 3.0;
         let metrics = [
             (format!("{:.1} MB", model.private_mb), "RAM Privada"),
@@ -1394,7 +1542,7 @@ fn paint_expanded(
                 translucent,
                 val,
                 &formats.metric_val,
-                RectF::new(cx + 4.0, card.y + 22.0, col_w - 8.0, 22.0),
+                RectF::new(cx + 4.0, card.y + 24.0, col_w - 8.0, 22.0),
                 DWRITE_TEXT_ALIGNMENT_CENTER,
             )?;
             draw_text(
@@ -1405,13 +1553,12 @@ fn paint_expanded(
                 translucent,
                 lbl,
                 &formats.metric_lbl,
-                RectF::new(cx + 4.0, card.y + 44.0, col_w - 8.0, 18.0),
+                RectF::new(cx + 4.0, card.y + 46.0, col_w - 8.0, 18.0),
                 DWRITE_TEXT_ALIGNMENT_CENTER,
             )?;
         }
     }
 
-    // Theme chips
     for (id, rect) in btns.theme_chips {
         let active = model.theme == id;
         let hovered = model.hovered_action == Some(ExpandedAction::SetTheme(id));
@@ -1445,16 +1592,10 @@ fn paint_expanded(
         )?;
     }
 
-    // Action chips
     let action_items = [
         (btns.orb_btn, "Bolita", ExpandedAction::EnterOrb, false),
         (btns.toast_btn, "Toast", ExpandedAction::DemoToast, false),
-        (
-            btns.collapse_btn,
-            "Contraer",
-            ExpandedAction::Collapse,
-            true,
-        ),
+        (btns.collapse_btn, "Contraer", ExpandedAction::Collapse, true),
     ];
     for (rect, label, action, is_primary) in action_items {
         let hovered = model.hovered_action == Some(action);
@@ -1486,6 +1627,1231 @@ fn paint_expanded(
             rect,
             DWRITE_TEXT_ALIGNMENT_CENTER,
         )?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_tab_clipboard(
+    dc: &ID2D1DeviceContext,
+    brush: &ID2D1SolidColorBrush,
+    scratch: &mut Vec<u16>,
+    formats: &crate::d2d::TextFormats,
+    pill: RectF,
+    model: &IslandModel,
+    theme: ThemeSpec,
+    accent_col: ColorRgba,
+    translucent: bool,
+    alpha: f32,
+    hairline: ColorRgba,
+    prim_col: ColorRgba,
+    sec_col: ColorRgba,
+) -> Result<()> {
+    let layout = ClipboardLayout::for_pill(pill);
+
+    for (filter, rect) in layout.filters {
+        let active = model.clipboard_filter == filter;
+        let hovered = model.hovered_action == Some(ExpandedAction::ClipSetFilter(filter));
+        let bg = if active {
+            accent_col.with_alpha(0.28 * alpha)
+        } else if hovered {
+            theme.chip_hover_bg.with_alpha(theme.chip_hover_bg.a * alpha)
+        } else {
+            theme.chip_bg.with_alpha(theme.chip_bg.a * alpha)
+        };
+        let b = set_color(brush, bg);
+        unsafe {
+            dc.FillRoundedRectangle(&rounded_rect(rect, 8.0), b);
+        }
+        if active {
+            let s = set_color(brush, accent_col.with_alpha(0.45 * alpha));
+            unsafe {
+                dc.DrawRoundedRectangle(&rounded_rect(rect, 8.0), s, 0.7, None);
+            }
+        }
+        draw_text(
+            dc,
+            scratch,
+            brush,
+            if active || hovered { prim_col } else { sec_col },
+            translucent,
+            filter.label(),
+            &formats.tiny,
+            rect,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+        )?;
+    }
+
+    // Incognito toggle chip
+    let incog = model.clipboard_incognito;
+    let incog_hov = model.hovered_action == Some(ExpandedAction::ClipToggleIncognito);
+    let incog_bg = if incog {
+        ColorRgba::from_hex(0xF59E0B, 0.28 * alpha)
+    } else if incog_hov {
+        theme.chip_hover_bg.with_alpha(theme.chip_hover_bg.a * alpha)
+    } else {
+        theme.chip_bg.with_alpha(theme.chip_bg.a * alpha)
+    };
+    let ib = set_color(brush, incog_bg);
+    unsafe {
+        dc.FillRoundedRectangle(&rounded_rect(layout.incognito_btn, 8.0), ib);
+    }
+    draw_text(
+        dc,
+        scratch,
+        brush,
+        if incog {
+            ColorRgba::from_hex(0xFDE68A, alpha)
+        } else {
+            sec_col
+        },
+        translucent,
+        if incog { "Incógnito ON" } else { "Incógnito" },
+        &formats.tiny,
+        layout.incognito_btn,
+        DWRITE_TEXT_ALIGNMENT_CENTER,
+    )?;
+
+    // Clear unpinned chip
+    let clr_hov = model.hovered_action == Some(ExpandedAction::ClipClearUnpinned);
+    let cb = set_color(
+        brush,
+        if clr_hov {
+            ColorRgba::from_hex(0xEF4444, 0.26 * alpha)
+        } else {
+            theme.chip_bg.with_alpha(theme.chip_bg.a * alpha)
+        },
+    );
+    unsafe {
+        dc.FillRoundedRectangle(&rounded_rect(layout.clear_btn, 8.0), cb);
+    }
+    draw_text(
+        dc,
+        scratch,
+        brush,
+        if clr_hov { prim_col } else { sec_col },
+        translucent,
+        "Limpiar",
+        &formats.tiny,
+        layout.clear_btn,
+        DWRITE_TEXT_ALIGNMENT_CENTER,
+    )?;
+
+    let visible = model.visible_clipboard_count();
+    if visible == 0 {
+        let empty = RectF::new(
+            pill.x + 16.0,
+            pill.y + 82.0,
+            pill.w - 32.0,
+            150.0,
+        );
+        let eb = set_color(brush, theme.card_bg.with_alpha(theme.card_bg.a * alpha));
+        unsafe {
+            dc.FillRoundedRectangle(&rounded_rect(empty, 13.0), eb);
+        }
+        let es = set_color(brush, hairline);
+        unsafe {
+            dc.DrawRoundedRectangle(&rounded_rect(empty, 13.0), es, 0.75, None);
+        }
+        let msg = if model.clipboard_incognito {
+            "Modo incógnito activo — no se guarda historial"
+        } else {
+            "Copia texto o imágenes para verlos aquí"
+        };
+        draw_text(
+            dc,
+            scratch,
+            brush,
+            sec_col,
+            translucent,
+            msg,
+            &formats.label,
+            empty,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+        )?;
+        return Ok(());
+    }
+
+    for i in 0..visible.min(CLIPBOARD_VISIBLE_ROWS) {
+        let item = &model.clipboard_items[model.clipboard_scroll + i];
+        let rr = layout.rows[i];
+        let row_hov = matches!(
+            model.hovered_action,
+            Some(
+                ExpandedAction::ClipCopy(idx)
+                    | ExpandedAction::ClipTogglePin(idx)
+                    | ExpandedAction::ClipSendToShelf(idx)
+                    | ExpandedAction::ClipDelete(idx)
+            ) if idx == i
+        );
+        let bg = if row_hov {
+            theme.chip_hover_bg.with_alpha(theme.chip_hover_bg.a * alpha)
+        } else {
+            theme.card_bg.with_alpha(theme.card_bg.a * alpha)
+        };
+        let rb = set_color(brush, bg);
+        unsafe {
+            dc.FillRoundedRectangle(&rounded_rect(rr.row_rect, 9.0), rb);
+        }
+        let stroke = set_color(
+            brush,
+            if item.pinned {
+                accent_col.with_alpha(0.38 * alpha)
+            } else {
+                hairline
+            },
+        );
+        unsafe {
+            dc.DrawRoundedRectangle(&rounded_rect(rr.row_rect, 9.0), stroke, 0.7, None);
+        }
+
+        // Type badge (TXT / IMG)
+        let badge_r = RectF::new(rr.row_rect.x + 8.0, rr.row_rect.center_y() - 9.0, 32.0, 18.0);
+        let (badge_col, badge_txt) = match item.kind {
+            ClipboardItemKind::Image => (ColorRgba::from_hex(0xEC4899, 0.28 * alpha), "IMG"),
+            ClipboardItemKind::Text => (ColorRgba::from_hex(0x38BDF8, 0.24 * alpha), "TXT"),
+        };
+        let bb = set_color(brush, badge_col);
+        unsafe {
+            dc.FillRoundedRectangle(&rounded_rect(badge_r, 5.0), bb);
+        }
+        draw_text(
+            dc,
+            scratch,
+            brush,
+            prim_col,
+            false,
+            badge_txt,
+            &formats.tiny,
+            badge_r,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+        )?;
+
+        // Preview text
+        let text_x = badge_r.right() + 9.0;
+        let text_w = (rr.pin_btn.x - 8.0 - text_x).max(40.0);
+        let preview = item.preview_line();
+        draw_text(
+            dc,
+            scratch,
+            brush,
+            prim_col,
+            translucent,
+            &preview,
+            &formats.sub,
+            RectF::new(text_x, rr.row_rect.y, text_w, rr.row_rect.h),
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+        )?;
+
+        // Mini action buttons: crisp vector Pin, Send to Shelf, Delete
+        paint_clip_mini_icon(
+            dc,
+            brush,
+            rr.pin_btn,
+            ClipMiniIcon::Pin,
+            item.pinned,
+            model.hovered_action == Some(ExpandedAction::ClipTogglePin(i)),
+            accent_col,
+            alpha,
+        );
+        paint_clip_mini_icon(
+            dc,
+            brush,
+            rr.shelf_btn,
+            ClipMiniIcon::ToShelf,
+            false,
+            model.hovered_action == Some(ExpandedAction::ClipSendToShelf(i)),
+            ColorRgba::from_hex(0x38BDF8, 1.0),
+            alpha,
+        );
+        paint_clip_mini_icon(
+            dc,
+            brush,
+            rr.del_btn,
+            ClipMiniIcon::Delete,
+            false,
+            model.hovered_action == Some(ExpandedAction::ClipDelete(i)),
+            ColorRgba::from_hex(0xEF4444, 1.0),
+            alpha,
+        );
+    }
+
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum ClipMiniIcon {
+    Pin,
+    ToShelf,
+    Delete,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_clip_mini_icon(
+    dc: &ID2D1DeviceContext,
+    brush: &ID2D1SolidColorBrush,
+    rect: RectF,
+    icon: ClipMiniIcon,
+    active: bool,
+    hovered: bool,
+    tint: ColorRgba,
+    alpha: f32,
+) {
+    let bg = if active {
+        tint.with_alpha(0.32 * alpha)
+    } else if hovered {
+        tint.with_alpha(0.24 * alpha)
+    } else {
+        ColorRgba::new(1.0, 1.0, 1.0, 0.06 * alpha)
+    };
+    let b = set_color(brush, bg);
+    unsafe {
+        dc.FillRoundedRectangle(&rounded_rect(rect, 6.0), b);
+    }
+    let fg_col = if active || hovered {
+        ColorRgba::new(0.98, 0.98, 1.0, alpha)
+    } else {
+        ColorRgba::new(0.84, 0.86, 0.90, 0.80 * alpha)
+    };
+    let fg = set_color(brush, fg_col);
+    let cx = rect.center_x();
+    let cy = rect.center_y();
+    unsafe {
+        match icon {
+            ClipMiniIcon::Pin => {
+                // Clean minimalist pushpin head + vertical needle.
+                dc.FillRoundedRectangle(
+                    &rounded_rect(RectF::new(cx - 3.6, cy - 4.4, 7.2, 4.0), 1.6),
+                    fg,
+                );
+                dc.FillRoundedRectangle(
+                    &rounded_rect(RectF::new(cx - 4.8, cy - 0.6, 9.6, 1.8), 0.9),
+                    fg,
+                );
+                dc.DrawLine(
+                    Vector2 { X: cx, Y: cy + 1.2 },
+                    Vector2 { X: cx, Y: cy + 5.2 },
+                    fg,
+                    1.4,
+                    None,
+                );
+            }
+            ClipMiniIcon::ToShelf => {
+                // Diagonal send-up-right arrow.
+                dc.DrawLine(
+                    Vector2 {
+                        X: cx - 3.6,
+                        Y: cy + 3.6,
+                    },
+                    Vector2 {
+                        X: cx + 3.6,
+                        Y: cy - 3.6,
+                    },
+                    fg,
+                    1.45,
+                    None,
+                );
+                dc.DrawLine(
+                    Vector2 {
+                        X: cx - 0.8,
+                        Y: cy - 3.6,
+                    },
+                    Vector2 {
+                        X: cx + 3.6,
+                        Y: cy - 3.6,
+                    },
+                    fg,
+                    1.45,
+                    None,
+                );
+                dc.DrawLine(
+                    Vector2 {
+                        X: cx + 3.6,
+                        Y: cy - 3.6,
+                    },
+                    Vector2 {
+                        X: cx + 3.6,
+                        Y: cy + 0.8,
+                    },
+                    fg,
+                    1.45,
+                    None,
+                );
+            }
+            ClipMiniIcon::Delete => {
+                // Crisp hairline cross.
+                dc.DrawLine(
+                    Vector2 {
+                        X: cx - 3.2,
+                        Y: cy - 3.2,
+                    },
+                    Vector2 {
+                        X: cx + 3.2,
+                        Y: cy + 3.2,
+                    },
+                    fg,
+                    1.4,
+                    None,
+                );
+                dc.DrawLine(
+                    Vector2 {
+                        X: cx + 3.2,
+                        Y: cy - 3.2,
+                    },
+                    Vector2 {
+                        X: cx - 3.2,
+                        Y: cy + 3.2,
+                    },
+                    fg,
+                    1.4,
+                    None,
+                );
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_tab_shelf(
+    dc: &ID2D1DeviceContext,
+    brush: &ID2D1SolidColorBrush,
+    scratch: &mut Vec<u16>,
+    formats: &crate::d2d::TextFormats,
+    pill: RectF,
+    model: &IslandModel,
+    theme: ThemeSpec,
+    accent_col: ColorRgba,
+    translucent: bool,
+    alpha: f32,
+    hairline: ColorRgba,
+    prim_col: ColorRgba,
+    sec_col: ColorRgba,
+) -> Result<()> {
+    let layout = ShelfLayout::for_pill(pill);
+    let total = model.shelf_items.len();
+    let sub_txt = if total == 0 {
+        "Estante vacío · Arrastra archivos aquí".to_string()
+    } else {
+        format!("{total} elemento(s) · Arrastra hacia fuera")
+    };
+    draw_text(
+        dc,
+        scratch,
+        brush,
+        sec_col,
+        translucent,
+        &sub_txt,
+        &formats.sub,
+        layout.subtitle_rect,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+    )?;
+
+    for (rect, label, action, danger) in [
+        (layout.paste_btn, "Pegar", ExpandedAction::ShelfPaste, false),
+        (layout.clear_btn, "Vaciar", ExpandedAction::ShelfClearAll, true),
+    ] {
+        let hovered = model.hovered_action == Some(action);
+        let bg = if hovered && danger {
+            ColorRgba::from_hex(0xEF4444, 0.28 * alpha)
+        } else if hovered {
+            accent_col.with_alpha(0.28 * alpha)
+        } else {
+            theme.chip_bg.with_alpha(theme.chip_bg.a * alpha)
+        };
+        let b = set_color(brush, bg);
+        unsafe {
+            dc.FillRoundedRectangle(&rounded_rect(rect, 8.0), b);
+        }
+        let st = set_color(brush, hairline);
+        unsafe {
+            dc.DrawRoundedRectangle(&rounded_rect(rect, 8.0), st, 0.7, None);
+        }
+        draw_text(
+            dc,
+            scratch,
+            brush,
+            if hovered { prim_col } else { sec_col },
+            translucent,
+            label,
+            &formats.tiny,
+            rect,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+        )?;
+    }
+
+    let visible = model.visible_shelf_count();
+    if visible == 0 {
+        let gb = set_color(brush, theme.card_bg.with_alpha(theme.card_bg.a * alpha));
+        unsafe {
+            dc.FillRoundedRectangle(&rounded_rect(layout.grid_rect, 14.0), gb);
+        }
+        let gs = set_color(brush, accent_col.with_alpha(0.32 * alpha));
+        unsafe {
+            dc.DrawRoundedRectangle(&rounded_rect(layout.grid_rect, 14.0), gs, 1.0, None);
+        }
+        let cx = layout.grid_rect.center_x();
+        let cy = layout.grid_rect.center_y() - 12.0;
+        paint_upload_arrow(dc, brush, cx, cy, accent_col.with_alpha(0.90 * alpha));
+        draw_text(
+            dc,
+            scratch,
+            brush,
+            prim_col,
+            translucent,
+            "Suelta archivos, carpetas, imágenes o texto",
+            &formats.label,
+            RectF::new(layout.grid_rect.x + 12.0, cy + 16.0, layout.grid_rect.w - 24.0, 22.0),
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+        )?;
+        draw_text(
+            dc,
+            scratch,
+            brush,
+            sec_col,
+            translucent,
+            "O usa «Pegar» para añadir desde el portapapeles",
+            &formats.sub,
+            RectF::new(layout.grid_rect.x + 12.0, cy + 36.0, layout.grid_rect.w - 24.0, 18.0),
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+        )?;
+        return Ok(());
+    }
+
+    for i in 0..visible.min(SHELF_VISIBLE_TILES) {
+        let item = &model.shelf_items[model.shelf_scroll + i];
+        let tr = layout.tiles[i];
+        let hovered = matches!(
+            model.hovered_action,
+            Some(ExpandedAction::ShelfTile(idx) | ExpandedAction::ShelfRemove(idx)) if idx == i
+        );
+        let bg = if hovered {
+            theme.chip_hover_bg.with_alpha(theme.chip_hover_bg.a * alpha)
+        } else {
+            theme.card_bg.with_alpha(theme.card_bg.a * alpha)
+        };
+        let tb = set_color(brush, bg);
+        unsafe {
+            dc.FillRoundedRectangle(&rounded_rect(tr.tile_rect, 11.0), tb);
+        }
+        let ts = set_color(brush, if hovered { accent_col.with_alpha(0.36 * alpha) } else { hairline });
+        unsafe {
+            dc.DrawRoundedRectangle(&rounded_rect(tr.tile_rect, 11.0), ts, 0.75, None);
+        }
+
+        // File-type color badge
+        let badge_col = match item.kind {
+            ShelfKind::Folder => ColorRgba::from_hex(0xF59E0B, 0.30 * alpha),
+            ShelfKind::Image => ColorRgba::from_hex(0xEC4899, 0.28 * alpha),
+            ShelfKind::Text => ColorRgba::from_hex(0x38BDF8, 0.26 * alpha),
+            ShelfKind::File => ColorRgba::from_hex(0x94A3B8, 0.24 * alpha),
+        };
+        let icon_r = RectF::new(tr.tile_rect.center_x() - 20.0, tr.tile_rect.y + 9.0, 40.0, 24.0);
+        let ib = set_color(brush, badge_col);
+        unsafe {
+            dc.FillRoundedRectangle(&rounded_rect(icon_r, 7.0), ib);
+        }
+        let badge_txt = shelf_badge_label(item);
+        draw_text(
+            dc,
+            scratch,
+            brush,
+            prim_col,
+            false,
+            &badge_txt,
+            &formats.tiny,
+            icon_r,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+        )?;
+
+        draw_text(
+            dc,
+            scratch,
+            brush,
+            prim_col,
+            translucent,
+            &item.name,
+            &formats.metric_lbl,
+            RectF::new(tr.tile_rect.x + 6.0, tr.tile_rect.y + 38.0, tr.tile_rect.w - 12.0, 15.0),
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+        )?;
+        let meta = if item.kind == ShelfKind::Folder {
+            "Carpeta".to_string()
+        } else {
+            format_file_size(item.size_bytes)
+        };
+        draw_text(
+            dc,
+            scratch,
+            brush,
+            sec_col.with_alpha(sec_col.a * 0.78),
+            translucent,
+            &meta,
+            &formats.tiny,
+            RectF::new(tr.tile_rect.x + 6.0, tr.tile_rect.y + 53.0, tr.tile_rect.w - 12.0, 13.0),
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+        )?;
+
+        // Corner remove button
+        let rem_hov = model.hovered_action == Some(ExpandedAction::ShelfRemove(i));
+        if rem_hov || hovered {
+            let xb = set_color(
+                brush,
+                if rem_hov {
+                    ColorRgba::from_hex(0xEF4444, 0.70 * alpha)
+                } else {
+                    ColorRgba::new(1.0, 1.0, 1.0, 0.14 * alpha)
+                },
+            );
+            unsafe {
+                dc.FillRoundedRectangle(&rounded_rect(tr.remove_btn, 8.0), xb);
+            }
+            draw_text(
+                dc,
+                scratch,
+                brush,
+                prim_col,
+                false,
+                "×",
+                &formats.tiny,
+                tr.remove_btn,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_tab_weather(
+    dc: &ID2D1DeviceContext,
+    brush: &ID2D1SolidColorBrush,
+    scratch: &mut Vec<u16>,
+    formats: &crate::d2d::TextFormats,
+    pill: RectF,
+    model: &IslandModel,
+    theme: ThemeSpec,
+    accent_col: ColorRgba,
+    translucent: bool,
+    alpha: f32,
+    hairline: ColorRgba,
+    prim_col: ColorRgba,
+    sec_col: ColorRgba,
+) -> Result<()> {
+    let layout = WeatherLayout::for_pill(pill);
+    let hb = set_color(brush, theme.card_bg.with_alpha(theme.card_bg.a * alpha));
+    unsafe {
+        dc.FillRoundedRectangle(&rounded_rect(layout.hero_rect, 14.0), hb);
+    }
+    let hs = set_color(brush, hairline);
+    unsafe {
+        dc.DrawRoundedRectangle(&rounded_rect(layout.hero_rect, 14.0), hs, 0.75, None);
+    }
+
+    // Unit toggle + Refresh buttons
+    let u_hov = model.hovered_action == Some(ExpandedAction::WeatherToggleUnit);
+    let ub = set_color(
+        brush,
+        if u_hov {
+            theme.chip_hover_bg.with_alpha(theme.chip_hover_bg.a * alpha)
+        } else {
+            theme.chip_bg.with_alpha(theme.chip_bg.a * alpha)
+        },
+    );
+    unsafe {
+        dc.FillRoundedRectangle(&rounded_rect(layout.unit_btn, 8.0), ub);
+    }
+    draw_text(
+        dc,
+        scratch,
+        brush,
+        prim_col,
+        translucent,
+        &format!("°{}", model.weather_unit.as_str()),
+        &formats.chip,
+        layout.unit_btn,
+        DWRITE_TEXT_ALIGNMENT_CENTER,
+    )?;
+
+    let r_hov = model.hovered_action == Some(ExpandedAction::WeatherRefresh);
+    let rb = set_color(
+        brush,
+        if r_hov {
+            accent_col.with_alpha(0.28 * alpha)
+        } else {
+            theme.chip_bg.with_alpha(theme.chip_bg.a * alpha)
+        },
+    );
+    unsafe {
+        dc.FillRoundedRectangle(&rounded_rect(layout.refresh_btn, 8.0), rb);
+    }
+    draw_text(
+        dc,
+        scratch,
+        brush,
+        if r_hov { prim_col } else { sec_col },
+        translucent,
+        "↻",
+        &formats.clock,
+        layout.refresh_btn,
+        DWRITE_TEXT_ALIGNMENT_CENTER,
+    )?;
+
+    let Some(ref w) = model.weather else {
+        let msg = if model.weather_loading {
+            "Consultando Open-Meteo…"
+        } else if let Some(ref err) = model.weather_error {
+            err.as_str()
+        } else {
+            "Pulsa ↻ para cargar el clima local"
+        };
+        draw_text(
+            dc,
+            scratch,
+            brush,
+            sec_col,
+            translucent,
+            msg,
+            &formats.label,
+            RectF::new(
+                layout.hero_rect.x + 16.0,
+                layout.hero_rect.y,
+                layout.unit_btn.x - layout.hero_rect.x - 24.0,
+                layout.hero_rect.h,
+            ),
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+        )?;
+        return Ok(());
+    };
+
+    // Custom vector weather icon
+    paint_weather_icon(
+        dc,
+        brush,
+        layout.hero_rect.x + 36.0,
+        layout.hero_rect.center_y(),
+        20.0,
+        wmo_to_icon(w.code, w.is_day),
+        alpha,
+    );
+
+    // Big temp
+    let temp_str = model.weather_unit.format_short(w.temp_c);
+    draw_text(
+        dc,
+        scratch,
+        brush,
+        prim_col,
+        translucent,
+        &temp_str,
+        &formats.temp_big,
+        RectF::new(layout.hero_rect.x + 62.0, layout.hero_rect.y + 8.0, 74.0, 52.0),
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+    )?;
+
+    // City / condition / stats
+    let tx = layout.hero_rect.x + 132.0;
+    let tw = (layout.unit_btn.x - 10.0 - tx).max(90.0);
+    let city_line = if w.offline {
+        format!("{} (caché)", w.city)
+    } else {
+        w.city.clone()
+    };
+    draw_text(
+        dc,
+        scratch,
+        brush,
+        prim_col,
+        translucent,
+        &city_line,
+        &formats.label,
+        RectF::new(tx, layout.hero_rect.y + 10.0, tw, 18.0),
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+    )?;
+    draw_text(
+        dc,
+        scratch,
+        brush,
+        sec_col,
+        translucent,
+        &w.condition,
+        &formats.sub,
+        RectF::new(tx, layout.hero_rect.y + 27.0, tw, 16.0),
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+    )?;
+    let stats = format!(
+        "Sens. {} · Hum. {}% · {} km/h",
+        model.weather_unit.format_short(w.feels_like_c),
+        w.humidity,
+        w.wind_kmh
+    );
+    draw_text(
+        dc,
+        scratch,
+        brush,
+        sec_col.with_alpha(sec_col.a * 0.85),
+        translucent,
+        &stats,
+        &formats.tiny,
+        RectF::new(tx, layout.hero_rect.y + 44.0, tw, 15.0),
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+    )?;
+
+    // Hourly cards (up to 6)
+    for (i, rect) in layout.hourly.iter().enumerate() {
+        let Some(h) = w.hourly.get(i) else {
+            break;
+        };
+        let cb = set_color(brush, theme.card_bg.with_alpha(theme.card_bg.a * alpha * 0.9));
+        unsafe {
+            dc.FillRoundedRectangle(&rounded_rect(*rect, 10.0), cb);
+        }
+        let cs = set_color(brush, hairline);
+        unsafe {
+            dc.DrawRoundedRectangle(&rounded_rect(*rect, 10.0), cs, 0.65, None);
+        }
+        draw_text(
+            dc,
+            scratch,
+            brush,
+            sec_col,
+            translucent,
+            &h.hour,
+            &formats.tiny,
+            RectF::new(rect.x, rect.y + 3.0, rect.w, 13.0),
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+        )?;
+        paint_weather_icon(
+            dc,
+            brush,
+            rect.center_x(),
+            rect.center_y() + 1.0,
+            7.5,
+            wmo_to_icon(h.code, h.is_day),
+            alpha,
+        );
+        draw_text(
+            dc,
+            scratch,
+            brush,
+            prim_col,
+            translucent,
+            &model.weather_unit.format_short(h.temp_c),
+            &formats.metric_lbl,
+            RectF::new(rect.x, rect.bottom() - 16.0, rect.w, 14.0),
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+        )?;
+    }
+
+    // Daily cards (up to 5)
+    for (i, rect) in layout.daily.iter().enumerate() {
+        let Some(d) = w.daily.get(i) else {
+            break;
+        };
+        let cb = set_color(brush, theme.card_bg.with_alpha(theme.card_bg.a * alpha * 0.9));
+        unsafe {
+            dc.FillRoundedRectangle(&rounded_rect(*rect, 10.0), cb);
+        }
+        let cs = set_color(brush, hairline);
+        unsafe {
+            dc.DrawRoundedRectangle(&rounded_rect(*rect, 10.0), cs, 0.65, None);
+        }
+        draw_text(
+            dc,
+            scratch,
+            brush,
+            prim_col,
+            translucent,
+            &d.day,
+            &formats.tiny,
+            RectF::new(rect.x + 2.0, rect.y + 4.0, rect.w - 4.0, 13.0),
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+        )?;
+        let hi_lo = format!(
+            "{} / {}",
+            model.weather_unit.format_short(d.max_c),
+            model.weather_unit.format_short(d.min_c)
+        );
+        draw_text(
+            dc,
+            scratch,
+            brush,
+            prim_col,
+            translucent,
+            &hi_lo,
+            &formats.tiny,
+            RectF::new(rect.x + 2.0, rect.y + 18.0, rect.w - 4.0, 14.0),
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+        )?;
+        let rain_txt = format!("{}% lluvia", d.rain_prob);
+        draw_text(
+            dc,
+            scratch,
+            brush,
+            if d.rain_prob >= 40 {
+                ColorRgba::from_hex(0x7DD3FC, alpha)
+            } else {
+                sec_col.with_alpha(sec_col.a * 0.8)
+            },
+            translucent,
+            &rain_txt,
+            &formats.tiny,
+            RectF::new(rect.x + 2.0, rect.y + 32.0, rect.w - 4.0, 12.0),
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+        )?;
+    }
+
+    Ok(())
+}
+
+/// Crisp pure-D2D vector weather icon (Sun, Moon, Partly, Cloud, Rain, Storm).
+fn paint_weather_icon(
+    dc: &ID2D1DeviceContext,
+    brush: &ID2D1SolidColorBrush,
+    cx: f32,
+    cy: f32,
+    r: f32,
+    icon: WeatherIcon,
+    alpha: f32,
+) {
+    let sun_col = ColorRgba::from_hex(0xFBBF24, alpha);
+    let moon_col = ColorRgba::from_hex(0xC7D2FE, alpha);
+    let cloud_col = ColorRgba::from_hex(0xE2E8F0, 0.92 * alpha);
+    let rain_col = ColorRgba::from_hex(0x38BDF8, 0.95 * alpha);
+
+    match icon {
+        WeatherIcon::Sun => {
+            let b = set_color(brush, sun_col);
+            unsafe {
+                dc.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: Vector2 { X: cx, Y: cy },
+                        radiusX: r * 0.46,
+                        radiusY: r * 0.46,
+                    },
+                    b,
+                );
+                for k in 0..8 {
+                    let ang = k as f32 * std::f32::consts::FRAC_PI_4;
+                    let x0 = cx + ang.cos() * r * 0.65;
+                    let y0 = cy + ang.sin() * r * 0.65;
+                    let x1 = cx + ang.cos() * r * 0.94;
+                    let y1 = cy + ang.sin() * r * 0.94;
+                    dc.DrawLine(
+                        Vector2 { X: x0, Y: y0 },
+                        Vector2 { X: x1, Y: y1 },
+                        b,
+                        (r * 0.14).max(1.2),
+                        None,
+                    );
+                }
+            }
+        }
+        WeatherIcon::Moon => {
+            let b = set_color(brush, moon_col);
+            unsafe {
+                dc.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: Vector2 { X: cx, Y: cy },
+                        radiusX: r * 0.62,
+                        radiusY: r * 0.62,
+                    },
+                    b,
+                );
+            }
+            let cut = set_color(brush, ColorRgba::new(0.06, 0.07, 0.12, 0.85 * alpha));
+            unsafe {
+                dc.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: Vector2 {
+                            X: cx + r * 0.28,
+                            Y: cy - r * 0.18,
+                        },
+                        radiusX: r * 0.48,
+                        radiusY: r * 0.48,
+                    },
+                    cut,
+                );
+            }
+        }
+        WeatherIcon::Partly => {
+            let sb = set_color(brush, sun_col);
+            unsafe {
+                dc.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: Vector2 {
+                            X: cx - r * 0.28,
+                            Y: cy - r * 0.22,
+                        },
+                        radiusX: r * 0.36,
+                        radiusY: r * 0.36,
+                    },
+                    sb,
+                );
+            }
+            paint_cloud_puff(dc, brush, cx + r * 0.10, cy + r * 0.16, r * 0.72, cloud_col);
+        }
+        WeatherIcon::Cloud => {
+            paint_cloud_puff(dc, brush, cx, cy + r * 0.08, r * 0.85, cloud_col);
+        }
+        WeatherIcon::Rain => {
+            paint_cloud_puff(dc, brush, cx, cy - r * 0.08, r * 0.78, cloud_col);
+            let rb = set_color(brush, rain_col);
+            for dx in [-0.32f32, 0.0, 0.32] {
+                let x = cx + dx * r;
+                unsafe {
+                    dc.DrawLine(
+                        Vector2 {
+                            X: x,
+                            Y: cy + r * 0.38,
+                        },
+                        Vector2 {
+                            X: x - r * 0.12,
+                            Y: cy + r * 0.76,
+                        },
+                        rb,
+                        (r * 0.13).max(1.2),
+                        None,
+                    );
+                }
+            }
+        }
+        WeatherIcon::Storm => {
+            paint_cloud_puff(dc, brush, cx, cy - r * 0.10, r * 0.78, cloud_col);
+            let bolt = set_color(brush, sun_col);
+            unsafe {
+                dc.DrawLine(
+                    Vector2 {
+                        X: cx + r * 0.08,
+                        Y: cy + r * 0.26,
+                    },
+                    Vector2 {
+                        X: cx - r * 0.14,
+                        Y: cy + r * 0.56,
+                    },
+                    bolt,
+                    (r * 0.16).max(1.4),
+                    None,
+                );
+                dc.DrawLine(
+                    Vector2 {
+                        X: cx - r * 0.14,
+                        Y: cy + r * 0.56,
+                    },
+                    Vector2 {
+                        X: cx + r * 0.10,
+                        Y: cy + r * 0.56,
+                    },
+                    bolt,
+                    (r * 0.16).max(1.4),
+                    None,
+                );
+                dc.DrawLine(
+                    Vector2 {
+                        X: cx + r * 0.10,
+                        Y: cy + r * 0.56,
+                    },
+                    Vector2 {
+                        X: cx - r * 0.10,
+                        Y: cy + r * 0.88,
+                    },
+                    bolt,
+                    (r * 0.16).max(1.4),
+                    None,
+                );
+            }
+        }
+    }
+}
+
+fn paint_cloud_puff(
+    dc: &ID2D1DeviceContext,
+    brush: &ID2D1SolidColorBrush,
+    cx: f32,
+    cy: f32,
+    r: f32,
+    col: ColorRgba,
+) {
+    let b = set_color(brush, col);
+    unsafe {
+        dc.FillRoundedRectangle(
+            &rounded_rect(RectF::new(cx - r * 0.72, cy - r * 0.12, r * 1.44, r * 0.56), r * 0.28),
+            b,
+        );
+        dc.FillEllipse(
+            &D2D1_ELLIPSE {
+                point: Vector2 {
+                    X: cx - r * 0.22,
+                    Y: cy - r * 0.14,
+                },
+                radiusX: r * 0.40,
+                radiusY: r * 0.36,
+            },
+            b,
+        );
+        dc.FillEllipse(
+            &D2D1_ELLIPSE {
+                point: Vector2 {
+                    X: cx + r * 0.26,
+                    Y: cy - r * 0.04,
+                },
+                radiusX: r * 0.30,
+                radiusY: r * 0.28,
+            },
+            b,
+        );
+    }
+}
+
+fn paint_upload_arrow(dc: &ID2D1DeviceContext, brush: &ID2D1SolidColorBrush, cx: f32, cy: f32, col: ColorRgba) {
+    let b = set_color(brush, col);
+    unsafe {
+        dc.DrawLine(
+            Vector2 { X: cx, Y: cy + 9.0 },
+            Vector2 { X: cx, Y: cy - 8.0 },
+            b,
+            2.2,
+            None,
+        );
+        dc.DrawLine(
+            Vector2 { X: cx - 7.0, Y: cy - 1.5 },
+            Vector2 { X: cx, Y: cy - 8.5 },
+            b,
+            2.2,
+            None,
+        );
+        dc.DrawLine(
+            Vector2 { X: cx + 7.0, Y: cy - 1.5 },
+            Vector2 { X: cx, Y: cy - 8.5 },
+            b,
+            2.2,
+            None,
+        );
+        dc.DrawLine(
+            Vector2 { X: cx - 10.0, Y: cy + 12.0 },
+            Vector2 { X: cx + 10.0, Y: cy + 12.0 },
+            b,
+            1.8,
+            None,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_drag_overlay(
+    dc: &ID2D1DeviceContext,
+    brush: &ID2D1SolidColorBrush,
+    scratch: &mut Vec<u16>,
+    formats: &crate::d2d::TextFormats,
+    pill: RectF,
+    radius: f32,
+    accent: ColorRgba,
+    pos_dip: Option<(f32, f32)>,
+) -> Result<()> {
+    let veil = set_color(brush, ColorRgba::new(0.02, 0.03, 0.06, 0.66));
+    unsafe {
+        dc.FillRoundedRectangle(&rounded_rect(pill, radius), veil);
+    }
+    let (sx, sy) = pos_dip.unwrap_or((pill.center_x(), pill.center_y()));
+    let sx = sx.clamp(pill.x, pill.right());
+    let sy = sy.clamp(pill.y, pill.bottom());
+    paint_soft_spot(
+        dc,
+        pill,
+        radius,
+        sx,
+        sy,
+        (pill.w * 0.42).max(60.0),
+        (pill.h * 0.72).max(50.0),
+        accent,
+        0.52,
+    )?;
+    let rim = set_color(brush, accent.with_alpha(0.75));
+    unsafe {
+        dc.DrawRoundedRectangle(&rounded_rect(pill, radius), rim, 1.4, None);
+    }
+    paint_upload_arrow(
+        dc,
+        brush,
+        pill.center_x(),
+        pill.center_y() - (if pill.h > 80.0 { 12.0 } else { 2.0 }),
+        ColorRgba::new(1.0, 1.0, 1.0, 0.94),
+    );
+    if pill.h > 80.0 {
+        draw_text(
+            dc,
+            scratch,
+            brush,
+            ColorRgba::new(0.98, 0.98, 1.0, 0.96),
+            true,
+            "Suelta para añadir al Estante",
+            &formats.clock,
+            RectF::new(pill.x + 20.0, pill.center_y() + 10.0, pill.w - 40.0, 24.0),
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+        )?;
+    }
+    Ok(())
+}
+
+/// Expanding radial wave burst on successful drop, clipped strictly inside `pill` via radial brush.
+fn paint_drop_burst(
+    dc: &ID2D1DeviceContext,
+    pill: RectF,
+    radius: f32,
+    accent: ColorRgba,
+    progress: f32,
+    origin_dip: Option<(f32, f32)>,
+) -> Result<()> {
+    let t = progress.clamp(0.0, 1.0);
+    let ease = 1.0 - (1.0 - t).powi(3);
+    let fade = (1.0 - t).max(0.0);
+    let (ox, oy) = origin_dip.unwrap_or((pill.center_x(), pill.center_y()));
+    let max_r = pill.w.max(pill.h) * 0.62;
+    let ring_r = (14.0 + max_r * ease).max(16.0);
+
+    let stops = [
+        D2D1_GRADIENT_STOP {
+            position: 0.0,
+            color: to_d2d_color(accent.with_alpha(0.24 * fade)),
+        },
+        D2D1_GRADIENT_STOP {
+            position: 0.72,
+            color: to_d2d_color(accent.with_alpha(0.05 * fade)),
+        },
+        D2D1_GRADIENT_STOP {
+            position: 0.86,
+            color: to_d2d_color(accent.with_alpha(0.68 * fade)),
+        },
+        D2D1_GRADIENT_STOP {
+            position: 0.94,
+            color: to_d2d_color(ColorRgba::new(1.0, 1.0, 1.0, 0.45 * fade)),
+        },
+        D2D1_GRADIENT_STOP {
+            position: 1.0,
+            color: to_d2d_color(accent.with_alpha(0.0)),
+        },
+    ];
+    let collection = unsafe {
+        ID2D1RenderTarget::CreateGradientStopCollection(
+            dc,
+            &stops,
+            D2D1_GAMMA_2_2,
+            D2D1_EXTEND_MODE_CLAMP,
+        )?
+    };
+    let props = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
+        center: Vector2 { X: ox, Y: oy },
+        gradientOriginOffset: Vector2 { X: 0.0, Y: 0.0 },
+        radiusX: ring_r,
+        radiusY: ring_r,
+    };
+    let b_props = D2D1_BRUSH_PROPERTIES {
+        opacity: 1.0,
+        transform: Matrix3x2::identity(),
+    };
+    let brush: ID2D1RadialGradientBrush =
+        unsafe { dc.CreateRadialGradientBrush(&props, Some(&b_props), &collection)? };
+    unsafe {
+        dc.FillRoundedRectangle(&rounded_rect(pill, radius), &brush);
     }
     Ok(())
 }

@@ -1,0 +1,270 @@
+//! Floating Drag & Drop Shelf manager (files, folders, images, and text snippets).
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use ailand_core::{ShelfItem, ShelfKind};
+use windows::core::{w, HSTRING, PCWSTR};
+use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+use crate::clipboard::dib_to_png_bytes;
+
+static SHELF_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn default_shelf_dir() -> PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    base.join("AilandNative").join("shelf_files")
+}
+
+fn norm_key(path: &Path) -> String {
+    std::fs::canonicalize(path)
+        .unwrap_or_else(|_| path.to_path_buf())
+        .to_string_lossy()
+        .to_ascii_lowercase()
+}
+
+fn is_image_ext(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "png" | "jpg" | "jpeg" | "bmp" | "webp" | "gif"
+            )
+        })
+        .unwrap_or(false)
+}
+
+/// Manages temporary items dropped or pasted into the floating Shelf.
+pub struct ShelfService {
+    shelf_dir: PathBuf,
+    pub items: Vec<ShelfItem>,
+}
+
+impl Default for ShelfService {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ShelfService {
+    pub fn new() -> Self {
+        let dir = default_shelf_dir();
+        Self {
+            shelf_dir: dir,
+            items: Vec::new(),
+        }
+    }
+
+    pub fn with_dir(shelf_dir: PathBuf) -> Self {
+        Self {
+            shelf_dir,
+            items: Vec::new(),
+        }
+    }
+
+    fn is_managed(&self, path: &Path) -> bool {
+        let Some(parent) = path.parent() else {
+            return false;
+        };
+        norm_key(parent) == norm_key(&self.shelf_dir)
+    }
+
+    fn ensure_dir(&self) -> bool {
+        std::fs::create_dir_all(&self.shelf_dir).is_ok()
+    }
+
+    pub fn add_files(&mut self, paths: &[PathBuf], temporary: bool) -> usize {
+        let mut existing: std::collections::HashSet<String> = self
+            .items
+            .iter()
+            .map(|it| norm_key(Path::new(&it.path)))
+            .collect();
+        let mut added = 0;
+
+        for p in paths {
+            if !p.exists() {
+                continue;
+            }
+            let key = norm_key(p);
+            if !existing.insert(key) {
+                continue;
+            }
+            let meta = std::fs::metadata(p).ok();
+            let kind = if p.is_dir() {
+                ShelfKind::Folder
+            } else if is_image_ext(p) {
+                ShelfKind::Image
+            } else {
+                ShelfKind::File
+            };
+            let name = p
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| p.to_string_lossy().into_owned());
+            let size_bytes = if kind == ShelfKind::Folder {
+                0
+            } else {
+                meta.map(|m| m.len()).unwrap_or(0)
+            };
+            let id = format!("s_{}", SHELF_SEQ.fetch_add(1, Ordering::Relaxed));
+            self.items.insert(
+                0,
+                ShelfItem {
+                    id,
+                    kind,
+                    name,
+                    path: p.to_string_lossy().into_owned(),
+                    preview_text: String::new(),
+                    size_bytes,
+                    temporary,
+                },
+            );
+            added += 1;
+        }
+        added
+    }
+
+    pub fn add_text_snippet(&mut self, text: &str) -> Option<ShelfItem> {
+        let clean = text.trim();
+        if clean.is_empty() || !self.ensure_dir() {
+            return None;
+        }
+        let seq = SHELF_SEQ.fetch_add(1, Ordering::Relaxed);
+        let name = format!("Nota_{seq}.txt");
+        let out = self.shelf_dir.join(&name);
+        std::fs::write(&out, clean.as_bytes()).ok()?;
+        let preview = clean
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(120)
+            .collect();
+        let item = ShelfItem {
+            id: format!("s_{seq}"),
+            kind: ShelfKind::Text,
+            name,
+            path: out.to_string_lossy().into_owned(),
+            preview_text: preview,
+            size_bytes: clean.len() as u64,
+            temporary: true,
+        };
+        self.items.insert(0, item.clone());
+        Some(item)
+    }
+
+    pub fn add_png_image(&mut self, png_bytes: &[u8], prefix: &str) -> Option<ShelfItem> {
+        if png_bytes.is_empty() || !self.ensure_dir() {
+            return None;
+        }
+        let seq = SHELF_SEQ.fetch_add(1, Ordering::Relaxed);
+        let name = format!("{prefix}_{seq}.png");
+        let out = self.shelf_dir.join(&name);
+        std::fs::write(&out, png_bytes).ok()?;
+        let item = ShelfItem {
+            id: format!("s_{seq}"),
+            kind: ShelfKind::Image,
+            name,
+            path: out.to_string_lossy().into_owned(),
+            preview_text: String::new(),
+            size_bytes: png_bytes.len() as u64,
+            temporary: true,
+        };
+        self.items.insert(0, item.clone());
+        Some(item)
+    }
+
+    pub fn add_dib_image(&mut self, dib_bytes: &[u8]) -> Option<ShelfItem> {
+        let png = dib_to_png_bytes(dib_bytes)?;
+        self.add_png_image(&png, "Recorte")
+    }
+
+    pub fn remove_at(&mut self, idx: usize) -> bool {
+        if idx >= self.items.len() {
+            return false;
+        }
+        let item = self.items.remove(idx);
+        let path = Path::new(&item.path);
+        if self.is_managed(path) {
+            let _ = std::fs::remove_file(path);
+        }
+        true
+    }
+
+    pub fn clear_all(&mut self) {
+        let items = std::mem::take(&mut self.items);
+        for item in items {
+            let path = Path::new(&item.path);
+            if self.is_managed(path) {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+
+    pub fn open_item(path: &str) {
+        if path.is_empty() || !Path::new(path).exists() {
+            return;
+        }
+        let path_w = HSTRING::from(path);
+        unsafe {
+            let _ = ShellExecuteW(
+                None,
+                w!("open"),
+                PCWSTR(path_w.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            );
+        }
+    }
+
+    pub fn reveal_in_explorer(path: &str) {
+        if path.is_empty() || !Path::new(path).exists() {
+            return;
+        }
+        let _ = Command::new("explorer.exe")
+            .arg(format!("/select,{path}"))
+            .spawn();
+    }
+}
+
+impl Drop for ShelfService {
+    fn drop(&mut self) {
+        self.clear_all();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shelf_dedups_and_only_deletes_managed_files() {
+        let dir = std::env::temp_dir().join(format!("ailand_shelf_test_{}", std::process::id()));
+        let managed = dir.join("managed");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let ext_file = dir.join("user_keep.txt");
+        std::fs::write(&ext_file, b"keep me").unwrap();
+
+        let mut shelf = ShelfService::with_dir(managed.clone());
+        assert_eq!(shelf.add_files(std::slice::from_ref(&ext_file), false), 1);
+        assert_eq!(shelf.add_files(std::slice::from_ref(&ext_file), false), 0); // deduped
+
+        let note = shelf.add_text_snippet("Hola estante").unwrap();
+        assert!(Path::new(&note.path).exists());
+        assert_eq!(shelf.items.len(), 2);
+
+        shelf.clear_all();
+        assert!(ext_file.exists(), "external file must never be deleted");
+        assert!(!Path::new(&note.path).exists(), "managed note must be removed");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

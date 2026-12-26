@@ -4,7 +4,7 @@ use std::env;
 use std::fs;
 use std::path::PathBuf;
 
-use ailand_core::ThemeId;
+use ailand_core::{HubTab, ThemeId};
 use ailand_platform::{IslandApp, RenderBackend, RunOptions};
 
 fn parse_report_path(args: &[String]) -> Option<PathBuf> {
@@ -63,12 +63,40 @@ fn parse_theme(args: &[String]) -> ThemeId {
     ThemeId::LiquidGlass
 }
 
+fn parse_tab(args: &[String]) -> HubTab {
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        let val = if arg == "--tab" {
+            iter.next().map(String::as_str)
+        } else {
+            arg.strip_prefix("--tab=")
+        };
+        if let Some(v) = val {
+            if v.eq_ignore_ascii_case("clipboard") || v.eq_ignore_ascii_case("portapapeles") {
+                return HubTab::Clipboard;
+            }
+            if v.eq_ignore_ascii_case("shelf") || v.eq_ignore_ascii_case("estante") {
+                return HubTab::Shelf;
+            }
+            if v.eq_ignore_ascii_case("weather") || v.eq_ignore_ascii_case("clima") {
+                return HubTab::Weather;
+            }
+            if v.eq_ignore_ascii_case("home") || v.eq_ignore_ascii_case("inicio") {
+                return HubTab::Home;
+            }
+        }
+    }
+    HubTab::Home
+}
+
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     let backend = parse_backend(&args);
     let start_expanded = args.iter().any(|a| a == "--start-expanded");
     let start_theme = parse_theme(&args);
+    let start_tab = parse_tab(&args);
     let demo_media = args.iter().any(|a| a == "--demo-media");
+    let demo_productivity = args.iter().any(|a| a == "--demo-productivity");
 
     if args.iter().any(|a| a == "--smoke-test") {
         let report_path = parse_report_path(&args);
@@ -96,7 +124,9 @@ fn main() {
         backend,
         start_expanded,
         start_theme,
+        start_tab,
         demo_media,
+        demo_productivity,
     };
     if let Err(err) = IslandApp::run(opts) {
         eprintln!("Ailand Native failed to start: {err}");

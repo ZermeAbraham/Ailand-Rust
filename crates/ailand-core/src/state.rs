@@ -1,14 +1,18 @@
 //! Pure state machine coordinating island modes, media, elastic springs, toasts, and telemetry.
 
 use crate::layout::{
-    compute_target_pill_with_compact_w, stage_size_for_mode, ExpandedAction, PillGeometry, RectF,
-    StageMode, COMPACT_MEDIA_H, COMPACT_MEDIA_MAX_W, COMPACT_MEDIA_MIN_W, COMPACT_MEDIA_W,
+    compute_target_pill_with_compact_w, stage_size_for_mode, ExpandedAction, HubTab, PillGeometry,
+    RectF, StageMode, COMPACT_MEDIA_H, COMPACT_MEDIA_MAX_W, COMPACT_MEDIA_MIN_W, COMPACT_MEDIA_W,
     SHADOW_MARGIN,
 };
 use crate::media::MediaSnapshot;
 use crate::motion::{
     Spring1D, SpringParams, SpringRect, SPRING_COLLAPSE, SPRING_EXPAND, SPRING_HOVER,
     SPRING_HOVER_POP, SPRING_LYRIC_GLIDE, SPRING_ORB, SPRING_TOAST,
+};
+use crate::productivity::{
+    ClipboardFilter, ClipboardItem, ShelfItem, TempUnit, WeatherSnapshot, CLIPBOARD_VISIBLE_ROWS,
+    SHELF_VISIBLE_TILES,
 };
 use crate::theme::{theme_spec, ColorRgba, ThemeId};
 
@@ -74,6 +78,22 @@ pub struct IslandModel {
     pub private_mb: f32,
     pub ws_mb: f32,
     pub backdrop_mode: &'static str,
+    // Productivity Core (Hito 1C)
+    pub active_tab: HubTab,
+    pub clipboard_items: Vec<ClipboardItem>,
+    pub clipboard_filter: ClipboardFilter,
+    pub clipboard_incognito: bool,
+    pub clipboard_scroll: usize,
+    pub shelf_items: Vec<ShelfItem>,
+    pub shelf_scroll: usize,
+    pub weather: Option<WeatherSnapshot>,
+    pub weather_unit: TempUnit,
+    pub weather_loading: bool,
+    pub weather_error: Option<String>,
+    pub drag_active: bool,
+    pub drag_pos_dip: Option<(f32, f32)>,
+    pub drop_burst_progress: f32,
+    pub drop_burst_origin_dip: Option<(f32, f32)>,
     active_spring: SpringParams,
 }
 
@@ -120,8 +140,44 @@ impl IslandModel {
             private_mb: 0.0,
             ws_mb: 0.0,
             backdrop_mode: "Initializing",
+            active_tab: HubTab::Home,
+            clipboard_items: Vec::new(),
+            clipboard_filter: ClipboardFilter::All,
+            clipboard_incognito: false,
+            clipboard_scroll: 0,
+            shelf_items: Vec::new(),
+            shelf_scroll: 0,
+            weather: None,
+            weather_unit: TempUnit::Celsius,
+            weather_loading: false,
+            weather_error: None,
+            drag_active: false,
+            drag_pos_dip: None,
+            drop_burst_progress: 0.0,
+            drop_burst_origin_dip: None,
             active_spring: SPRING_COLLAPSE,
         }
+    }
+
+    pub fn visible_clipboard_count(&self) -> usize {
+        self.clipboard_items
+            .len()
+            .saturating_sub(self.clipboard_scroll)
+            .min(CLIPBOARD_VISIBLE_ROWS)
+    }
+
+    pub fn visible_shelf_count(&self) -> usize {
+        self.shelf_items
+            .len()
+            .saturating_sub(self.shelf_scroll)
+            .min(SHELF_VISIBLE_TILES)
+    }
+
+    pub fn trigger_drop_burst(&mut self, origin_dip: Option<(f32, f32)>) {
+        self.drag_active = false;
+        self.drag_pos_dip = None;
+        self.drop_burst_origin_dip = origin_dip;
+        self.drop_burst_progress = 0.001;
     }
 
     pub fn effective_position_ms(&self) -> u64 {
@@ -306,6 +362,7 @@ impl IslandModel {
             && self.hover_spring.is_settled(0.004, 0.02)
             && self.hover_pop_spring.is_settled(0.004, 0.02)
             && self.state != IslandState::Toast
+            && self.drop_burst_progress <= 0.0
     }
 
     pub fn needs_animation_timer(&self) -> bool {
@@ -313,6 +370,7 @@ impl IslandModel {
             || !self.hover_spring.is_settled(0.004, 0.02)
             || !self.hover_pop_spring.is_settled(0.004, 0.02)
             || self.state == IslandState::Toast
+            || self.drop_burst_progress > 0.0
     }
 
     pub fn wants_max_stage(&self) -> bool {
@@ -430,9 +488,15 @@ impl IslandModel {
         self.transition_to(IslandState::Toast);
     }
 
-    /// Handles UI-only expanded actions; media commands are dispatched by `ailand-platform`.
+    /// Handles UI-only expanded actions; platform-backed actions are dispatched by `ailand-platform`.
     pub fn handle_expanded_action(&mut self, action: ExpandedAction) {
         match action {
+            ExpandedAction::SelectTab(tab) => {
+                if self.active_tab != tab {
+                    self.active_tab = tab;
+                    self.hovered_action = None;
+                }
+            }
             ExpandedAction::SetTheme(theme) => self.theme = theme,
             ExpandedAction::EnterOrb => self.transition_to(IslandState::Orb),
             ExpandedAction::DemoToast => self.trigger_toast(
@@ -441,9 +505,7 @@ impl IslandModel {
                 3.0,
             ),
             ExpandedAction::Collapse => self.transition_to(IslandState::Compact),
-            ExpandedAction::MediaPrev
-            | ExpandedAction::MediaPlayPause
-            | ExpandedAction::MediaNext => {}
+            _ => {}
         }
     }
 
@@ -474,7 +536,18 @@ impl IslandModel {
             }
         }
 
-        pill_active || hover_active || pop_active || toast_active
+        let mut burst_active = false;
+        if self.drop_burst_progress > 0.0 {
+            self.drop_burst_progress += clamped_dt / 0.48;
+            if self.drop_burst_progress >= 1.0 {
+                self.drop_burst_progress = 0.0;
+                self.drop_burst_origin_dip = None;
+            } else {
+                burst_active = true;
+            }
+        }
+
+        pill_active || hover_active || pop_active || toast_active || burst_active
     }
 }
 

@@ -19,6 +19,7 @@ name = "ailand-media"
 version = "0.1.0"
 dependencies = [
  "ailand-core",
+ "ailand-storage",
  "windows",
  "windows-core",
 ]
@@ -29,8 +30,21 @@ version = "0.1.0"
 dependencies = [
  "ailand-core",
  "ailand-media",
+ "ailand-productivity",
  "ailand-render",
+ "ailand-storage",
  "windows",
+ "windows-core",
+]
+
+[[package]]
+name = "ailand-productivity"
+version = "0.1.0"
+dependencies = [
+ "ailand-core",
+ "ailand-storage",
+ "windows",
+ "windows-core",
 ]
 
 [[package]]
@@ -41,6 +55,14 @@ dependencies = [
  "windows",
  "windows-core",
  "windows-numerics",
+]
+
+[[package]]
+name = "ailand-storage"
+version = "0.1.0"
+dependencies = [
+ "ailand-core",
+ "windows",
 ]
 
 [[package]]

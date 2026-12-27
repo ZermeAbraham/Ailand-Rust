@@ -1,0 +1,266 @@
+//! Pointer hit-testing, cursor shape, mouse wheel, Shelf drag-out, and Expanded action router.
+
+use std::path::Path;
+use std::sync::atomic::Ordering;
+use std::time::Instant;
+
+use ailand_core::{
+    hit_test_expanded_hub, rounded_rect_contains, ExpandedAction, ExpandedHeaderLayout,
+    GameBarTab, HubTab, IslandState, ShelfKind, ShelfLayout, StageMode, CLIPBOARD_VISIBLE_ROWS,
+    SHELF_VISIBLE_TILES,
+};
+use ailand_productivity::ShelfService;
+use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
+use windows::Win32::UI::WindowsAndMessaging::{LoadCursorW, SetCursor, IDC_ARROW, IDC_HAND};
+
+use crate::dnd::start_shelf_drag_out;
+
+use super::AppState;
+
+const WHEEL_TAB_DEBOUNCE_MS: u128 = 85;
+
+impl AppState {
+    pub(super) fn hit_test_current_hub(&self, px: f32, py: f32) -> Option<ExpandedAction> {
+        let pill = self.model.current_pill();
+        hit_test_expanded_hub(
+            pill.rect,
+            self.model.active_tab,
+            self.model.media.has_media,
+            self.model.recent_clip.is_some(),
+            self.model.visible_clipboard_count(),
+            self.model.visible_shelf_count(),
+            px,
+            py,
+        )
+    }
+
+    pub(super) fn desired_cursor_is_hand(&self) -> bool {
+        self.model.hovered
+            && (self.model.state != IslandState::Expanded || self.model.hovered_action.is_some())
+    }
+
+    pub(super) fn apply_cursor(&self) {
+        let cid = if self.desired_cursor_is_hand() {
+            IDC_HAND
+        } else {
+            IDC_ARROW
+        };
+        if let Ok(cur) = unsafe { LoadCursorW(None, cid) } {
+            unsafe {
+                SetCursor(Some(cur));
+            }
+        }
+    }
+
+    pub(super) fn on_mouse_down(&mut self, px_phys: f32, py_phys: f32) {
+        self.drag_candidate = None;
+        self.drag_started = false;
+        if self.model.state == IslandState::Expanded && self.model.active_tab == HubTab::Shelf {
+            let px = px_phys / self.scale;
+            let py = py_phys / self.scale;
+            if let Some(ExpandedAction::ShelfTile(vis_idx)) = self.hit_test_current_hub(px, py) {
+                let abs_idx = self.model.shelf_scroll + vis_idx;
+                if abs_idx < self.model.shelf_items.len() {
+                    self.drag_candidate = Some((abs_idx, px, py));
+                }
+            }
+        }
+    }
+
+    pub(super) fn on_mouse_dblclk(&mut self, px_phys: f32, py_phys: f32) {
+        if self.model.state == IslandState::Expanded && self.model.active_tab == HubTab::Shelf {
+            let px = px_phys / self.scale;
+            let py = py_phys / self.scale;
+            let layout = ShelfLayout::for_pill(self.model.current_pill().rect);
+            let count = self.model.visible_shelf_count();
+            for (i, tr) in layout.tiles.iter().enumerate().take(count) {
+                if rounded_rect_contains(tr.tile_rect, 11.0, px, py) {
+                    let abs_idx = self.model.shelf_scroll + i;
+                    if let Some(item) = self.model.shelf_items.get(abs_idx) {
+                        ShelfService::open_item(&item.path);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    pub(super) fn on_mouse_wheel(&mut self, delta: i16) {
+        if self.model.state != IslandState::Expanded {
+            return;
+        }
+        let step_up = delta > 0;
+        let in_header = self.model.cursor_dip.is_some_and(|(cx, cy)| {
+            ExpandedHeaderLayout::for_pill(self.model.current_pill().rect)
+                .header_band
+                .contains(cx, cy)
+        });
+        if in_header || matches!(self.model.active_tab, HubTab::Home | HubTab::Weather) {
+            if self.last_wheel.elapsed().as_millis() >= WHEEL_TAB_DEBOUNCE_MS {
+                self.last_wheel = Instant::now();
+                let next = self.model.active_tab.step(if step_up { -1 } else { 1 });
+                self.activate_tab(next);
+                let _ = self.render.render(&self.model, false);
+            }
+            return;
+        }
+        match self.model.active_tab {
+            HubTab::Clipboard => {
+                let max_scroll = self
+                    .model
+                    .clipboard_items
+                    .len()
+                    .saturating_sub(CLIPBOARD_VISIBLE_ROWS);
+                if step_up {
+                    self.model.clipboard_scroll = self.model.clipboard_scroll.saturating_sub(1);
+                } else {
+                    self.model.clipboard_scroll = (self.model.clipboard_scroll + 1).min(max_scroll);
+                }
+                let _ = self.render.render(&self.model, false);
+            }
+            HubTab::Shelf => {
+                let max_scroll = self
+                    .model
+                    .shelf_items
+                    .len()
+                    .saturating_sub(SHELF_VISIBLE_TILES);
+                if step_up {
+                    self.model.shelf_scroll = self.model.shelf_scroll.saturating_sub(1);
+                } else {
+                    self.model.shelf_scroll = (self.model.shelf_scroll + 1).min(max_scroll);
+                }
+                let _ = self.render.render(&self.model, false);
+            }
+            HubTab::Home | HubTab::Weather => {}
+        }
+    }
+
+    pub(super) fn on_mouse_move(&mut self, px_phys: f32, py_phys: f32) {
+        if !self.tracking_leave {
+            let mut tme = TRACKMOUSEEVENT {
+                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: self.hwnd,
+                dwHoverTime: 0,
+            };
+            unsafe {
+                let _ = TrackMouseEvent(&mut tme);
+            }
+            self.tracking_leave = true;
+        }
+        let px = px_phys / self.scale;
+        let py = py_phys / self.scale;
+
+        if let Some((abs_idx, sx, sy)) = self.drag_candidate {
+            if (px - sx).abs() + (py - sy).abs() > 7.0 {
+                self.drag_candidate = None;
+                self.drag_started = true;
+                if let Some(item) = self.model.shelf_items.get(abs_idx).cloned() {
+                    self.cancel_hover_timers();
+                    self.outgoing_drag.store(true, Ordering::Relaxed);
+                    let snippet =
+                        (item.kind == ShelfKind::Text).then_some(item.preview_text.as_str());
+                    let _ = start_shelf_drag_out(Path::new(&item.path), snippet);
+                    self.outgoing_drag.store(false, Ordering::Relaxed);
+                    self.tracking_leave = false;
+                }
+                return;
+            }
+        }
+
+        let pill = self.model.current_pill();
+        let inside = rounded_rect_contains(pill.rect, pill.radius, px, py);
+
+        if inside {
+            let prev_hand = self.desired_cursor_is_hand();
+            self.model.cursor_dip = Some((px, py));
+            self.model.hovered_action = if self.model.state == IslandState::Expanded {
+                self.hit_test_current_hub(px, py)
+            } else {
+                None
+            };
+            self.cancel_leave_close_timer();
+            if !self.model.hovered {
+                self.model.set_hovered(true);
+                self.refresh_telemetry();
+                if self.model.state == IslandState::Compact {
+                    self.arm_hover_open();
+                }
+                self.sync_anim_timer();
+            }
+            if self.desired_cursor_is_hand() != prev_hand {
+                self.apply_cursor();
+            }
+            let _ = self.render.render(&self.model, false);
+        } else if self.model.hovered {
+            self.on_cursor_exited_pill();
+            self.apply_cursor();
+        }
+    }
+
+    pub(super) fn on_cursor_exited_pill(&mut self) {
+        self.model.set_hovered(false);
+        self.cancel_hover_open_timer();
+        if self.model.state == IslandState::Expanded {
+            self.arm_leave_close();
+        }
+        self.sync_anim_timer();
+        let _ = self.render.render(&self.model, false);
+    }
+
+    pub(super) fn on_mouse_leave(&mut self) {
+        self.tracking_leave = false;
+        self.drag_candidate = None;
+        if self.model.hovered {
+            self.on_cursor_exited_pill();
+        }
+    }
+
+    pub(super) fn on_left_click(&mut self, px_phys: f32, py_phys: f32) {
+        self.drag_candidate = None;
+        if self.drag_started {
+            self.drag_started = false;
+            return;
+        }
+        let px = px_phys / self.scale;
+        let py = py_phys / self.scale;
+        let pill = self.model.current_pill();
+        if !rounded_rect_contains(pill.rect, pill.radius, px, py) {
+            return;
+        }
+        match self.model.state {
+            IslandState::Compact | IslandState::Orb | IslandState::Toast => {
+                self.transition_to(IslandState::Expanded);
+            }
+            IslandState::Expanded => {
+                if let Some(action) = self.hit_test_current_hub(px, py) {
+                    self.dispatch_expanded_action(action);
+                    self.refresh_telemetry();
+                    let _ = self.render.render(&self.model, true);
+                    self.sync_anim_timer();
+                } else {
+                    self.transition_to(IslandState::Compact);
+                }
+            }
+        }
+    }
+
+    fn dispatch_expanded_action(&mut self, action: ExpandedAction) {
+        if self.handle_media_action(action) || self.handle_productivity_action(action) {
+            return;
+        }
+        match action {
+            ExpandedAction::SelectTab(tab) => self.activate_tab(tab),
+            ExpandedAction::OpenGameBar => self.toggle_gamebar(GameBarTab::Utilities),
+            ExpandedAction::OpenSettings => self.open_settings_window(),
+            other => {
+                let prev_state = self.model.state;
+                self.model.handle_expanded_action(other);
+                if self.model.state != prev_state {
+                    self.cancel_hover_timers();
+                    self.ensure_stage_mode(StageMode::FullStage);
+                }
+            }
+        }
+    }
+}

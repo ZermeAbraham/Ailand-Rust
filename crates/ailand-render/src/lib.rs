@@ -4,7 +4,7 @@ mod backdrop;
 mod compositor;
 mod d2d;
 mod gamebar_painter;
-mod painter;
+mod views;
 mod settings_painter;
 
 use ailand_core::{theme_spec, GameBarModel, IslandModel, RectF, ThemeId, GAMEBAR_H, GAMEBAR_RADIUS, GAMEBAR_W, SETTINGS_WIN_H, SETTINGS_WIN_RADIUS, SETTINGS_WIN_W};
@@ -88,7 +88,7 @@ impl RenderEngine {
         )?;
         let pill = model.current_pill();
         self.host.update_clip(pill.rect, pill.radius, self.dpi_scale)?;
-        painter::paint_frame(&mut self.d2d, model)?;
+        views::paint_frame(&mut self.d2d, model)?;
         self.d2d.present(vsync)
     }
 

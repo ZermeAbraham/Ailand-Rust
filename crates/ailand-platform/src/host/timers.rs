@@ -1,0 +1,304 @@
+//! Event-driven Win32 timer management (zero polling at idle).
+
+use std::sync::atomic::Ordering;
+use std::time::Instant;
+
+use ailand_core::{HubTab, IslandState, ThemeId};
+use windows::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer};
+
+use crate::telemetry::local_time_hhmm;
+
+use super::AppState;
+
+const TIMER_ANIM: usize = 1;
+const TIMER_MINUTE: usize = 2;
+const TIMER_HOVER_OPEN: usize = 3;
+const TIMER_LEAVE_CLOSE: usize = 4;
+const TIMER_MEDIA_UI: usize = 5;
+const TIMER_CLIP_DEBOUNCE: usize = 6;
+const TIMER_DRAG_OPEN: usize = 7;
+const TIMER_OLED_SHIFT: usize = 8;
+const TIMER_GP_COMBO: usize = 9;
+
+const ANIM_INTERVAL_MS: u32 = 8;
+const HOVER_OPEN_DELAY_MS: u32 = 260;
+const LEAVE_CLOSE_DELAY_MS: u32 = 220;
+const MEDIA_UI_INTERVAL_MS: u32 = 33; // ~30 Hz only while audio is actively playing.
+const CLIP_DEBOUNCE_MS: u32 = 65;
+const DRAG_OPEN_DELAY_MS: u32 = 120;
+const OLED_SHIFT_INTERVAL_MS: u32 = 180_000;
+const GP_COMBO_INTERVAL_MS: u32 = 160;
+
+const OLED_SHIFT_PATTERN: [(f32, f32); 5] = [
+    (0.0, 0.0),
+    (1.2, 0.6),
+    (0.6, 1.4),
+    (-1.2, 0.8),
+    (-0.8, -1.0),
+];
+
+impl AppState {
+    pub(super) fn schedule_minute_timer(&self) {
+        let (_text, ms) = local_time_hhmm();
+        unsafe {
+            let _ = SetTimer(Some(self.hwnd), TIMER_MINUTE, ms, None);
+        }
+    }
+
+    pub(super) fn cancel_hover_timers(&mut self) {
+        if self.hover_open_armed {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), TIMER_HOVER_OPEN);
+            }
+            self.hover_open_armed = false;
+        }
+        if self.leave_close_armed {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), TIMER_LEAVE_CLOSE);
+            }
+            self.leave_close_armed = false;
+        }
+    }
+
+    pub(super) fn cancel_hover_open_timer(&mut self) {
+        if self.hover_open_armed {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), TIMER_HOVER_OPEN);
+            }
+            self.hover_open_armed = false;
+        }
+    }
+
+    pub(super) fn cancel_leave_close_timer(&mut self) {
+        if self.leave_close_armed {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), TIMER_LEAVE_CLOSE);
+            }
+            self.leave_close_armed = false;
+        }
+    }
+
+    pub(super) fn arm_hover_open(&mut self) {
+        if self.model.settings.hover_to_open && !self.hover_open_armed {
+            unsafe {
+                let _ = SetTimer(Some(self.hwnd), TIMER_HOVER_OPEN, HOVER_OPEN_DELAY_MS, None);
+            }
+            self.hover_open_armed = true;
+        }
+    }
+
+    pub(super) fn arm_leave_close(&mut self) {
+        if self.model.settings.auto_close_on_leave
+            && !self.leave_close_armed
+            && !self.outgoing_drag.load(Ordering::Relaxed)
+            && !self.model.drag_active
+        {
+            unsafe {
+                let _ = SetTimer(Some(self.hwnd), TIMER_LEAVE_CLOSE, LEAVE_CLOSE_DELAY_MS, None);
+            }
+            self.leave_close_armed = true;
+        }
+    }
+
+    pub(super) fn arm_drag_open_timer(&mut self) {
+        if !self.drag_open_armed {
+            unsafe {
+                let _ = SetTimer(Some(self.hwnd), TIMER_DRAG_OPEN, DRAG_OPEN_DELAY_MS, None);
+            }
+            self.drag_open_armed = true;
+        }
+    }
+
+    pub(super) fn cancel_drag_open_timer(&mut self) {
+        if self.drag_open_armed {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), TIMER_DRAG_OPEN);
+            }
+            self.drag_open_armed = false;
+        }
+    }
+
+    pub(super) fn arm_clipboard_debounce(&mut self) {
+        if !self.clip_debounce_armed {
+            unsafe {
+                let _ = SetTimer(Some(self.hwnd), TIMER_CLIP_DEBOUNCE, CLIP_DEBOUNCE_MS, None);
+            }
+            self.clip_debounce_armed = true;
+        }
+    }
+
+    pub(super) fn set_gp_combo_timer(&mut self, active: bool) {
+        if active && !self.gp_combo_armed {
+            unsafe {
+                let _ = SetTimer(Some(self.hwnd), TIMER_GP_COMBO, GP_COMBO_INTERVAL_MS, None);
+            }
+            self.gp_combo_armed = true;
+        } else if !active && self.gp_combo_armed {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), TIMER_GP_COMBO);
+            }
+            self.gp_combo_armed = false;
+        }
+    }
+
+    pub(super) fn sync_anim_timer(&mut self) {
+        let want = !self.model.in_game_hidden && self.model.needs_animation_timer();
+        if want && !self.anim_timer_active {
+            self.last_tick = Instant::now();
+            unsafe {
+                let _ = SetTimer(Some(self.hwnd), TIMER_ANIM, ANIM_INTERVAL_MS, None);
+            }
+            self.anim_timer_active = true;
+        } else if !want && self.anim_timer_active {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), TIMER_ANIM);
+            }
+            self.anim_timer_active = false;
+        }
+    }
+
+    pub(super) fn sync_media_timer(&mut self) {
+        let want = !self.model.in_game_hidden
+            && self.model.media.has_media
+            && self.model.media.is_playing;
+        if want && !self.media_timer_active {
+            self.last_media_tick = Instant::now();
+            unsafe {
+                let _ = SetTimer(Some(self.hwnd), TIMER_MEDIA_UI, MEDIA_UI_INTERVAL_MS, None);
+            }
+            self.media_timer_active = true;
+        } else if !want && self.media_timer_active {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), TIMER_MEDIA_UI);
+            }
+            self.media_timer_active = false;
+        }
+    }
+
+    pub(super) fn sync_oled_timer(&mut self) {
+        let want = self.model.theme == ThemeId::OledPure
+            && self.model.settings.oled_care
+            && !self.model.in_game_hidden;
+        if want && !self.oled_timer_active {
+            unsafe {
+                let _ = SetTimer(Some(self.hwnd), TIMER_OLED_SHIFT, OLED_SHIFT_INTERVAL_MS, None);
+            }
+            self.oled_timer_active = true;
+        } else if !want && self.oled_timer_active {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), TIMER_OLED_SHIFT);
+            }
+            self.oled_timer_active = false;
+            self.model.oled_shift_dip = (0.0, 0.0);
+        }
+    }
+
+    pub(super) fn on_anim_tick(&mut self) {
+        let now = Instant::now();
+        let dt = now.duration_since(self.last_tick).as_secs_f32();
+        self.last_tick = now;
+
+        let still_animating = self.model.step(dt);
+        let mut should_trim = false;
+        if !still_animating {
+            if !self.model.hovered {
+                let needed = self.model.required_stage_mode();
+                if needed != self.stage_mode {
+                    self.ensure_stage_mode(needed);
+                }
+            }
+            should_trim = true;
+        }
+        if should_trim {
+            self.trim_idle_resources();
+            self.refresh_telemetry();
+        }
+        let _ = self.render.render(&self.model, true);
+        if should_trim {
+            self.render.trim_idle();
+        }
+        self.sync_anim_timer();
+    }
+
+    pub(super) fn on_minute_tick(&mut self) {
+        let (text, ms) = local_time_hhmm();
+        self.model.clock_text = text;
+        if !self.model.in_game_hidden {
+            self.refresh_telemetry();
+            let _ = self.render.render(&self.model, false);
+        }
+        unsafe {
+            let _ = SetTimer(Some(self.hwnd), TIMER_MINUTE, ms, None);
+        }
+    }
+
+    pub(super) fn on_oled_shift_tick(&mut self) {
+        if self.model.theme != ThemeId::OledPure || !self.model.settings.oled_care {
+            self.sync_oled_timer();
+            return;
+        }
+        self.oled_shift_idx = (self.oled_shift_idx + 1) % OLED_SHIFT_PATTERN.len();
+        self.model.oled_shift_dip = OLED_SHIFT_PATTERN[self.oled_shift_idx];
+        if !self.model.in_game_hidden {
+            let _ = self.render.render(&self.model, false);
+        }
+    }
+
+    pub(super) fn on_timer(&mut self, id: usize) {
+        match id {
+            TIMER_ANIM => self.on_anim_tick(),
+            TIMER_MINUTE => self.on_minute_tick(),
+            TIMER_MEDIA_UI => self.on_media_ui_tick(),
+            TIMER_OLED_SHIFT => self.on_oled_shift_tick(),
+            TIMER_GP_COMBO => self.on_gamepad_combo_tick(),
+            TIMER_CLIP_DEBOUNCE => {
+                self.clip_debounce_armed = false;
+                let _ = unsafe { KillTimer(Some(self.hwnd), TIMER_CLIP_DEBOUNCE) };
+                self.on_clipboard_captured();
+            }
+            TIMER_DRAG_OPEN => {
+                self.drag_open_armed = false;
+                let _ = unsafe { KillTimer(Some(self.hwnd), TIMER_DRAG_OPEN) };
+                if self.model.drag_active && self.model.state != IslandState::Expanded {
+                    self.model.active_tab = HubTab::Shelf;
+                    self.transition_to(IslandState::Expanded);
+                }
+            }
+            TIMER_HOVER_OPEN => {
+                self.hover_open_armed = false;
+                let _ = unsafe { KillTimer(Some(self.hwnd), TIMER_HOVER_OPEN) };
+                if self.model.hovered && self.model.state == IslandState::Compact {
+                    self.transition_to(IslandState::Expanded);
+                }
+            }
+            TIMER_LEAVE_CLOSE => {
+                self.leave_close_armed = false;
+                let _ = unsafe { KillTimer(Some(self.hwnd), TIMER_LEAVE_CLOSE) };
+                if !self.model.hovered
+                    && !self.model.drag_active
+                    && !self.outgoing_drag.load(Ordering::Relaxed)
+                    && self.model.state == IslandState::Expanded
+                {
+                    self.transition_to(IslandState::Compact);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn kill_all_timers(&mut self) {
+        for tid in [
+            TIMER_ANIM,
+            TIMER_MINUTE,
+            TIMER_HOVER_OPEN,
+            TIMER_LEAVE_CLOSE,
+            TIMER_MEDIA_UI,
+            TIMER_CLIP_DEBOUNCE,
+            TIMER_DRAG_OPEN,
+            TIMER_OLED_SHIFT,
+            TIMER_GP_COMBO,
+        ] {
+            let _ = unsafe { KillTimer(Some(self.hwnd), tid) };
+        }
+    }
+}

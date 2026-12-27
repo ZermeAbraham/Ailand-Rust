@@ -1,5 +1,6 @@
 //! Win32 island host window, explicit StageMode management, message dispatch,
-//! and modular controllers for media, productivity, gaming, settings, timers, and hotkeys.
+//! and modular controllers for media, productivity, gaming (integrated Game Bar),
+//! Smart Edge Peek, settings, timers, and customizable hotkeys.
 
 mod gaming_ctl;
 mod hotkeys;
@@ -17,7 +18,7 @@ use std::time::Instant;
 
 use ailand_core::{
     compute_stage_bounds_for_mode, stage_size_for_mode, AppSettings, DisplayAudioProfile,
-    GameBarTab, HubTab, IslandModel, IslandState, ScreenRect, StageMode, ThemeId,
+    GameBarTab, HotkeyAction, HubTab, IslandModel, IslandState, ScreenRect, StageMode, ThemeId,
 };
 use ailand_gaming::{load_profiles, GameTracker, GamepadInput};
 use ailand_media::MediaService;
@@ -30,16 +31,15 @@ use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_HOSTBACKDRO
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, GetWindowLongPtrW, LoadCursorW,
-    RegisterClassExW, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, PostQuitMessage,
-    CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HMENU, HTCLIENT, HWND_TOPMOST, IDC_ARROW,
-    MSG, SWP_NOACTIVATE, SWP_NOZORDER, SW_SHOWNOACTIVATE, WM_APP, WM_COMMAND, WM_DESTROY,
-    WM_DPICHANGED, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE,
-    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    PostQuitMessage, RegisterClassExW, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    TranslateMessage, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HMENU, HTCLIENT,
+    HWND_TOPMOST, IDC_ARROW, MSG, SWP_NOACTIVATE, SWP_NOZORDER, SW_SHOWNOACTIVATE, WM_APP,
+    WM_COMMAND, WM_DESTROY, WM_DPICHANGED, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSEXW,
+    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::dnd::{DropEvent, OleGuard};
-use crate::gamebar_win::{GameBarEvent, GameBarWindow};
 use crate::monitor::{enable_per_monitor_dpi, primary_monitor_metrics};
 use crate::settings_win::{SettingsEvent, SettingsWindow};
 use crate::telemetry::{local_time_hhmm, sample_memory};
@@ -49,7 +49,6 @@ pub(super) const WM_APP_MEDIA: u32 = WM_APP + 2;
 pub(super) const WM_APP_WEATHER: u32 = WM_APP + 3;
 pub(super) const WM_APP_DND: u32 = WM_APP + 4;
 pub(super) const WM_APP_SETTINGS: u32 = WM_APP + 5;
-pub(super) const WM_APP_GAMEBAR: u32 = WM_APP + 6;
 pub(super) const WM_APP_GAME_STATE: u32 = WM_APP + 7;
 pub(super) const WM_APP_ASYNC_TOAST: u32 = WM_APP + 8;
 pub(super) const WM_DEVICECHANGE_MSG: u32 = 0x0219;
@@ -96,22 +95,22 @@ pub(super) struct AppState {
     pub(super) oled_timer_active: bool,
     pub(super) oled_shift_idx: usize,
     pub(super) gp_combo_armed: bool,
+    pub(super) gamebar_timer_active: bool,
     pub(super) tracking_leave: bool,
     pub(super) last_tick: Instant,
     pub(super) last_media_tick: Instant,
     pub(super) last_wheel: Instant,
     pub(super) x_offset_dip: f32,
-    // Hito 2 + lazy windows (0 MB when closed)
+    // Lazy Settings window (0 MB when closed)
     pub(super) settings_win: Option<SettingsWindow>,
     pub(super) settings_rx: Option<Receiver<SettingsEvent>>,
-    pub(super) gamebar_win: Option<GameBarWindow>,
-    pub(super) gamebar_rx: Option<Receiver<GameBarEvent>>,
     pub(super) async_rx: Receiver<AsyncToast>,
     pub(super) async_tx: mpsc::Sender<AsyncToast>,
     pub(super) game_tracker: Option<GameTracker>,
     pub(super) gamepad: Option<GamepadInput>,
     pub(super) profiles: Vec<DisplayAudioProfile>,
     pub(super) tv_mode_active: bool,
+    pub(super) hotkey_statuses: Vec<(HotkeyAction, bool, String)>,
     pub(super) hotkeys_registered: bool,
 }
 
@@ -187,6 +186,7 @@ impl AppState {
             oled_timer_active: false,
             oled_shift_idx: 0,
             gp_combo_armed: false,
+            gamebar_timer_active: false,
             tracking_leave: false,
             last_tick: Instant::now(),
             last_media_tick: Instant::now(),
@@ -194,14 +194,13 @@ impl AppState {
             x_offset_dip: 0.0,
             settings_win: None,
             settings_rx: None,
-            gamebar_win: None,
-            gamebar_rx: None,
             async_rx,
             async_tx,
             game_tracker: None,
             gamepad: None,
             profiles: Vec::new(),
             tv_mode_active: false,
+            hotkey_statuses: Vec::new(),
             hotkeys_registered: false,
         };
         app.force_stage_geometry(initial_mode);
@@ -264,16 +263,13 @@ impl AppState {
             compute_stage_bounds_for_mode(mode, self.screen, self.scale, self.x_offset_dip);
         let (dip_w, dip_h) = stage_size_for_mode(mode);
         self.model.sync_stage_size(dip_w, dip_h);
+        let flags = if matches!(mode, StageMode::TightPeek | StageMode::GameBarStage) {
+            SWP_NOACTIVATE
+        } else {
+            SWP_NOACTIVATE | SWP_NOZORDER
+        };
         unsafe {
-            let _ = SetWindowPos(
-                self.hwnd,
-                Some(HWND_TOPMOST),
-                x,
-                y,
-                phys_w,
-                phys_h,
-                SWP_NOACTIVATE | SWP_NOZORDER,
-            );
+            let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), x, y, phys_w, phys_h, flags);
         }
         let _ = self.render.resize(phys_w as u32, phys_h as u32, self.dpi);
     }
@@ -285,15 +281,34 @@ impl AppState {
         self.force_stage_geometry(target);
     }
 
+    pub(super) fn idle_return_state(&self) -> IslandState {
+        if self.model.manual_peek || self.model.smart_peek_active {
+            IslandState::Peek
+        } else {
+            IslandState::Compact
+        }
+    }
+
     pub(super) fn transition_to(&mut self, next: IslandState) {
-        if self.model.in_game_hidden {
+        if self.model.in_game_hidden && next != IslandState::GameBar {
             return;
         }
+        if self.model.state == IslandState::GameBar && next != IslandState::GameBar {
+            self.on_exiting_gamebar();
+        }
         self.cancel_hover_timers();
-        self.ensure_stage_mode(StageMode::FullStage);
+        let target_stage = match next {
+            IslandState::GameBar => StageMode::GameBarStage,
+            _ => StageMode::FullStage,
+        };
+        self.ensure_stage_mode(target_stage);
         self.model.transition_to(next);
         if next == IslandState::Expanded {
+            self.model.peek_hover_wake = false;
             self.activate_tab(self.model.active_tab);
+        }
+        if next == IslandState::Peek {
+            self.model.peek_hover_wake = false;
         }
         self.refresh_telemetry();
         let _ = self.render.render(&self.model, true);
@@ -321,18 +336,17 @@ impl AppState {
             } = item;
             if let Some(tv_on) = tv_state {
                 self.tv_mode_active = tv_on;
-                if let Some(ref gb) = self.gamebar_win {
-                    gb.set_tv_mode(tv_on, body.clone());
-                }
+                self.model.gamebar.tv_mode_active = tv_on;
+                self.model.gamebar.status_text = body.clone();
             }
-            if let Some(ref sw) = self.settings_win {
-                sw.update_state(
-                    self.model.settings.clone(),
-                    self.profiles.clone(),
-                    body.clone(),
-                );
+            if self.settings_win.is_some() {
+                self.push_settings_update(body.clone());
             }
-            self.trigger_toast(&title, &body, 2.4);
+            if self.model.state == IslandState::GameBar {
+                let _ = self.render.render(&self.model, true);
+            } else {
+                self.trigger_toast(&title, &body, 2.8);
+            }
         }
     }
 
@@ -400,49 +414,21 @@ unsafe extern "system" fn wnd_proc(
     if !ptr.is_null() {
         let app = unsafe { &mut *ptr };
         match msg {
-            WM_APP_MEDIA => {
-                app.on_media_update();
-                return LRESULT(0);
-            }
-            WM_APP_WEATHER => {
-                app.on_weather_update();
-                return LRESULT(0);
-            }
-            WM_APP_DND => {
-                app.on_dnd_events();
-                return LRESULT(0);
-            }
-            WM_APP_SETTINGS => {
-                app.on_settings_events();
-                return LRESULT(0);
-            }
-            WM_APP_GAMEBAR => {
-                app.on_gamebar_events();
-                return LRESULT(0);
-            }
-            WM_APP_GAME_STATE => {
-                app.on_game_state_changed();
-                return LRESULT(0);
-            }
-            WM_APP_ASYNC_TOAST => {
-                app.on_async_toast();
-                return LRESULT(0);
-            }
-            WM_DEVICECHANGE_MSG => {
-                app.refresh_gamepad_presence();
-                return LRESULT(0);
-            }
-            WM_HOTKEY_MSG => {
-                app.on_hotkey(wparam.0 as i32);
-                return LRESULT(0);
-            }
-            WM_CLIPBOARDUPDATE_MSG => {
-                app.on_clipboard_update_msg();
-                return LRESULT(0);
-            }
-            WM_TIMER => {
-                app.on_timer(wparam.0);
-                return LRESULT(0);
+            WM_APP_MEDIA => { app.on_media_update(); return LRESULT(0); }
+            WM_APP_WEATHER => { app.on_weather_update(); return LRESULT(0); }
+            WM_APP_DND => { app.on_dnd_events(); return LRESULT(0); }
+            WM_APP_SETTINGS => { app.on_settings_events(); return LRESULT(0); }
+            WM_APP_GAME_STATE => { app.on_game_state_changed(); return LRESULT(0); }
+            WM_APP_ASYNC_TOAST => { app.on_async_toast(); return LRESULT(0); }
+            WM_DEVICECHANGE_MSG => { app.refresh_gamepad_presence(); return LRESULT(0); }
+            WM_HOTKEY_MSG => { app.on_hotkey(wparam.0 as i32); return LRESULT(0); }
+            WM_CLIPBOARDUPDATE_MSG => { app.on_clipboard_update_msg(); return LRESULT(0); }
+            WM_TIMER => { app.on_timer(wparam.0); return LRESULT(0); }
+            WM_KEYDOWN => {
+                if app.model.state == IslandState::GameBar {
+                    app.on_gamebar_key_down(wparam.0);
+                    return LRESULT(0);
+                }
             }
             WM_SETCURSOR => {
                 let hit_test = (lparam.0 & 0xFFFF) as u32;
@@ -457,10 +443,7 @@ unsafe extern "system" fn wnd_proc(
                 app.on_mouse_move(x, y);
                 return LRESULT(0);
             }
-            WM_MOUSELEAVE_MSG => {
-                app.on_mouse_leave();
-                return LRESULT(0);
-            }
+            WM_MOUSELEAVE_MSG => { app.on_mouse_leave(); return LRESULT(0); }
             WM_LBUTTONDOWN => {
                 let x = (lparam.0 & 0xFFFF) as i16 as f32;
                 let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
@@ -497,11 +480,7 @@ unsafe extern "system" fn wnd_proc(
                 }
                 return LRESULT(0);
             }
-            WM_COMMAND => {
-                let cmd = wparam.0 & 0xFFFF;
-                app.on_command(cmd);
-                return LRESULT(0);
-            }
+            WM_COMMAND => { app.on_command(wparam.0 & 0xFFFF); return LRESULT(0); }
             WM_DPICHANGED => {
                 let new_dpi = (wparam.0 & 0xFFFF) as f32;
                 app.on_dpi_changed(new_dpi);
@@ -511,9 +490,6 @@ unsafe extern "system" fn wnd_proc(
                 app.kill_all_timers();
                 if let Some(sw) = app.settings_win.take() {
                     sw.close();
-                }
-                if let Some(gb) = app.gamebar_win.take() {
-                    gb.close();
                 }
                 app.stop_gaming_monitors();
                 app.unregister_hotkeys();
@@ -569,8 +545,6 @@ impl Default for RunOptions {
 pub struct IslandApp;
 
 impl IslandApp {
-    /// Starts the interactive island message loop with event-driven SMTC, Clipboard, DnD,
-    /// lazy Weather, Settings window, lightweight 2-tab Game Bar, and Gaming monitors.
     pub fn run(opts: RunOptions) -> Result<()> {
         enable_per_monitor_dpi();
         let _ole = OleGuard::init()?;
@@ -641,7 +615,7 @@ impl IslandApp {
             state.open_settings_window();
         }
         if opts.open_gamebar {
-            state.toggle_gamebar(opts.gamebar_tab);
+            state.open_gamebar(opts.gamebar_tab);
         }
 
         let mut msg = MSG::default();
@@ -656,7 +630,6 @@ impl IslandApp {
         Ok(())
     }
 
-    /// Executes a deterministic GPU + DirectComposition + Media/Productivity/Hito2 smoke test.
     pub fn run_smoke_test(backend: RenderBackend) -> Result<String> {
         smoke::run_smoke_test(backend)
     }

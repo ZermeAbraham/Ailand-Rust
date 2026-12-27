@@ -1,33 +1,51 @@
-//! Global hotkeys (`RegisterHotKey`) and system tray command routing.
+//! Customizable global hotkeys (`RegisterHotKey`) with conflict diagnostics and tray commands.
 
-use ailand_core::{GameBarTab, IslandState, ThemeId};
+use ailand_core::{validate_hotkey_binding, GameBarTab, HotkeyAction, HotkeyValidation, IslandState, ThemeId};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_SHIFT,
+    RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS,
 };
 use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
 
 use crate::tray::{
-    CMD_MODE_ORB, CMD_OPEN_GAMEBAR, CMD_OPEN_SETTINGS, CMD_QUIT, CMD_THEME_AURA, CMD_THEME_GLASS,
-    CMD_THEME_OLED, CMD_TOGGLE_EXPAND, CMD_TOGGLE_HDR,
+    CMD_OPEN_GAMEBAR, CMD_OPEN_SETTINGS, CMD_QUIT, CMD_THEME_AURA, CMD_THEME_GLASS,
+    CMD_THEME_OLED, CMD_TOGGLE_EXPAND, CMD_TOGGLE_HDR, CMD_TOGGLE_PEEK,
 };
 
 use super::AppState;
 
-const HK_GAMEBAR: i32 = 1; // Ctrl+Alt+G
-const HK_ORB: i32 = 2; // Ctrl+Alt+S
-const HK_HDR: i32 = 3; // Ctrl+Alt+Shift+H
-
 impl AppState {
     pub(super) fn register_hotkeys(&mut self) {
         if self.hotkeys_registered {
-            return;
+            self.unregister_hotkeys();
         }
-        let ca = MOD_CONTROL | MOD_ALT;
-        let cas: HOT_KEY_MODIFIERS = MOD_CONTROL | MOD_ALT | MOD_SHIFT;
-        unsafe {
-            let _ = RegisterHotKey(Some(self.hwnd), HK_GAMEBAR, ca, b'G' as u32);
-            let _ = RegisterHotKey(Some(self.hwnd), HK_ORB, ca, b'S' as u32);
-            let _ = RegisterHotKey(Some(self.hwnd), HK_HDR, cas, b'H' as u32);
+        self.hotkey_statuses.clear();
+        for act in HotkeyAction::ALL {
+            let b = self.model.settings.hotkeys.get(act);
+            if b.is_empty() {
+                self.hotkey_statuses.push((act, true, String::from("Sin asignar")));
+                continue;
+            }
+            let val = validate_hotkey_binding(b);
+            if val != HotkeyValidation::Valid {
+                self.hotkey_statuses.push((
+                    act,
+                    false,
+                    val.error_message().unwrap_or_else(|| "No válido".into()),
+                ));
+                continue;
+            }
+            let ok = unsafe {
+                RegisterHotKey(Some(self.hwnd), act.id(), HOT_KEY_MODIFIERS(b.modifiers), b.vk).is_ok()
+            };
+            if ok {
+                self.hotkey_statuses.push((act, true, String::from("Activo")));
+            } else {
+                self.hotkey_statuses.push((
+                    act,
+                    false,
+                    format!("Conflicto con otra app ({})", b.format_label()),
+                ));
+            }
         }
         self.hotkeys_registered = true;
     }
@@ -36,20 +54,58 @@ impl AppState {
         if !self.hotkeys_registered {
             return;
         }
-        unsafe {
-            let _ = UnregisterHotKey(Some(self.hwnd), HK_GAMEBAR);
-            let _ = UnregisterHotKey(Some(self.hwnd), HK_ORB);
-            let _ = UnregisterHotKey(Some(self.hwnd), HK_HDR);
+        for act in HotkeyAction::ALL {
+            unsafe {
+                let _ = UnregisterHotKey(Some(self.hwnd), act.id());
+            }
         }
         self.hotkeys_registered = false;
     }
 
     pub(super) fn on_hotkey(&mut self, id: i32) {
-        match id {
-            HK_GAMEBAR => self.toggle_gamebar(GameBarTab::Utilities),
-            HK_ORB => self.transition_to(IslandState::Orb),
-            HK_HDR => self.spawn_hdr_toggle(),
-            _ => {}
+        let Some(act) = HotkeyAction::from_id(id) else {
+            return;
+        };
+        match act {
+            HotkeyAction::GameBar => self.toggle_gamebar(GameBarTab::Utilities),
+            HotkeyAction::TogglePeek => self.toggle_manual_peek(),
+            HotkeyAction::ToggleHdr => self.spawn_hdr_toggle(),
+            HotkeyAction::Profile1 => self.apply_profile_slot(0),
+            HotkeyAction::Profile2 => self.apply_profile_slot(1),
+            HotkeyAction::Profile3 => self.apply_profile_slot(2),
+            HotkeyAction::Profile4 => self.apply_profile_slot(3),
+            HotkeyAction::Profile5 => self.apply_profile_slot(4),
+            HotkeyAction::QuickAsk => {
+                self.trigger_toast("Quick Ask", "Disponible en Fase D", 2.0);
+            }
+            HotkeyAction::Screenshot => {
+                self.trigger_toast("Captura + OCR", "Disponible en Fase D", 2.0);
+            }
+            HotkeyAction::PasteOtp => {
+                self.trigger_toast("Lector OTP", "Escucha en tiempo real en Fase C", 2.0);
+            }
+        }
+    }
+
+    fn apply_profile_slot(&mut self, slot: usize) {
+        let Some(prof) = self.profiles.get(slot).cloned() else {
+            self.trigger_toast("Pantallas", &format!("No hay perfil #{}", slot + 1), 2.0);
+            return;
+        };
+        let is_tv = !self.model.settings.tv_profile_id.is_empty()
+            && prof.id == self.model.settings.tv_profile_id;
+        self.spawn_apply_profile(prof, Some(is_tv));
+    }
+
+    pub(super) fn toggle_manual_peek(&mut self) {
+        if self.model.state == IslandState::Peek {
+            self.model.manual_peek = false;
+            self.model.peek_hover_wake = false;
+            self.transition_to(IslandState::Compact);
+        } else {
+            self.model.manual_peek = true;
+            self.model.peek_hover_wake = false;
+            self.transition_to(IslandState::Peek);
         }
     }
 
@@ -57,12 +113,13 @@ impl AppState {
         match cmd {
             CMD_TOGGLE_EXPAND => {
                 if self.model.state == IslandState::Expanded {
-                    self.transition_to(IslandState::Compact);
+                    let back = self.idle_return_state();
+                    self.transition_to(back);
                 } else {
                     self.transition_to(IslandState::Expanded);
                 }
             }
-            CMD_MODE_ORB => self.transition_to(IslandState::Orb),
+            CMD_TOGGLE_PEEK => self.toggle_manual_peek(),
             CMD_OPEN_GAMEBAR => self.toggle_gamebar(GameBarTab::Utilities),
             CMD_OPEN_SETTINGS => self.open_settings_window(),
             CMD_TOGGLE_HDR => self.spawn_hdr_toggle(),

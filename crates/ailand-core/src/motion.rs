@@ -24,10 +24,16 @@ pub const SPRING_COLLAPSE: SpringParams = SpringParams {
     damping: 28.0,
 };
 
-/// Bouncy pop spring for orb transitions.
-pub const SPRING_ORB: SpringParams = SpringParams {
-    stiffness: 410.0,
-    damping: 20.5,
+/// Crisp micro-elastic spring when tucking into top-edge Peek handle.
+pub const SPRING_PEEK: SpringParams = SpringParams {
+    stiffness: 460.0,
+    damping: 32.0,
+};
+
+/// Fluid elastic spring when morphing into the integrated Game Bar.
+pub const SPRING_GAMEBAR: SpringParams = SpringParams {
+    stiffness: 340.0,
+    damping: 23.0,
 };
 
 /// Smooth elastic spring for toast entry/exit.
@@ -174,7 +180,7 @@ impl SpringRect {
 
     pub fn current(&self) -> PillGeometry {
         let w = self.w.value.max(12.0);
-        let h = self.h.value.max(12.0);
+        let h = self.h.value.max(4.0);
         let r = self.radius.value.clamp(0.0, w.min(h) * 0.5);
         PillGeometry {
             rect: RectF {

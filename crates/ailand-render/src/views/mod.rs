@@ -6,7 +6,7 @@ mod clipboard;
 mod compact;
 mod gamebar;
 mod home;
-mod orb;
+mod peek;
 mod shelf;
 mod shell;
 mod toast;
@@ -14,7 +14,7 @@ mod weather;
 
 use ailand_core::{
     theme_spec, ColorRgba, HubTab, IslandModel, IslandState, RectF, ThemeId, EXPANDED_H,
-    EXPANDED_W, ORB_SIZE, TOAST_W,
+    EXPANDED_W, GAMEBAR_H, GAMEBAR_W, TOAST_W,
 };
 use windows::core::{Interface, Result};
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D1_GRADIENT_STOP, D2D_RECT_F};
@@ -30,7 +30,7 @@ use windows::Win32::Graphics::DirectWrite::{
 };
 use windows_numerics::{Matrix3x2, Vector2};
 
-use crate::d2d::D2dContext;
+pub use gamebar::{hit_test_gamebar_in_pill, GameBarHit};
 
 #[inline]
 pub(super) fn to_d2d_color(c: ColorRgba) -> D2D1_COLOR_F {
@@ -165,14 +165,20 @@ pub(super) fn paint_soft_spot(
     Ok(())
 }
 
+use crate::d2d::D2dContext;
+
 pub fn paint_frame(d2d: &mut D2dContext, model: &IslandModel) -> Result<()> {
     d2d.sync_artwork(model.media.artwork.as_ref());
     d2d.sync_aura_wash(model.media.aura_wash.as_ref());
+    if model.state == IslandState::GameBar {
+        d2d.sync_game_covers(&model.gamebar.games);
+    }
 
     let dc = &d2d.dc;
     let brush = &d2d.solid_brush;
     let art_bmp = d2d.artwork_cache.as_ref().map(|(_, b)| b);
     let wash_bmp = d2d.wash_cache.as_ref().map(|(_, b)| b);
+    let game_covers = &d2d.game_cover_cache;
     let theme = theme_spec(model.theme);
     let translucent = model.theme.uses_backdrop_blur();
     let geom = model.current_pill();
@@ -197,20 +203,25 @@ pub fn paint_frame(d2d: &mut D2dContext, model: &IslandModel) -> Result<()> {
         dc.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
     }
 
-    shell::paint_shell_chrome(
-        dc,
-        brush,
-        pill,
-        r,
-        model,
-        theme,
-        translucent,
-        aura_override,
-        hover,
-        wash_bmp,
-    )?;
+    if model.state != IslandState::Peek {
+        shell::paint_shell_chrome(
+            dc,
+            brush,
+            pill,
+            r,
+            model,
+            theme,
+            translucent,
+            aura_override,
+            hover,
+            wash_bmp,
+        )?;
+    }
 
     match model.state {
+        IslandState::Peek => {
+            peek::paint_peek(dc, brush, pill, r, model, accent_col, hover);
+        }
         IslandState::Compact => {
             let alpha = ((72.0 - pill.h) / 24.0).clamp(0.0, 1.0);
             if alpha > 0.04 && pill.w >= 110.0 && pill.h >= 24.0 {
@@ -264,9 +275,23 @@ pub fn paint_frame(d2d: &mut D2dContext, model: &IslandModel) -> Result<()> {
                 )?;
             }
         }
-        IslandState::Orb => {
-            if pill.w >= ORB_SIZE * 0.55 {
-                orb::paint_orb(dc, brush, pill, accent_col, hover);
+        IslandState::GameBar => {
+            let w_alpha = ((pill.w - 420.0) / (GAMEBAR_W - 420.0)).clamp(0.0, 1.0);
+            let h_alpha = ((pill.h - 140.0) / (GAMEBAR_H - 140.0)).clamp(0.0, 1.0);
+            let alpha = w_alpha.min(h_alpha);
+            if alpha > 0.05 {
+                gamebar::paint_gamebar(
+                    dc,
+                    brush,
+                    &mut d2d.utf16_scratch,
+                    &d2d.formats,
+                    pill,
+                    &model.gamebar,
+                    theme,
+                    translucent,
+                    alpha,
+                    game_covers,
+                )?;
             }
         }
         IslandState::Toast => {

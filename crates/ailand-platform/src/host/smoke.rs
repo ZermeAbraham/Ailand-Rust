@@ -4,9 +4,9 @@ use std::time::Instant;
 
 use ailand_core::{
     build_aura_wash, compute_stage_bounds_for_mode, extract_aura_palette, extract_dominant_color,
-    parse_lrc, ClipboardItem, ClipboardItemKind, HubTab, IslandModel, IslandState, MediaArtwork,
-    MediaSnapshot, ShelfItem, ShelfKind, StageMode, ThemeId, WeatherDay, WeatherHour,
-    WeatherSnapshot,
+    parse_lrc, ClipboardItem, ClipboardItemKind, GameBarTab, GameEntry, HubTab, IslandModel,
+    IslandState, MediaArtwork, MediaSnapshot, ShelfItem, ShelfKind, StageMode, ThemeId,
+    WeatherDay, WeatherHour, WeatherSnapshot,
 };
 use ailand_render::RenderBackend;
 use windows::core::Result;
@@ -255,16 +255,36 @@ pub(super) fn run_smoke_test(backend: RenderBackend) -> Result<String> {
         }
     }
 
-    // Morph cycle: Compact (media) -> Expanded -> Orb -> Toast -> Compact (idle)
+    // Morph cycle: Compact (media) -> Expanded -> Peek -> GameBar -> Toast -> Compact (idle)
     for target in [
         IslandState::Expanded,
-        IslandState::Orb,
+        IslandState::Peek,
+        IslandState::GameBar,
         IslandState::Toast,
         IslandState::Compact,
     ] {
-        state.ensure_stage_mode(StageMode::FullStage);
+        let stage = if target == IslandState::GameBar {
+            StageMode::GameBarStage
+        } else {
+            StageMode::FullStage
+        };
+        state.ensure_stage_mode(stage);
         if target == IslandState::Compact {
             state.model.apply_media_snapshot(MediaSnapshot::default());
+        }
+        if target == IslandState::GameBar {
+            state.model.gamebar.active_tab = GameBarTab::Utilities;
+            state.model.gamebar.set_games(vec![GameEntry {
+                appid: "smoke_1".into(),
+                title: "Smoke Game".into(),
+                playtime_minutes: 120,
+                last_played: 100,
+                cover_path: String::new(),
+                launch_uri: String::new(),
+                store: "steam".into(),
+                cover: None,
+                accent: None,
+            }]);
         }
         if target == IslandState::Toast {
             state.model.trigger_toast("Smoke", "Testing toast morph", 0.5);
@@ -277,6 +297,12 @@ pub(super) fn run_smoke_test(backend: RenderBackend) -> Result<String> {
             if !active {
                 break;
             }
+        }
+        if target == IslandState::GameBar {
+            state.model.gamebar.active_tab = GameBarTab::Games;
+            timed_render(&mut state)?;
+            state.model.release_gamebar_resources();
+            state.render.clear_game_covers();
         }
         if target == IslandState::Expanded {
             for tab in HubTab::ALL {

@@ -15,7 +15,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 pub const WM_APP_TRAY: u32 = WM_APP + 1;
 
 pub const CMD_TOGGLE_EXPAND: usize = 1001;
-pub const CMD_MODE_ORB: usize = 1002;
+pub const CMD_TOGGLE_PEEK: usize = 1002;
 pub const CMD_OPEN_GAMEBAR: usize = 1004;
 pub const CMD_OPEN_SETTINGS: usize = 1005;
 pub const CMD_TOGGLE_HDR: usize = 1006;
@@ -78,7 +78,12 @@ pub fn show_context_menu(hwnd: HWND, state: IslandState, theme: ThemeId) {
             w!("Expandir Isla")
         };
         let _ = AppendMenuW(menu, MF_STRING, CMD_TOGGLE_EXPAND, toggle_label);
-        let _ = AppendMenuW(menu, MF_STRING, CMD_MODE_ORB, w!("Modo Bolita"));
+        let peek_label = if state == IslandState::Peek {
+            w!("Mostrar Píldora")
+        } else {
+            w!("Replegar al borde")
+        };
+        let _ = AppendMenuW(menu, MF_STRING, CMD_TOGGLE_PEEK, peek_label);
         let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN_GAMEBAR, w!("Game Bar  (Ctrl+Alt+G)"));
         let _ = AppendMenuW(menu, MF_STRING, CMD_TOGGLE_HDR, w!("Alternar HDR"));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);

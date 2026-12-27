@@ -1,5 +1,6 @@
 //! Pure Rust application settings model & JSON serialization (zero OS dependencies).
 
+use crate::hotkeys::HotkeyConfig;
 use crate::json::{json_escape, parse_json};
 use crate::theme::ThemeId;
 
@@ -12,16 +13,18 @@ pub enum SettingsSection {
     Displays,
     Modules,
     Integrations,
+    Hotkeys,
     System,
 }
 
 impl SettingsSection {
-    pub const ALL: [SettingsSection; 6] = [
+    pub const ALL: [SettingsSection; 7] = [
         SettingsSection::General,
         SettingsSection::Appearance,
         SettingsSection::Displays,
         SettingsSection::Modules,
         SettingsSection::Integrations,
+        SettingsSection::Hotkeys,
         SettingsSection::System,
     ];
 
@@ -32,6 +35,7 @@ impl SettingsSection {
             SettingsSection::Displays => "Pantallas",
             SettingsSection::Modules => "Módulos",
             SettingsSection::Integrations => "Integraciones",
+            SettingsSection::Hotkeys => "Atajos",
             SettingsSection::System => "Sistema",
         }
     }
@@ -60,6 +64,9 @@ pub struct AppSettings {
     pub mod_gaming: bool,
     pub mod_otp: bool,
     pub mod_discord: bool,
+    pub mod_notifications: bool,
+    pub smart_browser_peek: bool,
+    pub hotkeys: HotkeyConfig,
 }
 
 impl Default for AppSettings {
@@ -85,6 +92,9 @@ impl Default for AppSettings {
             mod_gaming: true,
             mod_otp: true,
             mod_discord: false,
+            mod_notifications: false,
+            smart_browser_peek: true,
+            hotkeys: HotkeyConfig::default(),
         }
     }
 }
@@ -108,7 +118,7 @@ impl AppSettings {
 
     pub fn to_json(&self) -> String {
         format!(
-            r#"{{"theme":"{}","show_lyrics":{},"audio_reactive_waves":{},"aura_intensity":{},"hover_to_open":{},"auto_close_on_leave":{},"oled_care":{},"game_mode_hide_island":{},"gamepad_haptics":{},"clipboard_max_texts":{},"clipboard_max_images":{},"tv_profile_id":"{}","desktop_profile_id":"{}","playnite_path":"{}","mod_clipboard":{},"mod_shelf":{},"mod_weather":{},"mod_gaming":{},"mod_otp":{},"mod_discord":{}}}"#,
+            r#"{{"theme":"{}","show_lyrics":{},"audio_reactive_waves":{},"aura_intensity":{},"hover_to_open":{},"auto_close_on_leave":{},"oled_care":{},"game_mode_hide_island":{},"gamepad_haptics":{},"clipboard_max_texts":{},"clipboard_max_images":{},"tv_profile_id":"{}","desktop_profile_id":"{}","playnite_path":"{}","mod_clipboard":{},"mod_shelf":{},"mod_weather":{},"mod_gaming":{},"mod_otp":{},"mod_discord":{},"mod_notifications":{},"smart_browser_peek":{},"hotkeys":{}}}"#,
             Self::theme_key(self.theme),
             self.show_lyrics,
             self.audio_reactive_waves,
@@ -129,6 +139,9 @@ impl AppSettings {
             self.mod_gaming,
             self.mod_otp,
             self.mod_discord,
+            self.mod_notifications,
+            self.smart_browser_peek,
+            self.hotkeys.to_json(),
         )
     }
 
@@ -194,6 +207,15 @@ impl AppSettings {
         }
         if let Some(b) = v.get("mod_discord").and_then(|x| x.as_bool()) {
             s.mod_discord = b;
+        }
+        if let Some(b) = v.get("mod_notifications").and_then(|x| x.as_bool()) {
+            s.mod_notifications = b;
+        }
+        if let Some(b) = v.get("smart_browser_peek").and_then(|x| x.as_bool()) {
+            s.smart_browser_peek = b;
+        }
+        if let Some(hk) = v.get("hotkeys") {
+            s.hotkeys = HotkeyConfig::from_json_value(hk);
         }
         Some(s)
     }

@@ -1,6 +1,7 @@
 //! Pure Rust core for Ailand Native: themes, media, productivity, gaming, settings, physics, and layout.
 
 pub mod gaming;
+pub mod hotkeys;
 pub mod json;
 pub mod layout;
 pub mod media;
@@ -16,6 +17,10 @@ pub use gaming::{
     GAMEBAR_RADIUS, GAMEBAR_W, SETTINGS_WIN_H, SETTINGS_WIN_RADIUS, SETTINGS_WIN_W,
     SPRING_CAROUSEL, SPRING_FOCUS_POP,
 };
+pub use hotkeys::{
+    validate_hotkey_binding, HotkeyAction, HotkeyBinding, HotkeyConfig, HotkeyValidation,
+    HK_MOD_ALT, HK_MOD_CONTROL, HK_MOD_SHIFT, HK_MOD_WIN,
+};
 pub use json::{json_escape, parse_json, JsonValue};
 pub use layout::{
     compute_compact_media_width, compute_stage_bounds, compute_stage_bounds_for_mode,
@@ -25,8 +30,8 @@ pub use layout::{
     ExpandedHeaderLayout, HubTab, PillGeometry, RectF, ScreenRect, ShelfLayout, ShelfTileRects,
     StageMode, WeatherLayout, COMPACT_H, COMPACT_MEDIA_H, COMPACT_MEDIA_MAX_W, COMPACT_MEDIA_MIN_W,
     COMPACT_MEDIA_RADIUS, COMPACT_MEDIA_W, COMPACT_RADIUS, COMPACT_W, EXPANDED_H, EXPANDED_RADIUS,
-    EXPANDED_W, HOVER_POP_H, HOVER_POP_W, ORB_SIZE, OVERSHOOT_PAD, SHADOW_MARGIN, TOAST_H,
-    TOAST_RADIUS, TOAST_W, TOP_MARGIN,
+    EXPANDED_W, HOVER_POP_H, HOVER_POP_W, OVERSHOOT_PAD, PEEK_H, PEEK_RADIUS, PEEK_W,
+    SHADOW_MARGIN, TOAST_H, TOAST_RADIUS, TOAST_W, TOP_MARGIN,
 };
 pub use media::{
     active_lyric_at, build_aura_wash, extract_aura_palette, extract_dominant_color,
@@ -34,8 +39,8 @@ pub use media::{
     sanitize_lyric_for_display, LyricLine, MediaArtwork, MediaCommand, MediaSnapshot,
 };
 pub use motion::{
-    Spring1D, SpringParams, SpringRect, SPRING_COLLAPSE, SPRING_EXPAND, SPRING_HOVER,
-    SPRING_HOVER_POP, SPRING_LYRIC_GLIDE, SPRING_ORB, SPRING_TOAST,
+    Spring1D, SpringParams, SpringRect, SPRING_COLLAPSE, SPRING_EXPAND, SPRING_GAMEBAR,
+    SPRING_HOVER, SPRING_HOVER_POP, SPRING_LYRIC_GLIDE, SPRING_PEEK, SPRING_TOAST,
 };
 pub use productivity::{
     default_city_for_country, format_file_size, parse_open_meteo_response, sha256_hex,

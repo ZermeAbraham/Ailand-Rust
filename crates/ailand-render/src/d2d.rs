@@ -242,6 +242,12 @@ impl D2dContext {
         }
     }
 
+    /// Immediately frees all Game Bar cover bitmaps from Direct2D memory.
+    pub fn clear_game_covers(&mut self) {
+        self.game_cover_cache.clear();
+        self.game_cover_cache.shrink_to_fit();
+    }
+
     /// Measures the single-line rendered width (in DIPs) needed for Nusa-style compact lyrics.
     pub fn measure_compact_lyric_width(&mut self, line: &str) -> f32 {
         measure_one_line(

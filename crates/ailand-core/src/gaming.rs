@@ -81,11 +81,13 @@ pub struct ProfileMonitorSpec {
     pub name: String,
     pub hw_id: String,
     pub port_instance: String,
+    pub device_path: String,
     pub target_id: u32,
     pub width: u32,
     pub height: u32,
     pub pos_x: i32,
     pub pos_y: i32,
+    pub rotation: u32,
     pub primary: bool,
 }
 
@@ -106,15 +108,17 @@ impl DisplayAudioProfile {
                 mons.push(',');
             }
             mons.push_str(&format!(
-                r#"{{"name":"{}","hw_id":"{}","port_instance":"{}","target_id":{},"width":{},"height":{},"x":{},"y":{},"primary":{}}}"#,
+                r#"{{"name":"{}","hw_id":"{}","port_instance":"{}","device_path":"{}","target_id":{},"width":{},"height":{},"x":{},"y":{},"rotation":{},"primary":{}}}"#,
                 json_escape(&m.name),
                 json_escape(&m.hw_id),
                 json_escape(&m.port_instance),
+                json_escape(&m.device_path),
                 m.target_id,
                 m.width,
                 m.height,
                 m.pos_x,
                 m.pos_y,
+                m.rotation,
                 m.primary,
             ));
         }
@@ -176,6 +180,11 @@ impl DisplayAudioProfile {
                             .and_then(|x| x.as_str())
                             .unwrap_or("")
                             .to_string(),
+                        device_path: m
+                            .get("device_path")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("")
+                            .to_string(),
                         target_id: m.get("target_id").and_then(|x| x.as_i64()).unwrap_or(0).max(0)
                             as u32,
                         width: m.get("width").and_then(|x| x.as_i64()).unwrap_or(0).max(0) as u32,
@@ -190,6 +199,11 @@ impl DisplayAudioProfile {
                             .or_else(|| m.get("pos_y"))
                             .and_then(|x| x.as_i64())
                             .unwrap_or(0) as i32,
+                        rotation: m
+                            .get("rotation")
+                            .and_then(|x| x.as_i64())
+                            .unwrap_or(1)
+                            .max(1) as u32,
                         primary: m.get("primary").and_then(|x| x.as_bool()).unwrap_or(false),
                     })
                     .collect()

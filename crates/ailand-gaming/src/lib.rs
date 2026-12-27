@@ -17,6 +17,6 @@ pub use game_library::{
     decode_game_cover_wic, find_playnite_exe, launch_game, launch_or_focus_playnite,
     scan_installed_games,
 };
-pub use game_tracker::GameTracker;
-pub use gamepad::{GamepadAction, GamepadInput};
+pub use game_tracker::{ForegroundKind, GameTracker};
+pub use gamepad::{GamepadAction, GamepadInput, HapticPattern};
 pub use otp::copy_otp_excluded;

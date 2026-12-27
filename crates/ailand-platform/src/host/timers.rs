@@ -19,15 +19,17 @@ const TIMER_CLIP_DEBOUNCE: usize = 6;
 const TIMER_DRAG_OPEN: usize = 7;
 const TIMER_OLED_SHIFT: usize = 8;
 const TIMER_GP_COMBO: usize = 9;
+const TIMER_GAMEBAR_INPUT: usize = 10;
 
 const ANIM_INTERVAL_MS: u32 = 8;
 const HOVER_OPEN_DELAY_MS: u32 = 260;
-const LEAVE_CLOSE_DELAY_MS: u32 = 220;
+const LEAVE_CLOSE_DELAY_MS: u32 = 240;
 const MEDIA_UI_INTERVAL_MS: u32 = 33; // ~30 Hz only while audio is actively playing.
 const CLIP_DEBOUNCE_MS: u32 = 65;
 const DRAG_OPEN_DELAY_MS: u32 = 120;
 const OLED_SHIFT_INTERVAL_MS: u32 = 180_000;
 const GP_COMBO_INTERVAL_MS: u32 = 160;
+const GAMEBAR_INPUT_MS: u32 = 16; // 60 Hz ONLY while IslandState::GameBar is active.
 
 const OLED_SHIFT_PATTERN: [(f32, f32); 5] = [
     (0.0, 0.0),
@@ -46,98 +48,82 @@ impl AppState {
     }
 
     pub(super) fn cancel_hover_timers(&mut self) {
-        if self.hover_open_armed {
-            unsafe {
-                let _ = KillTimer(Some(self.hwnd), TIMER_HOVER_OPEN);
-            }
-            self.hover_open_armed = false;
-        }
-        if self.leave_close_armed {
-            unsafe {
-                let _ = KillTimer(Some(self.hwnd), TIMER_LEAVE_CLOSE);
-            }
-            self.leave_close_armed = false;
-        }
+        self.cancel_hover_open_timer();
+        self.cancel_leave_close_timer();
     }
 
     pub(super) fn cancel_hover_open_timer(&mut self) {
         if self.hover_open_armed {
-            unsafe {
-                let _ = KillTimer(Some(self.hwnd), TIMER_HOVER_OPEN);
-            }
+            unsafe { let _ = KillTimer(Some(self.hwnd), TIMER_HOVER_OPEN); }
             self.hover_open_armed = false;
         }
     }
 
     pub(super) fn cancel_leave_close_timer(&mut self) {
         if self.leave_close_armed {
-            unsafe {
-                let _ = KillTimer(Some(self.hwnd), TIMER_LEAVE_CLOSE);
-            }
+            unsafe { let _ = KillTimer(Some(self.hwnd), TIMER_LEAVE_CLOSE); }
             self.leave_close_armed = false;
         }
     }
 
     pub(super) fn arm_hover_open(&mut self) {
         if self.model.settings.hover_to_open && !self.hover_open_armed {
-            unsafe {
-                let _ = SetTimer(Some(self.hwnd), TIMER_HOVER_OPEN, HOVER_OPEN_DELAY_MS, None);
-            }
+            unsafe { let _ = SetTimer(Some(self.hwnd), TIMER_HOVER_OPEN, HOVER_OPEN_DELAY_MS, None); }
             self.hover_open_armed = true;
         }
     }
 
     pub(super) fn arm_leave_close(&mut self) {
-        if self.model.settings.auto_close_on_leave
+        let allow_close = self.model.settings.auto_close_on_leave
+            || (self.model.state == IslandState::Compact && self.model.peek_hover_wake);
+        if allow_close
             && !self.leave_close_armed
             && !self.outgoing_drag.load(Ordering::Relaxed)
             && !self.model.drag_active
         {
-            unsafe {
-                let _ = SetTimer(Some(self.hwnd), TIMER_LEAVE_CLOSE, LEAVE_CLOSE_DELAY_MS, None);
-            }
+            unsafe { let _ = SetTimer(Some(self.hwnd), TIMER_LEAVE_CLOSE, LEAVE_CLOSE_DELAY_MS, None); }
             self.leave_close_armed = true;
         }
     }
 
     pub(super) fn arm_drag_open_timer(&mut self) {
         if !self.drag_open_armed {
-            unsafe {
-                let _ = SetTimer(Some(self.hwnd), TIMER_DRAG_OPEN, DRAG_OPEN_DELAY_MS, None);
-            }
+            unsafe { let _ = SetTimer(Some(self.hwnd), TIMER_DRAG_OPEN, DRAG_OPEN_DELAY_MS, None); }
             self.drag_open_armed = true;
         }
     }
 
     pub(super) fn cancel_drag_open_timer(&mut self) {
         if self.drag_open_armed {
-            unsafe {
-                let _ = KillTimer(Some(self.hwnd), TIMER_DRAG_OPEN);
-            }
+            unsafe { let _ = KillTimer(Some(self.hwnd), TIMER_DRAG_OPEN); }
             self.drag_open_armed = false;
         }
     }
 
     pub(super) fn arm_clipboard_debounce(&mut self) {
         if !self.clip_debounce_armed {
-            unsafe {
-                let _ = SetTimer(Some(self.hwnd), TIMER_CLIP_DEBOUNCE, CLIP_DEBOUNCE_MS, None);
-            }
+            unsafe { let _ = SetTimer(Some(self.hwnd), TIMER_CLIP_DEBOUNCE, CLIP_DEBOUNCE_MS, None); }
             self.clip_debounce_armed = true;
         }
     }
 
     pub(super) fn set_gp_combo_timer(&mut self, active: bool) {
         if active && !self.gp_combo_armed {
-            unsafe {
-                let _ = SetTimer(Some(self.hwnd), TIMER_GP_COMBO, GP_COMBO_INTERVAL_MS, None);
-            }
+            unsafe { let _ = SetTimer(Some(self.hwnd), TIMER_GP_COMBO, GP_COMBO_INTERVAL_MS, None); }
             self.gp_combo_armed = true;
         } else if !active && self.gp_combo_armed {
-            unsafe {
-                let _ = KillTimer(Some(self.hwnd), TIMER_GP_COMBO);
-            }
+            unsafe { let _ = KillTimer(Some(self.hwnd), TIMER_GP_COMBO); }
             self.gp_combo_armed = false;
+        }
+    }
+
+    pub(super) fn set_gamebar_input_timer(&mut self, active: bool) {
+        if active && !self.gamebar_timer_active {
+            unsafe { let _ = SetTimer(Some(self.hwnd), TIMER_GAMEBAR_INPUT, GAMEBAR_INPUT_MS, None); }
+            self.gamebar_timer_active = true;
+        } else if !active && self.gamebar_timer_active {
+            unsafe { let _ = KillTimer(Some(self.hwnd), TIMER_GAMEBAR_INPUT); }
+            self.gamebar_timer_active = false;
         }
     }
 
@@ -145,14 +131,10 @@ impl AppState {
         let want = !self.model.in_game_hidden && self.model.needs_animation_timer();
         if want && !self.anim_timer_active {
             self.last_tick = Instant::now();
-            unsafe {
-                let _ = SetTimer(Some(self.hwnd), TIMER_ANIM, ANIM_INTERVAL_MS, None);
-            }
+            unsafe { let _ = SetTimer(Some(self.hwnd), TIMER_ANIM, ANIM_INTERVAL_MS, None); }
             self.anim_timer_active = true;
         } else if !want && self.anim_timer_active {
-            unsafe {
-                let _ = KillTimer(Some(self.hwnd), TIMER_ANIM);
-            }
+            unsafe { let _ = KillTimer(Some(self.hwnd), TIMER_ANIM); }
             self.anim_timer_active = false;
         }
     }
@@ -160,17 +142,14 @@ impl AppState {
     pub(super) fn sync_media_timer(&mut self) {
         let want = !self.model.in_game_hidden
             && self.model.media.has_media
-            && self.model.media.is_playing;
+            && self.model.media.is_playing
+            && self.model.state != IslandState::GameBar;
         if want && !self.media_timer_active {
             self.last_media_tick = Instant::now();
-            unsafe {
-                let _ = SetTimer(Some(self.hwnd), TIMER_MEDIA_UI, MEDIA_UI_INTERVAL_MS, None);
-            }
+            unsafe { let _ = SetTimer(Some(self.hwnd), TIMER_MEDIA_UI, MEDIA_UI_INTERVAL_MS, None); }
             self.media_timer_active = true;
         } else if !want && self.media_timer_active {
-            unsafe {
-                let _ = KillTimer(Some(self.hwnd), TIMER_MEDIA_UI);
-            }
+            unsafe { let _ = KillTimer(Some(self.hwnd), TIMER_MEDIA_UI); }
             self.media_timer_active = false;
         }
     }
@@ -180,14 +159,10 @@ impl AppState {
             && self.model.settings.oled_care
             && !self.model.in_game_hidden;
         if want && !self.oled_timer_active {
-            unsafe {
-                let _ = SetTimer(Some(self.hwnd), TIMER_OLED_SHIFT, OLED_SHIFT_INTERVAL_MS, None);
-            }
+            unsafe { let _ = SetTimer(Some(self.hwnd), TIMER_OLED_SHIFT, OLED_SHIFT_INTERVAL_MS, None); }
             self.oled_timer_active = true;
         } else if !want && self.oled_timer_active {
-            unsafe {
-                let _ = KillTimer(Some(self.hwnd), TIMER_OLED_SHIFT);
-            }
+            unsafe { let _ = KillTimer(Some(self.hwnd), TIMER_OLED_SHIFT); }
             self.oled_timer_active = false;
             self.model.oled_shift_dip = (0.0, 0.0);
         }
@@ -201,7 +176,7 @@ impl AppState {
         let still_animating = self.model.step(dt);
         let mut should_trim = false;
         if !still_animating {
-            if !self.model.hovered {
+            if !self.model.hovered || self.model.state == IslandState::GameBar {
                 let needed = self.model.required_stage_mode();
                 if needed != self.stage_mode {
                     self.ensure_stage_mode(needed);
@@ -222,14 +197,13 @@ impl AppState {
 
     pub(super) fn on_minute_tick(&mut self) {
         let (text, ms) = local_time_hhmm();
-        self.model.clock_text = text;
+        self.model.clock_text = text.clone();
+        self.model.gamebar.clock_text = text;
         if !self.model.in_game_hidden {
             self.refresh_telemetry();
             let _ = self.render.render(&self.model, false);
         }
-        unsafe {
-            let _ = SetTimer(Some(self.hwnd), TIMER_MINUTE, ms, None);
-        }
+        unsafe { let _ = SetTimer(Some(self.hwnd), TIMER_MINUTE, ms, None); }
     }
 
     pub(super) fn on_oled_shift_tick(&mut self) {
@@ -251,6 +225,7 @@ impl AppState {
             TIMER_MEDIA_UI => self.on_media_ui_tick(),
             TIMER_OLED_SHIFT => self.on_oled_shift_tick(),
             TIMER_GP_COMBO => self.on_gamepad_combo_tick(),
+            TIMER_GAMEBAR_INPUT => self.on_gamebar_input_tick(),
             TIMER_CLIP_DEBOUNCE => {
                 self.clip_debounce_armed = false;
                 let _ = unsafe { KillTimer(Some(self.hwnd), TIMER_CLIP_DEBOUNCE) };
@@ -277,9 +252,12 @@ impl AppState {
                 if !self.model.hovered
                     && !self.model.drag_active
                     && !self.outgoing_drag.load(Ordering::Relaxed)
-                    && self.model.state == IslandState::Expanded
+                    && matches!(self.model.state, IslandState::Expanded | IslandState::Compact)
                 {
-                    self.transition_to(IslandState::Compact);
+                    let back = self.idle_return_state();
+                    if back != self.model.state {
+                        self.transition_to(back);
+                    }
                 }
             }
             _ => {}
@@ -297,6 +275,7 @@ impl AppState {
             TIMER_DRAG_OPEN,
             TIMER_OLED_SHIFT,
             TIMER_GP_COMBO,
+            TIMER_GAMEBAR_INPUT,
         ] {
             let _ = unsafe { KillTimer(Some(self.hwnd), tid) };
         }

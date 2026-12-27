@@ -1,5 +1,6 @@
 //! Layout constants, explicit StageMode sizing, boxless Minimal Hub geometry, and hit-testing.
 
+use crate::gaming::{GAMEBAR_H, GAMEBAR_RADIUS, GAMEBAR_W};
 use crate::productivity::{ClipboardFilter, CLIPBOARD_VISIBLE_ROWS, SHELF_VISIBLE_TILES};
 use crate::state::IslandState;
 
@@ -24,8 +25,9 @@ pub const EXPANDED_W: f32 = 524.0;
 pub const EXPANDED_H: f32 = 198.0;
 pub const EXPANDED_RADIUS: f32 = 24.0;
 
-pub const ORB_SIZE: f32 = 44.0;
-pub const ORB_RADIUS: f32 = 22.0;
+pub const PEEK_W: f32 = 76.0;
+pub const PEEK_H: f32 = 5.0;
+pub const PEEK_RADIUS: f32 = 2.5;
 
 pub const TOAST_W: f32 = 396.0;
 pub const TOAST_H: f32 = 52.0;
@@ -40,10 +42,11 @@ pub const TOP_MARGIN: f32 = 8.0;
 /// Explicit HWND stage size category to guarantee morphs are never clipped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum StageMode {
+    TightPeek,
     TightCompact,
     TightCompactMedia,
-    TightOrb,
     FullStage,
+    GameBarStage,
 }
 
 /// Logical DIP rectangle.
@@ -103,12 +106,13 @@ pub struct ScreenRect {
 
 pub const fn state_pill_size_with_media(state: IslandState, has_media: bool) -> (f32, f32, f32) {
     match state {
+        IslandState::Peek => (PEEK_W, PEEK_H, PEEK_RADIUS),
         IslandState::Compact if has_media => {
             (COMPACT_MEDIA_W, COMPACT_MEDIA_H, COMPACT_MEDIA_RADIUS)
         }
         IslandState::Compact => (COMPACT_W, COMPACT_H, COMPACT_RADIUS),
         IslandState::Expanded => (EXPANDED_W, EXPANDED_H, EXPANDED_RADIUS),
-        IslandState::Orb => (ORB_SIZE, ORB_SIZE, ORB_RADIUS),
+        IslandState::GameBar => (GAMEBAR_W, GAMEBAR_H, GAMEBAR_RADIUS),
         IslandState::Toast => (TOAST_W, TOAST_H, TOAST_RADIUS),
     }
 }
@@ -119,6 +123,7 @@ pub const fn state_pill_size(state: IslandState) -> (f32, f32, f32) {
 
 pub const fn stage_size_for_mode(mode: StageMode) -> (f32, f32) {
     match mode {
+        StageMode::TightPeek => (PEEK_W + 32.0, 20.0),
         StageMode::TightCompact => (
             COMPACT_W + 76.0 + HOVER_POP_W + SHADOW_MARGIN * 2.0,
             COMPACT_H + HOVER_POP_H + SHADOW_MARGIN * 2.0,
@@ -127,25 +132,29 @@ pub const fn stage_size_for_mode(mode: StageMode) -> (f32, f32) {
             COMPACT_MEDIA_MAX_W + HOVER_POP_W + SHADOW_MARGIN * 2.0,
             COMPACT_MEDIA_H + HOVER_POP_H + SHADOW_MARGIN * 2.0,
         ),
-        StageMode::TightOrb => (
-            ORB_SIZE + 14.0 + SHADOW_MARGIN * 2.0,
-            ORB_SIZE + 14.0 + SHADOW_MARGIN * 2.0,
-        ),
         StageMode::FullStage => (
             EXPANDED_W + OVERSHOOT_PAD * 2.0 + SHADOW_MARGIN * 2.0,
             EXPANDED_H + OVERSHOOT_PAD * 2.0 + SHADOW_MARGIN * 2.0,
+        ),
+        StageMode::GameBarStage => (
+            GAMEBAR_W + OVERSHOOT_PAD * 2.0 + SHADOW_MARGIN * 2.0,
+            GAMEBAR_H + OVERSHOOT_PAD * 2.0 + SHADOW_MARGIN * 2.0,
         ),
     }
 }
 
 pub const fn stage_size_dip(state: IslandState, settled: bool) -> (f32, f32) {
+    if matches!(state, IslandState::GameBar) {
+        return stage_size_for_mode(StageMode::GameBarStage);
+    }
     if !settled || matches!(state, IslandState::Expanded | IslandState::Toast) {
         return stage_size_for_mode(StageMode::FullStage);
     }
     match state {
+        IslandState::Peek => stage_size_for_mode(StageMode::TightPeek),
         IslandState::Compact => stage_size_for_mode(StageMode::TightCompact),
-        IslandState::Orb => stage_size_for_mode(StageMode::TightOrb),
         IslandState::Expanded | IslandState::Toast => stage_size_for_mode(StageMode::FullStage),
+        IslandState::GameBar => stage_size_for_mode(StageMode::GameBarStage),
     }
 }
 
@@ -161,6 +170,16 @@ pub fn compute_target_pill_with_compact_w(
     top_pad: f32,
     hover_pop: f32,
 ) -> PillGeometry {
+    if state == IslandState::Peek {
+        let pw = PEEK_W + 8.0 * hover_pop;
+        let ph = PEEK_H + 1.5 * hover_pop;
+        let r = ph * 0.5;
+        let x = ((stage_w - pw) * 0.5).max(0.0);
+        return PillGeometry {
+            rect: RectF::new(x, 2.0, pw, ph),
+            radius: r,
+        };
+    }
     let (base_w, base_h, base_r) = match state {
         IslandState::Compact if has_media => (
             compact_media_w.clamp(COMPACT_MEDIA_MIN_W, COMPACT_MEDIA_MAX_W),
@@ -171,8 +190,9 @@ pub fn compute_target_pill_with_compact_w(
     };
     let (dw, dh, dy) = match state {
         IslandState::Compact => (14.0 * hover_pop, 4.0 * hover_pop, 1.5 * hover_pop),
-        IslandState::Orb => (7.0 * hover_pop, 7.0 * hover_pop, 1.0 * hover_pop),
-        IslandState::Expanded | IslandState::Toast => (0.0, 0.0, 0.0),
+        IslandState::Peek | IslandState::Expanded | IslandState::GameBar | IslandState::Toast => {
+            (0.0, 0.0, 0.0)
+        }
     };
     let pw = (base_w + dw).max(16.0);
     let ph = (base_h + dh).max(16.0);
@@ -217,7 +237,11 @@ pub fn compute_stage_bounds_for_mode(
     let min_x = screen.left;
     let max_x = (screen.left + screen.width - phys_w).max(min_x);
     let x = raw_x.clamp(min_x, max_x);
-    let y = screen.top + (TOP_MARGIN * scale).round() as i32;
+    let y = if mode == StageMode::TightPeek {
+        screen.top
+    } else {
+        screen.top + (TOP_MARGIN * scale).round() as i32
+    };
     (x, y, phys_w.max(1), phys_h.max(1))
 }
 
@@ -228,10 +252,12 @@ pub fn compute_stage_bounds(
     dpi_scale: f32,
     x_offset_dip: f32,
 ) -> (i32, i32, i32, i32) {
-    let mode = if !settled || matches!(state, IslandState::Expanded | IslandState::Toast) {
+    let mode = if state == IslandState::GameBar {
+        StageMode::GameBarStage
+    } else if !settled || matches!(state, IslandState::Expanded | IslandState::Toast) {
         StageMode::FullStage
-    } else if state == IslandState::Orb {
-        StageMode::TightOrb
+    } else if state == IslandState::Peek {
+        StageMode::TightPeek
     } else {
         StageMode::TightCompact
     };
@@ -316,7 +342,6 @@ impl HubTab {
 pub enum ExpandedAction {
     SelectTab(HubTab),
     OpenGameBar,
-    EnterOrb,
     OpenSettings,
     // Home (Boxless Split Canvas)
     MediaPrev,
@@ -348,13 +373,12 @@ pub enum ExpandedAction {
     WeatherRefresh,
 }
 
-/// Borderless header layout matching Python `MinimalHubWidget`: clean text tabs + 3 icon buttons.
+/// Borderless header layout matching Python `MinimalHubWidget`: clean text tabs + 2 icon buttons.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ExpandedHeaderLayout {
     pub header_band: RectF,
     pub tabs: [(HubTab, RectF); 4],
     pub gamebar_btn: RectF,
-    pub orb_btn: RectF,
     pub settings_btn: RectF,
 }
 
@@ -371,16 +395,14 @@ impl ExpandedHeaderLayout {
             cx += widths[i] + 10.0;
         }
         let icon_s = 26.0;
-        let icon_gap = 4.0;
+        let icon_gap = 6.0;
         let settings_btn = RectF::new(pill.right() - pad_x - icon_s, y, icon_s, icon_s);
-        let orb_btn = RectF::new(settings_btn.x - icon_gap - icon_s, y, icon_s, icon_s);
-        let gamebar_btn = RectF::new(orb_btn.x - icon_gap - icon_s, y, icon_s, icon_s);
+        let gamebar_btn = RectF::new(settings_btn.x - icon_gap - icon_s, y, icon_s, icon_s);
         let header_band = RectF::new(pill.x, pill.y, pill.w, 42.0);
         Self {
             header_band,
             tabs,
             gamebar_btn,
-            orb_btn,
             settings_btn,
         }
     }
@@ -654,9 +676,6 @@ pub fn hit_test_expanded_hub(
     }
     if rounded_rect_contains(header.gamebar_btn, 13.0, px, py) {
         return Some(ExpandedAction::OpenGameBar);
-    }
-    if rounded_rect_contains(header.orb_btn, 13.0, px, py) {
-        return Some(ExpandedAction::EnterOrb);
     }
     if rounded_rect_contains(header.settings_btn, 13.0, px, py) {
         return Some(ExpandedAction::OpenSettings);

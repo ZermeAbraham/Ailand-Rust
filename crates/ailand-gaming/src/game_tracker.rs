@@ -1,19 +1,31 @@
-//! Passive zero-polling game/emulator foreground tracker via `SetWinEventHook`.
+//! Passive zero-polling foreground tracker via `SetWinEventHook`.
+//! Distinguishes real games (`Game`), top-tab/maximized browsers & non-game fullscreen (`TopEdgePeek`),
+//! and normal desktop windows (`Normal`).
 
 use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
 use std::sync::Mutex;
 
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+};
 use windows::Win32::System::Threading::{
     GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
     PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetWindowRect, GetWindowThreadProcessId, PostMessageW, EVENT_SYSTEM_FOREGROUND,
+    GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, IsZoomed, PostMessageW,
+    EVENT_OBJECT_LOCATIONCHANGE, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MOVESIZEEND,
     WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
 };
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ForegroundKind {
+    Normal,
+    TopEdgePeek,
+    Game(String),
+}
 
 const KNOWN_EMULATORS: &[(&str, &str)] = &[
     ("pcsx2-qt.exe", "PCSX2"),
@@ -31,30 +43,52 @@ const KNOWN_EMULATORS: &[(&str, &str)] = &[
     ("vita3k.exe", "Vita3K"),
 ];
 
-const IGNORED_SHELL_EXES: &[&str] = &[
-    "explorer.exe",
-    "dwm.exe",
-    "searchhost.exe",
-    "shellexperiencehost.exe",
-    "startmenuexperiencehost.exe",
-    "applicationframehost.exe",
-    "lockapp.exe",
-    "textinputhost.exe",
+const TOP_TAB_BROWSER_EXES: &[&str] = &[
     "chrome.exe",
     "msedge.exe",
     "firefox.exe",
     "brave.exe",
-    "code.exe",
+    "opera.exe",
+    "opera_gx.exe",
+    "vivaldi.exe",
+    "arc.exe",
+    "zen.exe",
+    "librewolf.exe",
+    "waterfox.exe",
+    "thorium.exe",
+    "floorp.exe",
     "windowsterminal.exe",
-    "powershell.exe",
-    "vlc.exe",
-    "mpv.exe",
-    "spotify.exe",
+];
+
+const NON_GAME_APP_EXES: &[&str] = &[
+    "explorer.exe", "dwm.exe", "searchhost.exe", "shellexperiencehost.exe",
+    "startmenuexperiencehost.exe", "applicationframehost.exe", "lockapp.exe",
+    "textinputhost.exe", "chrome.exe", "msedge.exe", "firefox.exe", "brave.exe",
+    "opera.exe", "opera_gx.exe", "vivaldi.exe", "arc.exe", "zen.exe",
+    "librewolf.exe", "waterfox.exe", "thorium.exe", "floorp.exe",
+    "code.exe", "cursor.exe", "devenv.exe", "windowsterminal.exe",
+    "powershell.exe", "pwsh.exe", "cmd.exe", "vlc.exe", "mpv.exe",
+    "spotify.exe", "applemusic.exe", "tidal.exe", "youtube music.exe",
+    "foobar2000.exe", "musicbee.exe", "discord.exe", "slack.exe", "teams.exe",
+    "ms-teams.exe", "telegram.exe", "whatsapp.exe", "obs64.exe", "notion.exe",
+    "obsidian.exe", "winword.exe", "excel.exe", "powerpnt.exe", "photoshop.exe",
+];
+
+const GAME_DIR_MARKERS: &[&str] = &[
+    r"\steamapps\common\",
+    r"\epic games\",
+    r"\xboxgames\",
+    r"\gog galaxy\games\",
+    r"\ubisoft\",
+    r"\ea games\",
+    r"\origin games\",
+    r"\riot games\",
+    r"\battle.net\",
 ];
 
 static TARGET_HWND: AtomicIsize = AtomicIsize::new(0);
 static NOTIFY_MSG: AtomicU32 = AtomicU32::new(0);
-static ACTIVE_GAME: Mutex<Option<String>> = Mutex::new(None);
+static CURRENT_KIND: Mutex<ForegroundKind> = Mutex::new(ForegroundKind::Normal);
 
 fn query_exe_path(hwnd: HWND) -> Option<String> {
     let mut pid = 0u32;
@@ -81,10 +115,10 @@ fn query_exe_path(hwnd: HWND) -> Option<String> {
     }
 }
 
-fn is_fullscreen_window(hwnd: HWND) -> bool {
+fn is_fullscreen_or_top_covering(hwnd: HWND) -> (bool, bool) {
     let mut wr = RECT::default();
     if unsafe { GetWindowRect(hwnd, &mut wr) }.is_err() {
-        return false;
+        return (false, false);
     }
     let mon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
     let mut mi = MONITORINFO {
@@ -92,59 +126,56 @@ fn is_fullscreen_window(hwnd: HWND) -> bool {
         ..Default::default()
     };
     if !unsafe { GetMonitorInfoW(mon, &mut mi) }.as_bool() {
-        return false;
+        return (false, false);
     }
     let mr = mi.rcMonitor;
-    wr.left <= mr.left + 2
+    let fullscreen = wr.left <= mr.left + 2
         && wr.top <= mr.top + 2
         && wr.right >= mr.right - 2
-        && wr.bottom >= mr.bottom - 2
+        && wr.bottom >= mr.bottom - 2;
+    let center_x = (mr.left + mr.right) / 2;
+    let covers_top_edge = wr.top <= mr.top + 12 && wr.left <= center_x - 100 && wr.right >= center_x + 100;
+    (fullscreen, covers_top_edge)
 }
 
-fn detect_game_for_hwnd(hwnd: HWND) -> Option<String> {
-    let path = query_exe_path(hwnd)?;
+fn classify_hwnd(hwnd: HWND) -> ForegroundKind {
+    let Some(path) = query_exe_path(hwnd) else {
+        return ForegroundKind::Normal;
+    };
     let low = path.to_ascii_lowercase();
     let exe_name = low.rsplit('\\').next().unwrap_or(&low);
-    if IGNORED_SHELL_EXES.contains(&exe_name) {
-        return None;
-    }
+
     for (emu_exe, label) in KNOWN_EMULATORS {
         if exe_name == *emu_exe {
-            return Some((*label).to_string());
+            return ForegroundKind::Game((*label).to_string());
         }
     }
-    let in_game_dir = low.contains(r"\steamapps\common\")
-        || low.contains(r"\epic games\")
-        || low.contains(r"\xboxgames\")
-        || low.contains(r"\gog galaxy\games\");
-    if in_game_dir || is_fullscreen_window(hwnd) {
+    let is_non_game = NON_GAME_APP_EXES.contains(&exe_name);
+    let in_game_dir = GAME_DIR_MARKERS.iter().any(|m| low.contains(m));
+    let (fullscreen, covers_top_edge) = is_fullscreen_or_top_covering(hwnd);
+
+    if in_game_dir || (fullscreen && !is_non_game) {
         let stem = path
             .rsplit('\\')
             .next()
             .unwrap_or("Juego")
             .trim_end_matches(".exe")
             .trim_end_matches(".EXE");
-        return Some(stem.to_string());
+        return ForegroundKind::Game(stem.to_string());
     }
-    None
+
+    let is_zoomed = unsafe { IsZoomed(hwnd) }.as_bool();
+    if fullscreen || (TOP_TAB_BROWSER_EXES.contains(&exe_name) && (is_zoomed || covers_top_edge)) {
+        return ForegroundKind::TopEdgePeek;
+    }
+    ForegroundKind::Normal
 }
 
-unsafe extern "system" fn win_event_proc(
-    _hook: HWINEVENTHOOK,
-    event: u32,
-    hwnd: HWND,
-    _id_object: i32,
-    _id_child: i32,
-    _thread: u32,
-    _time: u32,
-) {
-    if event != EVENT_SYSTEM_FOREGROUND || hwnd.0.is_null() {
-        return;
-    }
-    let detected = detect_game_for_hwnd(hwnd);
-    let changed = if let Ok(mut g) = ACTIVE_GAME.lock() {
-        if *g != detected {
-            *g = detected;
+fn evaluate_and_notify(hwnd: HWND) {
+    let next = classify_hwnd(hwnd);
+    let changed = if let Ok(mut cur) = CURRENT_KIND.lock() {
+        if *cur != next {
+            *cur = next;
             true
         } else {
             false
@@ -156,49 +187,88 @@ unsafe extern "system" fn win_event_proc(
         let target = TARGET_HWND.load(Ordering::Relaxed);
         let msg = NOTIFY_MSG.load(Ordering::Relaxed);
         if target != 0 && msg != 0 {
-            let _ = PostMessageW(Some(HWND(target as *mut _)), msg, WPARAM(0), LPARAM(0));
+            unsafe {
+                let _ = PostMessageW(Some(HWND(target as *mut _)), msg, WPARAM(0), LPARAM(0));
+            }
         }
     }
 }
 
+unsafe extern "system" fn win_event_proc(
+    _hook: HWINEVENTHOOK,
+    event: u32,
+    hwnd: HWND,
+    id_object: i32,
+    _id_child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    if hwnd.0.is_null() {
+        return;
+    }
+    if event == EVENT_OBJECT_LOCATIONCHANGE && (id_object != 0 || hwnd != unsafe { GetForegroundWindow() }) {
+        return;
+    }
+    if matches!(
+        event,
+        EVENT_SYSTEM_FOREGROUND | EVENT_SYSTEM_MOVESIZEEND | EVENT_OBJECT_LOCATIONCHANGE
+    ) {
+        evaluate_and_notify(hwnd);
+    }
+}
+
 pub struct GameTracker {
-    hook: HWINEVENTHOOK,
+    hooks: Vec<HWINEVENTHOOK>,
 }
 
 impl GameTracker {
     pub fn start(hwnd_raw: isize, notify_msg: u32) -> Option<Self> {
         TARGET_HWND.store(hwnd_raw, Ordering::Relaxed);
         NOTIFY_MSG.store(notify_msg, Ordering::Relaxed);
-        let hook = unsafe {
-            SetWinEventHook(
-                EVENT_SYSTEM_FOREGROUND,
-                EVENT_SYSTEM_FOREGROUND,
-                None,
-                Some(win_event_proc),
-                0,
-                0,
-                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
-            )
-        };
-        if hook.0.is_null() {
-            None
-        } else {
-            Some(Self { hook })
+        let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
+        let mut hooks = Vec::with_capacity(3);
+        unsafe {
+            for (lo, hi) in [
+                (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
+                (EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZEEND),
+                (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE),
+            ] {
+                let h = SetWinEventHook(lo, hi, None, Some(win_event_proc), 0, 0, flags);
+                if !h.0.is_null() {
+                    hooks.push(h);
+                }
+            }
         }
+        if hooks.is_empty() {
+            return None;
+        }
+        let fg = unsafe { GetForegroundWindow() };
+        if !fg.0.is_null() {
+            evaluate_and_notify(fg);
+        }
+        Some(Self { hooks })
+    }
+
+    pub fn current_state(&self) -> ForegroundKind {
+        CURRENT_KIND.lock().map(|g| g.clone()).unwrap_or(ForegroundKind::Normal)
     }
 
     pub fn current_game(&self) -> Option<String> {
-        ACTIVE_GAME.lock().ok().and_then(|g| g.clone())
+        match self.current_state() {
+            ForegroundKind::Game(name) => Some(name),
+            _ => None,
+        }
     }
 }
 
 impl Drop for GameTracker {
     fn drop(&mut self) {
-        if !self.hook.0.is_null() {
-            unsafe {
-                let _ = UnhookWinEvent(self.hook);
+        for h in self.hooks.drain(..) {
+            if !h.0.is_null() {
+                unsafe {
+                    let _ = UnhookWinEvent(h);
+                }
             }
-            self.hook = HWINEVENTHOOK::default();
         }
         TARGET_HWND.store(0, Ordering::Relaxed);
     }

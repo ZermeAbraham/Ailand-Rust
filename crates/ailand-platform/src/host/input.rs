@@ -1,4 +1,5 @@
-//! Pointer hit-testing, cursor shape, mouse wheel, Shelf drag-out, and Expanded action router.
+//! Pointer hit-testing, cursor shape, mouse wheel, Shelf drag-out, Smart Edge Peek wake,
+//! integrated Game Bar mouse input, and Expanded action router.
 
 use std::path::Path;
 use std::sync::atomic::Ordering;
@@ -6,10 +7,11 @@ use std::time::Instant;
 
 use ailand_core::{
     hit_test_expanded_hub, rounded_rect_contains, ExpandedAction, ExpandedHeaderLayout,
-    GameBarTab, HubTab, IslandState, ShelfKind, ShelfLayout, StageMode, CLIPBOARD_VISIBLE_ROWS,
-    SHELF_VISIBLE_TILES,
+    GameBarTab, HubTab, IslandState, RectF, ShelfKind, ShelfLayout, StageMode,
+    CLIPBOARD_VISIBLE_ROWS, SHELF_VISIBLE_TILES,
 };
 use ailand_productivity::ShelfService;
+use ailand_render::{hit_test_gamebar_in_pill, GameBarHit};
 use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
 use windows::Win32::UI::WindowsAndMessaging::{LoadCursorW, SetCursor, IDC_ARROW, IDC_HAND};
 
@@ -35,8 +37,17 @@ impl AppState {
     }
 
     pub(super) fn desired_cursor_is_hand(&self) -> bool {
-        self.model.hovered
-            && (self.model.state != IslandState::Expanded || self.model.hovered_action.is_some())
+        match self.model.state {
+            IslandState::GameBar => self
+                .model
+                .cursor_dip
+                .is_some_and(|(cx, cy)| {
+                    hit_test_gamebar_in_pill(self.model.current_pill().rect, &self.model.gamebar, cx, cy)
+                        .is_some()
+                }),
+            IslandState::Expanded => self.model.hovered && self.model.hovered_action.is_some(),
+            IslandState::Compact | IslandState::Peek | IslandState::Toast => self.model.hovered,
+        }
     }
 
     pub(super) fn apply_cursor(&self) {
@@ -86,10 +97,23 @@ impl AppState {
     }
 
     pub(super) fn on_mouse_wheel(&mut self, delta: i16) {
+        let step_up = delta > 0;
+        if self.model.state == IslandState::GameBar {
+            if self.last_wheel.elapsed().as_millis() >= 65 {
+                self.last_wheel = Instant::now();
+                if self.model.gamebar.active_tab == GameBarTab::Games {
+                    self.model.gamebar.move_focus(if step_up { -1 } else { 1 });
+                } else {
+                    self.model.gamebar.step_tab(if step_up { -1 } else { 1 });
+                }
+                self.sync_anim_timer();
+                let _ = self.render.render(&self.model, false);
+            }
+            return;
+        }
         if self.model.state != IslandState::Expanded {
             return;
         }
-        let step_up = delta > 0;
         let in_header = self.model.cursor_dip.is_some_and(|(cx, cy)| {
             ExpandedHeaderLayout::for_pill(self.model.current_pill().rect)
                 .header_band
@@ -106,11 +130,7 @@ impl AppState {
         }
         match self.model.active_tab {
             HubTab::Clipboard => {
-                let max_scroll = self
-                    .model
-                    .clipboard_items
-                    .len()
-                    .saturating_sub(CLIPBOARD_VISIBLE_ROWS);
+                let max_scroll = self.model.clipboard_items.len().saturating_sub(CLIPBOARD_VISIBLE_ROWS);
                 if step_up {
                     self.model.clipboard_scroll = self.model.clipboard_scroll.saturating_sub(1);
                 } else {
@@ -119,11 +139,7 @@ impl AppState {
                 let _ = self.render.render(&self.model, false);
             }
             HubTab::Shelf => {
-                let max_scroll = self
-                    .model
-                    .shelf_items
-                    .len()
-                    .saturating_sub(SHELF_VISIBLE_TILES);
+                let max_scroll = self.model.shelf_items.len().saturating_sub(SHELF_VISIBLE_TILES);
                 if step_up {
                     self.model.shelf_scroll = self.model.shelf_scroll.saturating_sub(1);
                 } else {
@@ -169,8 +185,37 @@ impl AppState {
         }
 
         let pill = self.model.current_pill();
-        let inside = rounded_rect_contains(pill.rect, pill.radius, px, py);
+        if self.model.state == IslandState::Peek {
+            // Generous invisible edge hit-strip so waking from browser tabs is effortless.
+            let wake_zone = RectF::new(pill.rect.x - 10.0, 0.0, pill.rect.w + 20.0, 14.0);
+            if wake_zone.contains(px, py) {
+                self.model.peek_hover_wake = true;
+                self.model.set_hovered(true);
+                self.transition_to(IslandState::Compact);
+                self.arm_hover_open();
+                self.apply_cursor();
+            }
+            return;
+        }
 
+        if self.model.state == IslandState::GameBar {
+            self.model.cursor_dip = Some((px, py));
+            let hit = hit_test_gamebar_in_pill(pill.rect, &self.model.gamebar, px, py);
+            let new_close = hit == Some(GameBarHit::Close);
+            let new_tab = match hit {
+                Some(GameBarHit::Tab(t)) => Some(t),
+                _ => None,
+            };
+            if new_close != self.model.gamebar.hover_close || new_tab != self.model.gamebar.hover_tab {
+                self.model.gamebar.hover_close = new_close;
+                self.model.gamebar.hover_tab = new_tab;
+                let _ = self.render.render(&self.model, false);
+            }
+            self.apply_cursor();
+            return;
+        }
+
+        let inside = rounded_rect_contains(pill.rect, pill.radius, px, py);
         if inside {
             let prev_hand = self.desired_cursor_is_hand();
             self.model.cursor_dip = Some((px, py));
@@ -201,7 +246,9 @@ impl AppState {
     pub(super) fn on_cursor_exited_pill(&mut self) {
         self.model.set_hovered(false);
         self.cancel_hover_open_timer();
-        if self.model.state == IslandState::Expanded {
+        if self.model.state == IslandState::Expanded
+            || (self.model.state == IslandState::Compact && self.model.peek_hover_wake)
+        {
             self.arm_leave_close();
         }
         self.sync_anim_timer();
@@ -225,11 +272,21 @@ impl AppState {
         let px = px_phys / self.scale;
         let py = py_phys / self.scale;
         let pill = self.model.current_pill();
+        if self.model.state == IslandState::GameBar {
+            if !rounded_rect_contains(pill.rect, pill.radius, px, py) {
+                self.close_gamebar();
+                return;
+            }
+            if let Some(hit) = hit_test_gamebar_in_pill(pill.rect, &self.model.gamebar, px, py) {
+                self.handle_gamebar_hit(hit);
+            }
+            return;
+        }
         if !rounded_rect_contains(pill.rect, pill.radius, px, py) {
             return;
         }
         match self.model.state {
-            IslandState::Compact | IslandState::Orb | IslandState::Toast => {
+            IslandState::Peek | IslandState::Compact | IslandState::Toast => {
                 self.transition_to(IslandState::Expanded);
             }
             IslandState::Expanded => {
@@ -239,9 +296,11 @@ impl AppState {
                     let _ = self.render.render(&self.model, true);
                     self.sync_anim_timer();
                 } else {
-                    self.transition_to(IslandState::Compact);
+                    let back = self.idle_return_state();
+                    self.transition_to(back);
                 }
             }
+            IslandState::GameBar => {}
         }
     }
 

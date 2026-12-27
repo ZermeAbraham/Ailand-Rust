@@ -1,5 +1,6 @@
 //! Thread-safe native SQLite storage crate backed by Windows `winsqlite3.dll`.
 
+mod dpapi;
 mod migrations;
 mod sqlite;
 
@@ -97,6 +98,41 @@ impl Storage {
         ) {
             stmt.bind_text(1, key);
             stmt.bind_text(2, value);
+            stmt.step();
+        };
+    }
+
+    // ── DPAPI-Encrypted Secrets ─────────────────────────────────────────────
+
+    pub fn set_secret(&self, key: &str, plain: &str) -> bool {
+        let Some(enc) = dpapi::dpapi_protect_base64(plain) else {
+            return false;
+        };
+        let storage_key = format!("secret:{key}");
+        self.set_setting(&storage_key, &format!("dpapi:{enc}"));
+        true
+    }
+
+    pub fn get_secret(&self, key: &str) -> Option<String> {
+        let storage_key = format!("secret:{key}");
+        let raw = self.get_setting(&storage_key)?;
+        let enc = raw.strip_prefix("dpapi:")?;
+        dpapi::dpapi_unprotect_base64(enc)
+    }
+
+    pub fn has_secret(&self, key: &str) -> bool {
+        let storage_key = format!("secret:{key}");
+        self.get_setting(&storage_key)
+            .is_some_and(|v| v.starts_with("dpapi:") && v.len() > 6)
+    }
+
+    pub fn delete_secret(&self, key: &str) {
+        let storage_key = format!("secret:{key}");
+        let Ok(conn) = self.conn.lock() else {
+            return;
+        };
+        if let Some(stmt) = conn.prepare("DELETE FROM settings WHERE key = ?1;") {
+            stmt.bind_text(1, &storage_key);
             stmt.step();
         };
     }

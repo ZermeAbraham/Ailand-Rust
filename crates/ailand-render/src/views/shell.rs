@@ -377,7 +377,6 @@ pub(super) fn paint_expanded_header(
 
     for (rect, action, kind) in [
         (header.gamebar_btn, ExpandedAction::OpenGameBar, HeaderIcon::Gamepad),
-        (header.orb_btn, ExpandedAction::EnterOrb, HeaderIcon::Orb),
         (header.settings_btn, ExpandedAction::OpenSettings, HeaderIcon::Gear),
     ] {
         let hov = model.hovered_action == Some(action);
@@ -402,7 +401,7 @@ pub(super) fn paint_expanded_header(
 }
 
 #[derive(Clone, Copy)]
-enum HeaderIcon { Gamepad, Orb, Gear }
+enum HeaderIcon { Gamepad, Gear }
 
 fn paint_header_icon(
     dc: &ID2D1DeviceContext,
@@ -449,26 +448,6 @@ fn paint_header_icon(
                         point: Vector2 { X: cx + 4.4, Y: cy + 0.9 },
                         radiusX: 0.9,
                         radiusY: 0.9,
-                    },
-                    b,
-                );
-            }
-            HeaderIcon::Orb => {
-                dc.DrawEllipse(
-                    &D2D1_ELLIPSE {
-                        point: Vector2 { X: cx, Y: cy },
-                        radiusX: 5.5,
-                        radiusY: 5.5,
-                    },
-                    b,
-                    1.25,
-                    None,
-                );
-                dc.FillEllipse(
-                    &D2D1_ELLIPSE {
-                        point: Vector2 { X: cx, Y: cy },
-                        radiusX: 2.0,
-                        radiusY: 2.0,
                     },
                     b,
                 );

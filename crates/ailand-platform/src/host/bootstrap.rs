@@ -40,6 +40,7 @@ pub struct RunOptions {
     pub demo_toast: bool,
     pub hide_weather: bool,
     pub open_quick_ask: bool,
+    pub demo_screenshot_editor: bool,
 }
 
 impl Default for RunOptions {
@@ -62,6 +63,7 @@ impl Default for RunOptions {
             demo_toast: false,
             hide_weather: false,
             open_quick_ask: false,
+            demo_screenshot_editor: false,
         }
     }
 }
@@ -165,6 +167,9 @@ impl IslandApp {
         }
         if opts.open_gamebar {
             state.open_gamebar(opts.gamebar_tab);
+        }
+        if opts.demo_screenshot_editor {
+            state.open_screenshot_overlay_mode(true);
         }
         if opts.demo_app_launch || opts.demo_app_launch_spin {
             state.ensure_stage_mode(StageMode::FullStage);

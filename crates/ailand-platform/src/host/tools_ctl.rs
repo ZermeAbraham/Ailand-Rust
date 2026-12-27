@@ -22,7 +22,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GWL_EXSTYLE, SW_SHOWNOACTIVATE, WS_EX_NOACTIVATE,
 };
 
-use crate::screenshot_win::{ScreenshotEvent, ScreenshotWindow};
+use crate::screenshot::{PinImageWindow, ScreenshotEvent, ScreenshotWindow};
 
 use super::{AppState, AsyncToast, WM_APP_ASYNC_TOAST, WM_APP_QUICK_ASK, WM_APP_SCREENSHOT};
 
@@ -325,6 +325,10 @@ impl AppState {
     // ── Screenshot + WinRT OCR Overlay ───────────────────────────────────────
 
     pub(super) fn open_screenshot_overlay(&mut self) {
+        self.open_screenshot_overlay_mode(false);
+    }
+
+    pub(super) fn open_screenshot_overlay_mode(&mut self, demo_mode: bool) {
         if self.screenshot_win.is_some() {
             return;
         }
@@ -337,6 +341,7 @@ impl AppState {
             self.dpi,
             self.scale,
             self.backend,
+            demo_mode,
         ) {
             self.screenshot_win = Some(sw);
             self.screenshot_rx = Some(rx);
@@ -380,17 +385,23 @@ impl AppState {
                         self.trigger_toast("Estante", "Captura añadida al Estante", 2.4);
                     }
                 }
-                ScreenshotEvent::CopyPng(png) => {
-                    if let Some(item) = self.shelf.add_png_image(&png, "CapturaTmp") {
-                        self.sync_shelf_items();
-                        self.trigger_toast_kind(
-                            "Captura lista",
-                            "Guardada en Estante para arrastrar",
-                            2.4,
-                            ToastKind::Info,
-                            None,
-                            Some(item.path),
-                        );
+                ScreenshotEvent::CopiedImage => {
+                    self.trigger_toast("Captura copiada", "Imagen lista para pegar con Ctrl+V", 2.4);
+                }
+                ScreenshotEvent::PinImage { width, height, pbgra } => {
+                    let key = 80_000 + self.pin_windows.len() as u64;
+                    if let Ok(pin) = PinImageWindow::open(
+                        self.screen,
+                        self.dpi,
+                        self.scale,
+                        self.backend,
+                        width,
+                        height,
+                        pbgra,
+                        key,
+                    ) {
+                        self.pin_windows.push(pin);
+                        self.trigger_toast("Imagen fijada", "Arrastra · Rueda zoom · Doble clic cierra", 2.6);
                     }
                 }
                 ScreenshotEvent::SavePng { png, path } => {

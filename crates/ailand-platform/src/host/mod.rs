@@ -40,7 +40,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::dnd::DropEvent;
 use crate::monitor::primary_monitor_metrics;
-use crate::screenshot_win::{ScreenshotEvent, ScreenshotWindow};
+use crate::screenshot::{PinImageWindow, ScreenshotEvent, ScreenshotWindow};
 use crate::services::{DownloadMonitor, NotificationService, PowerMonitor};
 use crate::settings_win::{SettingsEvent, SettingsWindow};
 use crate::telemetry::{local_time_hhmm, sample_memory};
@@ -125,6 +125,7 @@ pub(super) struct AppState {
     pub(super) quick_ask_was_active: bool,
     pub(super) screenshot_win: Option<ScreenshotWindow>,
     pub(super) screenshot_rx: Option<Receiver<ScreenshotEvent>>,
+    pub(super) pin_windows: Vec<PinImageWindow>,
     pub(super) zip_cancel: Arc<AtomicBool>,
     pub(super) async_rx: Receiver<AsyncToast>,
     pub(super) async_tx: mpsc::Sender<AsyncToast>,
@@ -241,6 +242,7 @@ impl AppState {
             quick_ask_was_active: false,
             screenshot_win: None,
             screenshot_rx: None,
+            pin_windows: Vec::new(),
             zip_cancel: Arc::new(AtomicBool::new(false)),
             async_rx,
             async_tx,

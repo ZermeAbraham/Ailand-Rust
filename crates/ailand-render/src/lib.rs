@@ -3,7 +3,7 @@
 mod backdrop;
 mod compositor;
 mod d2d;
-mod screenshot_painter;
+mod screenshot;
 mod settings;
 mod views;
 
@@ -17,8 +17,8 @@ use windows::Win32::Foundation::HWND;
 use crate::compositor::CompositionHost;
 pub use crate::d2d::RenderBackend;
 use crate::d2d::D2dContext;
-pub use crate::screenshot_painter::{
-    hit_test_screenshot_toolbar, ScreenshotViewState, ShotAction, ShotAnnotation, ShotTool,
+pub use crate::screenshot::{
+    hit_test_screenshot_toolbar, ScreenshotViewState, ShotAction,
 };
 pub use crate::settings::{
     hit_test_settings, settings_close_rect, settings_min_rect, SettingsAction, SettingsTextField,
@@ -135,7 +135,20 @@ impl RenderEngine {
             0.0,
             self.dpi_scale,
         )?;
-        screenshot_painter::paint_screenshot_frame(&mut self.d2d, st)?;
+        screenshot::paint_screenshot_frame(&mut self.d2d, st)?;
         self.d2d.present(vsync)
+    }
+
+    pub fn render_pin_image(
+        &mut self,
+        img: Option<&MediaArtwork>,
+        w_dip: f32,
+        h_dip: f32,
+    ) -> Result<()> {
+        self.d2d.sync_artwork(img);
+        self.host.set_backdrop_theme(false, 0.0, 1.0)?;
+        self.host.update_clip(RectF::new(0.0, 0.0, w_dip, h_dip), 0.0, self.dpi_scale)?;
+        screenshot::paint_pin_frame(&mut self.d2d, w_dip, h_dip)?;
+        self.d2d.present(false)
     }
 }

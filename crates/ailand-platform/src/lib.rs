@@ -3,7 +3,7 @@
 mod dnd;
 mod host;
 mod monitor;
-mod screenshot_win;
+mod screenshot;
 mod services;
 mod settings_win;
 mod telemetry;

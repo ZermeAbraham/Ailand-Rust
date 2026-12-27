@@ -223,6 +223,9 @@ unsafe extern "system" fn wnd_proc(
                 if let Some(sc) = app.screenshot_win.take() {
                     sc.close();
                 }
+                for pin in app.pin_windows.drain(..) {
+                    pin.close();
+                }
                 if let Some(sw) = app.settings_win.take() {
                     sw.close();
                 }

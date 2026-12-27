@@ -10,6 +10,7 @@ pub mod media;
 pub mod motion;
 pub mod otp;
 pub mod productivity;
+pub mod screenshot;
 pub mod settings;
 pub mod state;
 pub mod theme;
@@ -63,6 +64,10 @@ pub use productivity::{
     shelf_badge_label, weekday_from_ymd, wmo_to_icon, wmo_to_spanish, ClipboardFilter,
     ClipboardItem, ClipboardItemKind, ShelfItem, ShelfKind, TempUnit, WeatherCity, WeatherDay,
     WeatherHour, WeatherIcon, WeatherSnapshot, CLIPBOARD_VISIBLE_ROWS, SHELF_VISIBLE_TILES,
+};
+pub use screenshot::{
+    bake_commands_into_pbgra, ShotCmd, ShotEditorModel, ShotTool, SHOT_COLORS, SHOT_MAX_UNDO,
+    SHOT_STROKES,
 };
 pub use settings::{AppSettings, SettingsSection};
 pub use state::{IslandModel, IslandState, QuickAskHit, QuickAskModel, ToastData, ToastKind};

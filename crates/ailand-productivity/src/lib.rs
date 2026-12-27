@@ -1,8 +1,12 @@
-//! Native productivity services crate (Clipboard, Floating Shelf, Lazy Weather).
+//! Native productivity services crate (Clipboard, Floating Shelf, Lazy Weather,
+//! Streaming ZIP, Local Search, Gemini SSE, GitHub Auto-Updater).
 
 pub mod clipboard;
+pub mod gemini;
 pub mod http;
+pub mod local_search;
 pub mod shelf;
+pub mod updater;
 pub mod weather;
 pub mod zip_writer;
 
@@ -10,6 +14,12 @@ pub use clipboard::{
     decode_dib_to_bgra, dib_to_png_bytes, encode_bgra_to_png, is_clipboard_excluded_from_monitor,
     ClipboardService, ShelfPasteData,
 };
+pub use gemini::{spawn_gemini_sse, GeminiStreamEvent};
+pub use local_search::{search_local_shortcuts, LocalSearchHit};
 pub use shelf::ShelfService;
+pub use updater::{
+    check_github_release, download_and_verify_update, is_allowed_update_url, is_newer_version,
+    UpdateInfo, APP_VERSION,
+};
 pub use weather::WeatherService;
-pub use zip_writer::compress_paths_to_zip;
+pub use zip_writer::{compress_paths_to_zip, is_drive_root, MAX_ZIP_FILES, MAX_ZIP_TOTAL_BYTES};

@@ -75,12 +75,8 @@ impl AppState {
             HotkeyAction::Profile3 => self.apply_profile_slot(2),
             HotkeyAction::Profile4 => self.apply_profile_slot(3),
             HotkeyAction::Profile5 => self.apply_profile_slot(4),
-            HotkeyAction::QuickAsk => {
-                self.trigger_toast("Quick Ask", "Disponible en Fase D", 2.0);
-            }
-            HotkeyAction::Screenshot => {
-                self.trigger_toast("Captura + OCR", "Disponible en Fase D", 2.0);
-            }
+            HotkeyAction::QuickAsk => self.open_quick_ask(""),
+            HotkeyAction::Screenshot => self.open_screenshot_overlay(),
             HotkeyAction::PasteOtp => self.paste_last_otp(),
         }
     }

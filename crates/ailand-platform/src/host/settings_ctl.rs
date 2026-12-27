@@ -325,6 +325,11 @@ impl AppState {
                 self.register_hotkeys();
                 status = "Atajos restaurados a valores predeterminados".into();
             }
+            SettingsAction::CheckUpdates => {
+                persist = false;
+                self.spawn_check_updates();
+                status = "Buscando actualizaciones en GitHub Releases…".into();
+            }
             SettingsAction::Close
             | SettingsAction::Minimize
             | SettingsAction::SelectSection(_)

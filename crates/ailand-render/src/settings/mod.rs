@@ -82,6 +82,8 @@ pub enum SettingsAction {
     ClearHotkey(HotkeyAction),
     SetHotkey(HotkeyAction, HotkeyBinding),
     ResetHotkeys,
+    // System
+    CheckUpdates,
 }
 
 #[inline]
@@ -300,7 +302,12 @@ pub fn hit_test_settings(
                 }
             }
         }
-        SettingsSection::System => {}
+        SettingsSection::System => {
+            let upd_btn = RectF::new(24.0, SETTINGS_WIN_H - 78.0, 174.0, 26.0);
+            if upd_btn.contains(px, py) {
+                return Some(SettingsAction::CheckUpdates);
+            }
+        }
     }
     None
 }

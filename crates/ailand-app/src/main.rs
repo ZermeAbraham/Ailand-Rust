@@ -123,6 +123,7 @@ fn main() {
     let demo_app_launch_spin = args.iter().any(|a| a == "--demo-app-launch-spin");
     let demo_toast = args.iter().any(|a| a == "--demo-toast");
     let hide_weather = args.iter().any(|a| a == "--hide-weather");
+    let open_quick_ask = args.iter().any(|a| a == "--open-quick-ask");
 
     if args.iter().any(|a| a == "--probe-gamepad") {
         let report_path = parse_report_path(&args);
@@ -172,6 +173,7 @@ fn main() {
         demo_app_launch_spin,
         demo_toast,
         hide_weather,
+        open_quick_ask,
     };
     if let Err(err) = IslandApp::run(opts) {
         eprintln!("Ailand Native failed to start: {err}");

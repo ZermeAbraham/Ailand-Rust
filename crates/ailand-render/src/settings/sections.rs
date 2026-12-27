@@ -246,12 +246,16 @@ pub(super) fn paint_active_section(
         }
         SettingsSection::System => {
             let items = [
+                ("Versión", format!("v{}", env!("CARGO_PKG_VERSION"))),
                 ("RAM Privada actual", format!("{:.2} MB", st.private_mb)),
                 ("Working Set", format!("{:.2} MB", st.ws_mb)),
                 ("Motor gráfico", String::from("D3D11 WARP + DWM HostBackdrop")),
                 ("Mando detectado", st.gamepad_summary.to_string()),
-                ("Atajo Game Bar", st.settings.hotkeys.get(HotkeyAction::GameBar).format_label()),
-                ("Atajo Replegar borde", st.settings.hotkeys.get(HotkeyAction::TogglePeek).format_label()),
+                ("Atajo Quick Ask / Captura", format!(
+                    "{}  ·  {}",
+                    st.settings.hotkeys.get(HotkeyAction::QuickAsk).format_label(),
+                    st.settings.hotkeys.get(HotkeyAction::Screenshot).format_label(),
+                )),
             ];
             for (i, (k, v)) in items.iter().enumerate() {
                 let r = row_rect(i);
@@ -259,6 +263,9 @@ pub(super) fn paint_active_section(
                 text(dc, scratch, brush, sec, v, &f.chip, RectF::new(r.x + 240.0, r.y, r.w - 240.0, r.h), DWRITE_TEXT_ALIGNMENT_TRAILING);
                 draw_sep(dc, brush, r.x, r.bottom(), r.w);
             }
+            let upd_btn = RectF::new(24.0, ailand_core::SETTINGS_WIN_H - 78.0, 174.0, 26.0);
+            unsafe { dc.FillRoundedRectangle(&rr(upd_btn, 9.0), col(brush, accent.with_alpha(0.30))); }
+            text(dc, scratch, brush, prim, "Buscar actualizaciones", &f.tiny, upd_btn, DWRITE_TEXT_ALIGNMENT_CENTER);
         }
     }
 }

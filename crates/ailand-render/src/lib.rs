@@ -3,16 +3,28 @@
 mod backdrop;
 mod compositor;
 mod d2d;
+mod quick_ask_painter;
+mod screenshot_painter;
 mod settings;
 mod views;
 
-use ailand_core::{theme_spec, IslandModel, RectF, ThemeId, SETTINGS_WIN_H, SETTINGS_WIN_RADIUS, SETTINGS_WIN_W};
+use ailand_core::{
+    theme_spec, IslandModel, MediaArtwork, RectF, ThemeId, SETTINGS_WIN_H, SETTINGS_WIN_RADIUS,
+    SETTINGS_WIN_W,
+};
 use windows::core::Result;
 use windows::Win32::Foundation::HWND;
 
 use crate::compositor::CompositionHost;
 pub use crate::d2d::RenderBackend;
 use crate::d2d::D2dContext;
+pub use crate::quick_ask_painter::{
+    hit_test_quick_ask, QuickAskAction, QuickAskHitItem, QuickAskViewState, QUICK_ASK_H,
+    QUICK_ASK_RADIUS, QUICK_ASK_W,
+};
+pub use crate::screenshot_painter::{
+    hit_test_screenshot_toolbar, ScreenshotViewState, ShotAction, ShotAnnotation, ShotTool,
+};
 pub use crate::settings::{
     hit_test_settings, settings_close_rect, settings_min_rect, SettingsAction, SettingsViewState,
     HOTKEY_VISIBLE_ROWS,
@@ -109,6 +121,39 @@ impl RenderEngine {
             self.dpi_scale,
         )?;
         settings::paint_settings_frame(&mut self.d2d, st)?;
+        self.d2d.present(vsync)
+    }
+
+    pub fn render_quick_ask(&mut self, st: &QuickAskViewState<'_>, vsync: bool) -> Result<()> {
+        let spec = theme_spec(st.theme);
+        self.host.set_backdrop_theme(
+            st.theme.uses_backdrop_blur(),
+            spec.blur_sigma,
+            spec.blur_saturation,
+        )?;
+        self.host.update_clip(
+            RectF::new(0.0, 0.0, QUICK_ASK_W, QUICK_ASK_H),
+            QUICK_ASK_RADIUS,
+            self.dpi_scale,
+        )?;
+        quick_ask_painter::paint_quick_ask_frame(&mut self.d2d, st)?;
+        self.d2d.present(vsync)
+    }
+
+    pub fn render_screenshot(
+        &mut self,
+        bg: Option<&MediaArtwork>,
+        st: &ScreenshotViewState<'_>,
+        vsync: bool,
+    ) -> Result<()> {
+        self.d2d.sync_artwork(bg);
+        self.host.set_backdrop_theme(false, 0.0, 1.0)?;
+        self.host.update_clip(
+            RectF::new(0.0, 0.0, st.width_dip, st.height_dip),
+            0.0,
+            self.dpi_scale,
+        )?;
+        screenshot_painter::paint_screenshot_frame(&mut self.d2d, st)?;
         self.d2d.present(vsync)
     }
 }

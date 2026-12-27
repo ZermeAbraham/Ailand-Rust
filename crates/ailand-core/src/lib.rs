@@ -1,6 +1,7 @@
 //! Pure Rust core for Ailand Native: themes, media, productivity, gaming, settings, physics, and layout.
 
 pub mod app_launch;
+pub mod converter;
 pub mod gaming;
 pub mod hotkeys;
 pub mod json;
@@ -18,6 +19,7 @@ pub use app_launch::{
     APP_LAUNCH_FULL_RADIUS, APP_LAUNCH_FULL_W, APP_LAUNCH_PULSE_H, APP_LAUNCH_PULSE_RADIUS,
     APP_LAUNCH_PULSE_W,
 };
+pub use converter::{evaluate_quick_query, QuickCalcResult};
 
 pub use gaming::{
     extract_otp_code, parse_profiles_json, serialize_profiles_json, DisplayAudioProfile,

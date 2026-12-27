@@ -2,11 +2,13 @@
 
 pub mod downloads;
 pub mod notifications;
+pub mod ocr;
 pub mod power;
 pub mod raw_input;
 
 pub use downloads::DownloadMonitor;
 pub use notifications::{NotificationEvent, NotificationService};
+pub use ocr::recognize_pbgra_ocr;
 pub use power::{PowerAlert, PowerMonitor};
 pub use raw_input::{
     raw_input_is_consumer_home, register_device_notifications, register_gamepad_raw_input,

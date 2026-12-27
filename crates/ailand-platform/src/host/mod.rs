@@ -11,6 +11,7 @@ mod services_ctl;
 mod settings_ctl;
 mod smoke;
 mod timers;
+mod tools_ctl;
 
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{self, Receiver};
@@ -47,6 +48,8 @@ use crate::services::{
     register_device_notifications, unregister_device_notifications, DownloadMonitor,
     NotificationService, PowerMonitor,
 };
+use crate::quick_ask_win::{QuickAskEvent, QuickAskWindow};
+use crate::screenshot_win::{ScreenshotEvent, ScreenshotWindow};
 use crate::settings_win::{SettingsEvent, SettingsWindow};
 use crate::telemetry::{local_time_hhmm, sample_memory};
 use crate::tray::{show_context_menu, TrayIcon, CMD_TOGGLE_EXPAND, WM_APP_TRAY};
@@ -60,6 +63,8 @@ pub(super) const WM_APP_ASYNC_TOAST: u32 = WM_APP + 8;
 pub(super) const WM_APP_LAUNCH: u32 = WM_APP + 9;
 pub(super) const WM_APP_NOTIFICATION: u32 = WM_APP + 10;
 pub(super) const WM_APP_DOWNLOAD: u32 = WM_APP + 11;
+pub(super) const WM_APP_QUICK_ASK: u32 = WM_APP + 12;
+pub(super) const WM_APP_SCREENSHOT: u32 = WM_APP + 13;
 pub(super) const WM_INPUT_MSG: u32 = 0x00FF;
 pub(super) const WM_POWERBROADCAST_MSG: u32 = 0x0218;
 pub(super) const PBT_APMPOWERSTATUSCHANGE: usize = 0x000A;
@@ -124,9 +129,14 @@ pub(super) struct AppState {
     pub(super) last_media_tick: Instant,
     pub(super) last_wheel: Instant,
     pub(super) x_offset_dip: f32,
-    // Lazy Settings window (0 MB when closed)
+    // Lazy Settings, Quick Ask & Screenshot windows (0 MB when closed)
     pub(super) settings_win: Option<SettingsWindow>,
     pub(super) settings_rx: Option<Receiver<SettingsEvent>>,
+    pub(super) quick_ask_win: Option<QuickAskWindow>,
+    pub(super) quick_ask_rx: Option<Receiver<QuickAskEvent>>,
+    pub(super) screenshot_win: Option<ScreenshotWindow>,
+    pub(super) screenshot_rx: Option<Receiver<ScreenshotEvent>>,
+    pub(super) zip_cancel: Arc<AtomicBool>,
     pub(super) async_rx: Receiver<AsyncToast>,
     pub(super) async_tx: mpsc::Sender<AsyncToast>,
     pub(super) game_tracker: Option<GameTracker>,
@@ -234,6 +244,11 @@ impl AppState {
             x_offset_dip: 0.0,
             settings_win: None,
             settings_rx: None,
+            quick_ask_win: None,
+            quick_ask_rx: None,
+            screenshot_win: None,
+            screenshot_rx: None,
+            zip_cancel: Arc::new(AtomicBool::new(false)),
             async_rx,
             async_tx,
             game_tracker: None,
@@ -515,6 +530,8 @@ unsafe extern "system" fn wnd_proc(
             WM_APP_LAUNCH => { app.on_app_launch_events(); return LRESULT(0); }
             WM_APP_NOTIFICATION => { app.on_notification_events(); return LRESULT(0); }
             WM_APP_DOWNLOAD => { app.on_download_events(); return LRESULT(0); }
+            WM_APP_QUICK_ASK => { app.on_quick_ask_events(); return LRESULT(0); }
+            WM_APP_SCREENSHOT => { app.on_screenshot_events(); return LRESULT(0); }
             WM_INPUT_MSG => { app.on_raw_input(lparam); return LRESULT(0); }
             WM_POWERBROADCAST_MSG => {
                 if wparam.0 == PBT_APMPOWERSTATUSCHANGE {
@@ -590,6 +607,13 @@ unsafe extern "system" fn wnd_proc(
             }
             WM_DESTROY => {
                 app.kill_all_timers();
+                app.zip_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                if let Some(qa) = app.quick_ask_win.take() {
+                    qa.close();
+                }
+                if let Some(sc) = app.screenshot_win.take() {
+                    sc.close();
+                }
                 if let Some(sw) = app.settings_win.take() {
                     sw.close();
                 }
@@ -633,6 +657,7 @@ pub struct RunOptions {
     pub demo_app_launch_spin: bool,
     pub demo_toast: bool,
     pub hide_weather: bool,
+    pub open_quick_ask: bool,
 }
 
 impl Default for RunOptions {
@@ -653,6 +678,7 @@ impl Default for RunOptions {
             demo_app_launch_spin: false,
             demo_toast: false,
             hide_weather: false,
+            open_quick_ask: false,
         }
     }
 }
@@ -744,6 +770,9 @@ impl IslandApp {
         }
         if opts.open_settings {
             state.open_settings_window();
+        }
+        if opts.open_quick_ask {
+            state.open_quick_ask("100 usd a mxn");
         }
         if opts.open_gamebar {
             state.open_gamebar(opts.gamebar_tab);

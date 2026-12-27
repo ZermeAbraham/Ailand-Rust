@@ -1,31 +1,145 @@
-//! Zero-dependency ZIP archive creator for the Shelf (`tar.exe -a` DEFLATE on Win11,
-//! with pure-Rust CRC-32 STORE ZIP fallback).
+//! Zero-dependency streaming ZIP archive creator for the Shelf with strict safety limits:
+//! blocks drive roots (`C:\`, `H:\`), skips symlinks, caps file count/total size,
+//! supports cancellation, and streams in 64 KB chunks (constant <1 MB RAM).
 
 use std::collections::HashSet;
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+pub const MAX_ZIP_FILES: usize = 1_500;
+pub const MAX_ZIP_TOTAL_BYTES: u64 = 256 * 1024 * 1024; // 256 MiB
+const STREAM_BUF_BYTES: usize = 64 * 1024;
 
-/// Compresses files and directories into `out_zip`. Returns number of entries archived.
-pub fn compress_paths_to_zip(paths: &[PathBuf], out_zip: &Path) -> Result<usize, String> {
+/// Returns true for filesystem roots like `C:\`, `H:\`, or `\\server\share\`.
+pub fn is_drive_root(path: &Path) -> bool {
+    path.parent().is_none() || path.file_name().is_none()
+}
+
+fn check_limits_and_collect(
+    paths: &[&Path],
+    cancel: &AtomicBool,
+) -> Result<(Vec<(String, PathBuf)>, u64), String> {
+    let mut entries = Vec::new();
+    let mut used = HashSet::new();
+    let mut total_bytes = 0u64;
+
+    for p in paths {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Compresión cancelada".into());
+        }
+        if is_drive_root(p) {
+            return Err("No se permite comprimir la raíz de un disco completo".into());
+        }
+        collect_entries(p, "", &mut entries, &mut used, &mut total_bytes, cancel)?;
+    }
+    if entries.is_empty() {
+        return Err("No hay archivos válidos para comprimir".into());
+    }
+    Ok((entries, total_bytes))
+}
+
+fn collect_entries(
+    base: &Path,
+    rel_prefix: &str,
+    out: &mut Vec<(String, PathBuf)>,
+    used: &mut HashSet<String>,
+    total_bytes: &mut u64,
+    cancel: &AtomicBool,
+) -> Result<(), String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Compresión cancelada".into());
+    }
+    let meta = match fs::symlink_metadata(base) {
+        Ok(m) => m,
+        Err(_) => return Ok(()),
+    };
+    if meta.file_type().is_symlink() {
+        return Ok(());
+    }
+    if meta.is_file() {
+        if out.len() >= MAX_ZIP_FILES {
+            return Err(format!("Límite excedido: máximo {MAX_ZIP_FILES} archivos"));
+        }
+        *total_bytes = total_bytes.saturating_add(meta.len());
+        if *total_bytes > MAX_ZIP_TOTAL_BYTES {
+            return Err(format!(
+                "Límite excedido: máximo {} MB por ZIP",
+                MAX_ZIP_TOTAL_BYTES / (1024 * 1024)
+            ));
+        }
+        let raw_name = if rel_prefix.is_empty() {
+            base.file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "file".into())
+        } else {
+            rel_prefix.to_string()
+        };
+        let unique = uniquify_name(raw_name, used);
+        out.push((unique, base.to_path_buf()));
+    } else if meta.is_dir() {
+        let dir_name = if rel_prefix.is_empty() {
+            base.file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "folder".into())
+        } else {
+            rel_prefix.to_string()
+        };
+        if let Ok(rd) = fs::read_dir(base) {
+            for ent in rd.flatten() {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err("Compresión cancelada".into());
+                }
+                let name = ent.file_name().to_string_lossy().into_owned();
+                let next_rel = format!("{dir_name}/{name}");
+                collect_entries(&ent.path(), &next_rel, out, used, total_bytes, cancel)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Compresses files and directories into `out_zip` safely with pre-scan limits and 64 KB streaming.
+pub fn compress_paths_to_zip(
+    paths: &[PathBuf],
+    out_zip: &Path,
+    cancel: &AtomicBool,
+) -> Result<usize, String> {
     let valid: Vec<&Path> = paths.iter().map(PathBuf::as_path).filter(|p| p.exists()).collect();
     if valid.is_empty() {
         return Err("No hay archivos válidos para comprimir".into());
     }
+    for p in &valid {
+        if is_drive_root(p) {
+            return Err("No se permite comprimir la raíz de un disco completo".into());
+        }
+    }
+    let (entries, _total) = check_limits_and_collect(&valid, cancel)?;
     if let Some(parent) = out_zip.parent() {
         let _ = fs::create_dir_all(parent);
     }
 
-    // Fast path: Windows 11 native bsdtar produces real DEFLATE ZIPs with zero external crates.
-    if try_native_tar_zip(&valid, out_zip) {
-        return Ok(valid.len());
+    // Fast path: Windows 11 native bsdtar produces real DEFLATE ZIPs (only after passing limits).
+    if !cancel.load(Ordering::Relaxed) && try_native_tar_zip(&valid, out_zip) {
+        if cancel.load(Ordering::Relaxed) {
+            let _ = fs::remove_file(out_zip);
+            return Err("Compresión cancelada".into());
+        }
+        return Ok(entries.len());
     }
     let _ = fs::remove_file(out_zip);
-    write_store_zip_fallback(&valid, out_zip)
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Compresión cancelada".into());
+    }
+    let res = write_store_zip_streaming(&entries, out_zip, cancel);
+    if res.is_err() {
+        let _ = fs::remove_file(out_zip);
+    }
+    res
 }
 
 fn try_native_tar_zip(paths: &[&Path], out_zip: &Path) -> bool {
@@ -46,8 +160,7 @@ fn try_native_tar_zip(paths: &[&Path], out_zip: &Path) -> bool {
         .is_ok_and(|st| st.success() && out_zip.metadata().is_ok_and(|m| m.len() >= 22))
 }
 
-fn crc32(data: &[u8]) -> u32 {
-    let mut crc = !0u32;
+fn crc32_update(mut crc: u32, data: &[u8]) -> u32 {
     for &b in data {
         crc ^= b as u32;
         for _ in 0..8 {
@@ -55,41 +168,7 @@ fn crc32(data: &[u8]) -> u32 {
             crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
         }
     }
-    !crc
-}
-
-fn collect_entries(
-    base: &Path,
-    rel_prefix: &str,
-    out: &mut Vec<(String, PathBuf)>,
-    used: &mut HashSet<String>,
-) {
-    if base.is_file() {
-        let raw_name = if rel_prefix.is_empty() {
-            base.file_name()
-                .map(|s| s.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "file".into())
-        } else {
-            rel_prefix.to_string()
-        };
-        let unique = uniquify_name(raw_name, used);
-        out.push((unique, base.to_path_buf()));
-    } else if base.is_dir() {
-        let dir_name = if rel_prefix.is_empty() {
-            base.file_name()
-                .map(|s| s.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "folder".into())
-        } else {
-            rel_prefix.to_string()
-        };
-        if let Ok(rd) = fs::read_dir(base) {
-            for ent in rd.flatten() {
-                let name = ent.file_name().to_string_lossy().into_owned();
-                let next_rel = format!("{dir_name}/{name}");
-                collect_entries(&ent.path(), &next_rel, out, used);
-            }
-        }
-    }
+    crc
 }
 
 fn uniquify_name(name: String, used: &mut HashSet<String>) -> String {
@@ -119,42 +198,66 @@ fn uniquify_name(name: String, used: &mut HashSet<String>) -> String {
     norm
 }
 
-fn write_store_zip_fallback(paths: &[&Path], out_zip: &Path) -> Result<usize, String> {
-    let mut entries = Vec::new();
-    let mut used = HashSet::new();
-    for p in paths {
-        collect_entries(p, "", &mut entries, &mut used);
-    }
-    if entries.is_empty() {
-        return Err("Las carpetas seleccionadas están vacías".into());
-    }
+/// Streams each entry in 64 KB chunks (constant <1 MB RAM) and patches local header CRC/size via Seek.
+fn write_store_zip_streaming(
+    entries: &[(String, PathBuf)],
+    out_zip: &Path,
+    cancel: &AtomicBool,
+) -> Result<usize, String> {
     let mut file = File::create(out_zip).map_err(|e| e.to_string())?;
     let mut central = Vec::new();
     let mut offset = 0u32;
+    let mut buf = vec![0u8; STREAM_BUF_BYTES];
 
-    for (arc_name, disk_path) in &entries {
-        let data = fs::read(disk_path).map_err(|e| e.to_string())?;
-        let crc = crc32(&data);
-        let size = data.len() as u32;
+    for (arc_name, disk_path) in entries {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Compresión cancelada".into());
+        }
         let name_b = arc_name.as_bytes();
         let name_len = name_b.len() as u16;
+        let local_header_pos = offset as u64;
 
-        // Local file header (UTF-8 flag 0x0800, STORE method 0)
+        // Placeholder local file header (CRC & sizes patched after streaming)
         file.write_all(&0x0403_4B50u32.to_le_bytes()).map_err(|e| e.to_string())?;
         file.write_all(&20u16.to_le_bytes()).map_err(|e| e.to_string())?;
-        file.write_all(&0x0800u16.to_le_bytes()).map_err(|e| e.to_string())?;
+        file.write_all(&0x0800u16.to_le_bytes()).map_err(|e| e.to_string())?; // UTF-8
+        file.write_all(&0u16.to_le_bytes()).map_err(|e| e.to_string())?; // STORE
         file.write_all(&0u16.to_le_bytes()).map_err(|e| e.to_string())?;
         file.write_all(&0u16.to_le_bytes()).map_err(|e| e.to_string())?;
-        file.write_all(&0u16.to_le_bytes()).map_err(|e| e.to_string())?;
-        file.write_all(&crc.to_le_bytes()).map_err(|e| e.to_string())?;
-        file.write_all(&size.to_le_bytes()).map_err(|e| e.to_string())?;
-        file.write_all(&size.to_le_bytes()).map_err(|e| e.to_string())?;
+        file.write_all(&0u32.to_le_bytes()).map_err(|e| e.to_string())?; // CRC placeholder
+        file.write_all(&0u32.to_le_bytes()).map_err(|e| e.to_string())?; // csize placeholder
+        file.write_all(&0u32.to_le_bytes()).map_err(|e| e.to_string())?; // usize placeholder
         file.write_all(&name_len.to_le_bytes()).map_err(|e| e.to_string())?;
         file.write_all(&0u16.to_le_bytes()).map_err(|e| e.to_string())?;
         file.write_all(name_b).map_err(|e| e.to_string())?;
-        file.write_all(&data).map_err(|e| e.to_string())?;
 
-        // Central directory entry
+        let src = File::open(disk_path).map_err(|e| e.to_string())?;
+        let mut reader = BufReader::with_capacity(STREAM_BUF_BYTES, src);
+        let mut crc_acc = !0u32;
+        let mut written = 0u64;
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                return Err("Compresión cancelada".into());
+            }
+            let n = reader.read(&mut buf).map_err(|e| e.to_string())?;
+            if n == 0 {
+                break;
+            }
+            crc_acc = crc32_update(crc_acc, &buf[..n]);
+            file.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+            written = written.saturating_add(n as u64);
+        }
+        let crc = !crc_acc;
+        let size = written as u32;
+        let data_end_pos = file.stream_position().map_err(|e| e.to_string())?;
+
+        // Patch CRC, compressed size, uncompressed size at offset +14
+        file.seek(SeekFrom::Start(local_header_pos + 14)).map_err(|e| e.to_string())?;
+        file.write_all(&crc.to_le_bytes()).map_err(|e| e.to_string())?;
+        file.write_all(&size.to_le_bytes()).map_err(|e| e.to_string())?;
+        file.write_all(&size.to_le_bytes()).map_err(|e| e.to_string())?;
+        file.seek(SeekFrom::Start(data_end_pos)).map_err(|e| e.to_string())?;
+
         central.extend_from_slice(&0x0201_4B50u32.to_le_bytes());
         central.extend_from_slice(&20u16.to_le_bytes());
         central.extend_from_slice(&20u16.to_le_bytes());
@@ -174,10 +277,7 @@ fn write_store_zip_fallback(paths: &[&Path], out_zip: &Path) -> Result<usize, St
         central.extend_from_slice(&offset.to_le_bytes());
         central.extend_from_slice(name_b);
 
-        offset = offset
-            .saturating_add(30)
-            .saturating_add(name_len as u32)
-            .saturating_add(size);
+        offset = data_end_pos as u32;
     }
 
     let cd_size = central.len() as u32;
@@ -200,29 +300,36 @@ mod tests {
     use super::*;
 
     #[test]
-    fn creates_valid_zip_with_file_and_folder() {
-        let root = std::env::temp_dir().join(format!("ailand_zip_test_{}", std::process::id()));
+    fn rejects_drive_roots_and_streams_valid_zip() {
+        assert!(is_drive_root(Path::new(r"H:\")));
+        assert!(is_drive_root(Path::new(r"C:\")));
+        assert!(!is_drive_root(Path::new(r"H:\folder")));
+
+        let cancel = AtomicBool::new(false);
+        let err = compress_paths_to_zip(
+            &[PathBuf::from(r"C:\")],
+            Path::new("unused.zip"),
+            &cancel,
+        );
+        assert!(err.is_err());
+
+        let root = std::env::temp_dir().join(format!("ailand_zip_safe_{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let sub = root.join("sub");
         fs::create_dir_all(&sub).unwrap();
         let f1 = root.join("a.txt");
-        let f2 = sub.join("b.txt");
+        let f2 = sub.join("big.bin");
         fs::write(&f1, b"hola mundo").unwrap();
-        fs::write(&f2, b"contenido").unwrap();
-
-        let out_zip = root.join("out.zip");
-        let count = compress_paths_to_zip(&[f1, sub], &out_zip).expect("zip ok");
-        assert!(count >= 2);
-        let bytes = fs::read(&out_zip).unwrap();
-        assert_eq!(&bytes[..4], &[0x50, 0x4B, 0x03, 0x04]);
-        assert!(bytes.windows(4).any(|w| w == [0x50, 0x4B, 0x05, 0x06]));
+        fs::write(&f2, vec![42u8; 100_000]).unwrap(); // > 64 KB chunk!
 
         let out_fb = root.join("fb.zip");
-        let fb_paths = [root.join("a.txt")];
-        let refs: Vec<&Path> = fb_paths.iter().map(PathBuf::as_path).collect();
-        assert_eq!(write_store_zip_fallback(&refs, &out_fb).unwrap(), 1);
-        let fb_bytes = fs::read(&out_fb).unwrap();
-        assert_eq!(&fb_bytes[..4], &[0x50, 0x4B, 0x03, 0x04]);
+        let (entries, _) = check_limits_and_collect(&[f1.as_path(), sub.as_path()], &cancel).unwrap();
+        assert_eq!(write_store_zip_streaming(&entries, &out_fb, &cancel).unwrap(), 2);
+        let bytes = fs::read(&out_fb).unwrap();
+        assert_eq!(&bytes[..4], &[0x50, 0x4B, 0x03, 0x04]);
+        assert!(bytes.windows(4).any(|w| w == [0x50, 0x4B, 0x05, 0x06]));
+        // Patched CRC & size in local header must be non-zero
+        assert_ne!(&bytes[18..22], &[0, 0, 0, 0]);
         let _ = fs::remove_dir_all(&root);
     }
 }

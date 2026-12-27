@@ -344,14 +344,16 @@ impl AppState {
                 if paths.is_empty() {
                     self.trigger_toast("Estante", "Añade archivos primero para crear un ZIP", 2.0);
                 } else if let Some(out_zip) = self.shelf.next_zip_output_path(&local_time_hhmm().0) {
+                    self.zip_cancel.store(false, std::sync::atomic::Ordering::Relaxed);
+                    let cancel = Arc::clone(&self.zip_cancel);
                     let tx = self.async_tx.clone();
                     let hwnd_raw = self.hwnd.0 as isize;
-                    self.trigger_toast("Estante", "Comprimiendo elementos en ZIP…", 2.0);
+                    self.trigger_toast("Estante", "Comprimiendo (máx 256 MB / 1500 archivos)…", 2.0);
                     let _ = std::thread::Builder::new()
                         .name("ailand-shelf-zip".into())
                         .stack_size(256 * 1024)
                         .spawn(move || {
-                            let res = compress_paths_to_zip(&paths, &out_zip);
+                            let res = compress_paths_to_zip(&paths, &out_zip, &cancel);
                             let msg = match res {
                                 Ok(n) => AsyncToast::ShelfZipReady {
                                     path: out_zip,
@@ -395,6 +397,7 @@ impl AppState {
                 }
             }
             ExpandedAction::ShelfClearAll => {
+                self.zip_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
                 self.shelf.clear_all();
                 self.model.shelf_items.clear();
                 self.model.shelf_scroll = 0;

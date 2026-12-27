@@ -3,6 +3,8 @@
 mod dnd;
 mod host;
 mod monitor;
+mod quick_ask_win;
+mod screenshot_win;
 mod services;
 mod settings_win;
 mod telemetry;

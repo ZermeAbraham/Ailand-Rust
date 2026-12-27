@@ -123,6 +123,7 @@ pub fn spawn_lyrics_lookup(
 ) {
     let _ = thread::Builder::new()
         .name("ailand-lyrics".into())
+        .stack_size(256 * 1024)
         .spawn(move || {
             let cache = Storage::open_default();
             if let Some(ref db) = cache {

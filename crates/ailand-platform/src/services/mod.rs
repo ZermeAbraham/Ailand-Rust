@@ -1,0 +1,14 @@
+//! Event-driven Phase C system services (zero polling at idle, 256 KB worker stacks).
+
+pub mod downloads;
+pub mod notifications;
+pub mod power;
+pub mod raw_input;
+
+pub use downloads::DownloadMonitor;
+pub use notifications::{NotificationEvent, NotificationService};
+pub use power::{PowerAlert, PowerMonitor};
+pub use raw_input::{
+    raw_input_is_consumer_home, register_device_notifications, register_gamepad_raw_input,
+    unregister_device_notifications, unregister_gamepad_raw_input,
+};

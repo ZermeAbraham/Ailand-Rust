@@ -1,5 +1,8 @@
 //! Layout constants, explicit StageMode sizing, boxless Minimal Hub geometry, and hit-testing.
 
+use crate::app_launch::{
+    APP_LAUNCH_FULL_H, APP_LAUNCH_FULL_RADIUS, APP_LAUNCH_FULL_W,
+};
 use crate::gaming::{GAMEBAR_H, GAMEBAR_RADIUS, GAMEBAR_W};
 use crate::productivity::{ClipboardFilter, CLIPBOARD_VISIBLE_ROWS, SHELF_VISIBLE_TILES};
 use crate::state::IslandState;
@@ -25,9 +28,11 @@ pub const EXPANDED_W: f32 = 524.0;
 pub const EXPANDED_H: f32 = 198.0;
 pub const EXPANDED_RADIUS: f32 = 24.0;
 
-pub const PEEK_W: f32 = 76.0;
-pub const PEEK_H: f32 = 5.0;
-pub const PEEK_RADIUS: f32 = 2.5;
+pub const PEEK_W: f32 = 96.0;
+pub const PEEK_MEDIA_W: f32 = 132.0;
+pub const PEEK_H: f32 = 7.0;
+pub const PEEK_MEDIA_H: f32 = 8.0;
+pub const PEEK_RADIUS: f32 = 3.5;
 
 pub const TOAST_W: f32 = 396.0;
 pub const TOAST_H: f32 = 52.0;
@@ -38,6 +43,8 @@ pub const HOVER_POP_W: f32 = 18.0;
 pub const HOVER_POP_H: f32 = 6.0;
 pub const OVERSHOOT_PAD: f32 = 34.0;
 pub const TOP_MARGIN: f32 = 8.0;
+/// Unified top padding inside the stage HWND so `hwnd.y == screen.top` for ALL `StageMode`s.
+pub const TOP_PAD_NORMAL: f32 = TOP_MARGIN + SHADOW_MARGIN;
 
 /// Explicit HWND stage size category to guarantee morphs are never clipped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -106,6 +113,7 @@ pub struct ScreenRect {
 
 pub const fn state_pill_size_with_media(state: IslandState, has_media: bool) -> (f32, f32, f32) {
     match state {
+        IslandState::Peek if has_media => (PEEK_MEDIA_W, PEEK_MEDIA_H, PEEK_MEDIA_H * 0.5),
         IslandState::Peek => (PEEK_W, PEEK_H, PEEK_RADIUS),
         IslandState::Compact if has_media => {
             (COMPACT_MEDIA_W, COMPACT_MEDIA_H, COMPACT_MEDIA_RADIUS)
@@ -114,6 +122,7 @@ pub const fn state_pill_size_with_media(state: IslandState, has_media: bool) -> 
         IslandState::Expanded => (EXPANDED_W, EXPANDED_H, EXPANDED_RADIUS),
         IslandState::GameBar => (GAMEBAR_W, GAMEBAR_H, GAMEBAR_RADIUS),
         IslandState::Toast => (TOAST_W, TOAST_H, TOAST_RADIUS),
+        IslandState::AppLaunch => (APP_LAUNCH_FULL_W, APP_LAUNCH_FULL_H, APP_LAUNCH_FULL_RADIUS),
     }
 }
 
@@ -123,22 +132,22 @@ pub const fn state_pill_size(state: IslandState) -> (f32, f32, f32) {
 
 pub const fn stage_size_for_mode(mode: StageMode) -> (f32, f32) {
     match mode {
-        StageMode::TightPeek => (PEEK_W + 32.0, 20.0),
+        StageMode::TightPeek => (PEEK_MEDIA_W + 44.0, 26.0),
         StageMode::TightCompact => (
             COMPACT_W + 76.0 + HOVER_POP_W + SHADOW_MARGIN * 2.0,
-            COMPACT_H + HOVER_POP_H + SHADOW_MARGIN * 2.0,
+            COMPACT_H + HOVER_POP_H + SHADOW_MARGIN * 2.0 + TOP_MARGIN,
         ),
         StageMode::TightCompactMedia => (
             COMPACT_MEDIA_MAX_W + HOVER_POP_W + SHADOW_MARGIN * 2.0,
-            COMPACT_MEDIA_H + HOVER_POP_H + SHADOW_MARGIN * 2.0,
+            COMPACT_MEDIA_H + HOVER_POP_H + SHADOW_MARGIN * 2.0 + TOP_MARGIN,
         ),
         StageMode::FullStage => (
             EXPANDED_W + OVERSHOOT_PAD * 2.0 + SHADOW_MARGIN * 2.0,
-            EXPANDED_H + OVERSHOOT_PAD * 2.0 + SHADOW_MARGIN * 2.0,
+            EXPANDED_H + OVERSHOOT_PAD * 2.0 + SHADOW_MARGIN * 2.0 + TOP_MARGIN,
         ),
         StageMode::GameBarStage => (
             GAMEBAR_W + OVERSHOOT_PAD * 2.0 + SHADOW_MARGIN * 2.0,
-            GAMEBAR_H + OVERSHOOT_PAD * 2.0 + SHADOW_MARGIN * 2.0,
+            GAMEBAR_H + OVERSHOOT_PAD * 2.0 + SHADOW_MARGIN * 2.0 + TOP_MARGIN,
         ),
     }
 }
@@ -147,13 +156,15 @@ pub const fn stage_size_dip(state: IslandState, settled: bool) -> (f32, f32) {
     if matches!(state, IslandState::GameBar) {
         return stage_size_for_mode(StageMode::GameBarStage);
     }
-    if !settled || matches!(state, IslandState::Expanded | IslandState::Toast) {
+    if !settled || matches!(state, IslandState::Expanded | IslandState::Toast | IslandState::AppLaunch) {
         return stage_size_for_mode(StageMode::FullStage);
     }
     match state {
         IslandState::Peek => stage_size_for_mode(StageMode::TightPeek),
         IslandState::Compact => stage_size_for_mode(StageMode::TightCompact),
-        IslandState::Expanded | IslandState::Toast => stage_size_for_mode(StageMode::FullStage),
+        IslandState::Expanded | IslandState::Toast | IslandState::AppLaunch => {
+            stage_size_for_mode(StageMode::FullStage)
+        }
         IslandState::GameBar => stage_size_for_mode(StageMode::GameBarStage),
     }
 }
@@ -171,8 +182,10 @@ pub fn compute_target_pill_with_compact_w(
     hover_pop: f32,
 ) -> PillGeometry {
     if state == IslandState::Peek {
-        let pw = PEEK_W + 8.0 * hover_pop;
-        let ph = PEEK_H + 1.5 * hover_pop;
+        let base_w = if has_media { PEEK_MEDIA_W } else { PEEK_W };
+        let base_h = if has_media { PEEK_MEDIA_H } else { PEEK_H };
+        let pw = base_w + 8.0 * hover_pop;
+        let ph = base_h + 1.5 * hover_pop;
         let r = ph * 0.5;
         let x = ((stage_w - pw) * 0.5).max(0.0);
         return PillGeometry {
@@ -190,9 +203,11 @@ pub fn compute_target_pill_with_compact_w(
     };
     let (dw, dh, dy) = match state {
         IslandState::Compact => (14.0 * hover_pop, 4.0 * hover_pop, 1.5 * hover_pop),
-        IslandState::Peek | IslandState::Expanded | IslandState::GameBar | IslandState::Toast => {
-            (0.0, 0.0, 0.0)
-        }
+        IslandState::Peek
+        | IslandState::Expanded
+        | IslandState::GameBar
+        | IslandState::Toast
+        | IslandState::AppLaunch => (0.0, 0.0, 0.0),
     };
     let pw = (base_w + dw).max(16.0);
     let ph = (base_h + dh).max(16.0);
@@ -237,11 +252,8 @@ pub fn compute_stage_bounds_for_mode(
     let min_x = screen.left;
     let max_x = (screen.left + screen.width - phys_w).max(min_x);
     let x = raw_x.clamp(min_x, max_x);
-    let y = if mode == StageMode::TightPeek {
-        screen.top
-    } else {
-        screen.top + (TOP_MARGIN * scale).round() as i32
-    };
+    // Always anchor stage HWND at screen.top so Compact <-> Peek NEVER teleports vertically.
+    let y = screen.top;
     (x, y, phys_w.max(1), phys_h.max(1))
 }
 
@@ -254,7 +266,12 @@ pub fn compute_stage_bounds(
 ) -> (i32, i32, i32, i32) {
     let mode = if state == IslandState::GameBar {
         StageMode::GameBarStage
-    } else if !settled || matches!(state, IslandState::Expanded | IslandState::Toast) {
+    } else if !settled
+        || matches!(
+            state,
+            IslandState::Expanded | IslandState::Toast | IslandState::AppLaunch
+        )
+    {
         StageMode::FullStage
     } else if state == IslandState::Peek {
         StageMode::TightPeek

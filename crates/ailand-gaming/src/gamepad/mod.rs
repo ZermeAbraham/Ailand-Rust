@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 pub use haptics::HapticPattern;
 use haptics::HapticEngine;
+pub use parser::is_raw_consumer_home_report;
 use parser::UnifiedGamepadInput;
 use sony_hid::SonyHidBackend;
 use xinput::XInputBackend;
@@ -16,6 +17,22 @@ use xinput::XInputBackend;
 const REPEAT_DELAY: Duration = Duration::from_millis(320);
 const REPEAT_INTERVAL: Duration = Duration::from_millis(125);
 const COMBO_HOLD: Duration = Duration::from_millis(450);
+const GUIDE_DEBOUNCE: Duration = Duration::from_millis(350);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ControllerSnapshot {
+    pub key: String,
+    pub name: String,
+    pub transport: &'static str,
+    pub battery_percent: Option<u8>,
+    pub battery_charging: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ControllerEvent {
+    Connected(ControllerSnapshot),
+    Disconnected(String),
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum GamepadAction {
@@ -27,6 +44,7 @@ pub enum GamepadAction {
     Back,
     TabPrev,
     TabNext,
+    ToggleGameBar,
     Scrub(f32),
 }
 
@@ -34,10 +52,13 @@ pub struct GamepadInput {
     xinput: Option<XInputBackend>,
     sony: Option<SonyHidBackend>,
     haptics: HapticEngine,
+    known_devices: Vec<ControllerSnapshot>,
     prev_confirm: bool,
     prev_back: bool,
     prev_tab_prev: bool,
     prev_tab_next: bool,
+    prev_guide: bool,
+    last_guide_fire: Option<Instant>,
     active_dir: Option<u8>,
     next_repeat: Instant,
     combo_start: Option<Instant>,
@@ -51,25 +72,59 @@ impl GamepadInput {
         if xinput.is_none() && sony.is_none() {
             return None;
         }
-        Some(Self {
+        let mut gp = Self {
             xinput,
             sony,
             haptics: HapticEngine::new(),
+            known_devices: Vec::new(),
             prev_confirm: false,
             prev_back: false,
             prev_tab_prev: false,
             prev_tab_next: false,
+            prev_guide: false,
+            last_guide_fire: None,
             active_dir: None,
             next_repeat: Instant::now(),
             combo_start: None,
             combo_latched: false,
-        })
+        };
+        gp.known_devices = gp.current_snapshots();
+        Some(gp)
     }
 
-    pub fn rescan_devices(&mut self) {
+    fn current_snapshots(&self) -> Vec<ControllerSnapshot> {
+        let mut out = Vec::new();
+        if let Some(ref s) = self.sony {
+            out.extend(s.device_snapshots());
+        }
+        if let Some(ref x) = self.xinput {
+            out.extend(x.slot_snapshots());
+        }
+        out
+    }
+
+    pub fn rescan_and_diff(&mut self) -> Vec<ControllerEvent> {
         if let Some(ref mut s) = self.sony {
             s.rescan();
         }
+        let now = self.current_snapshots();
+        let mut events = Vec::new();
+        for cur in &now {
+            if !self.known_devices.iter().any(|old| old.key == cur.key) {
+                events.push(ControllerEvent::Connected(cur.clone()));
+            }
+        }
+        for old in &self.known_devices {
+            if !now.iter().any(|cur| cur.key == old.key) {
+                events.push(ControllerEvent::Disconnected(old.name.clone()));
+            }
+        }
+        self.known_devices = now;
+        events
+    }
+
+    pub fn rescan_devices(&mut self) {
+        let _ = self.rescan_and_diff();
     }
 
     pub fn has_any_connected(&self) -> bool {
@@ -97,25 +152,45 @@ impl GamepadInput {
         }
     }
 
+    /// Reads ALL XInput slots AND ALL Sony HID devices simultaneously without short-circuiting.
     fn read_unified(&mut self) -> Option<UnifiedGamepadInput> {
-        if let Some(ref x) = self.xinput {
-            if let Some(inp) = x.read_first() {
-                return Some(inp);
-            }
+        let x_inp = self.xinput.as_ref().and_then(XInputBackend::read_all);
+        let s_inp = self.sony.as_mut().and_then(SonyHidBackend::poll_all);
+        match (x_inp, s_inp) {
+            (Some(a), Some(b)) => Some(a.merge(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
         }
-        if let Some(ref mut s) = self.sony {
-            return s.poll_first();
-        }
-        None
     }
 
-    /// Detects `LB+RB+Back` / `Back+Start` / `Create+Options` / `PS` held for 450 ms.
+    fn check_guide_edge(&mut self, guide: bool) -> bool {
+        let rising = guide && !self.prev_guide;
+        self.prev_guide = guide;
+        if rising {
+            let now = Instant::now();
+            let cooled = self
+                .last_guide_fire
+                .is_none_or(|t| now.duration_since(t) >= GUIDE_DEBOUNCE);
+            if cooled {
+                self.last_guide_fire = Some(now);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Triggers immediately on Guide/PS/Home rising edge (350 ms debounce) OR 450 ms button combo.
     pub fn poll_combo(&mut self) -> bool {
         let Some(inp) = self.read_unified() else {
+            self.prev_guide = false;
             self.combo_start = None;
             self.combo_latched = false;
             return false;
         };
+        if self.check_guide_edge(inp.guide_pressed) {
+            return true;
+        }
         if inp.combo_held {
             if let Some(t0) = self.combo_start {
                 if !self.combo_latched && t0.elapsed() >= COMBO_HOLD {
@@ -132,7 +207,7 @@ impl GamepadInput {
         false
     }
 
-    /// Polls D-Pad, Left Stick, Right Stick scrubbing, LB/RB/L1/R1 tabs, A/Cross confirm, B/Circle close.
+    /// Polls D-Pad, Left Stick, Right Stick scrubbing, LB/RB/L1/R1 tabs, A/Cross, B/Circle, and Guide/PS.
     pub fn poll_navigation(&mut self) -> Vec<GamepadAction> {
         let mut actions = Vec::new();
         let Some(inp) = self.read_unified() else {
@@ -140,10 +215,14 @@ impl GamepadInput {
             self.prev_back = false;
             self.prev_tab_prev = false;
             self.prev_tab_next = false;
+            self.prev_guide = false;
             self.active_dir = None;
             return actions;
         };
 
+        if self.check_guide_edge(inp.guide_pressed) {
+            actions.push(GamepadAction::ToggleGameBar);
+        }
         if inp.tab_prev && !self.prev_tab_prev {
             actions.push(GamepadAction::TabPrev);
         }
@@ -196,6 +275,7 @@ impl GamepadInput {
         self.prev_back = true;
         self.prev_tab_prev = false;
         self.prev_tab_next = false;
+        self.prev_guide = true;
         self.active_dir = None;
     }
 

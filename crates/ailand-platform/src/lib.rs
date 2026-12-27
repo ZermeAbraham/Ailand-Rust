@@ -2,8 +2,8 @@
 
 mod dnd;
 mod host;
-
 mod monitor;
+mod services;
 mod settings_win;
 mod telemetry;
 mod tray;

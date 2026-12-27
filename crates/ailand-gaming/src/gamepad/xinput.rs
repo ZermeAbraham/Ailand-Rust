@@ -1,10 +1,12 @@
 //! Dynamic zero-overhead XInput backend (`xinput1_4.dll` fallback `xinput1_3`/`xinput9_1_0`).
+//! Loads `XInputGetStateEx` (ordinal 100) for the Xbox Guide button + `XInputGetBatteryInformation`.
 
-use windows::core::{s, w};
+use windows::core::{s, w, PCSTR};
 use windows::Win32::Foundation::{FreeLibrary, HMODULE};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 
 use super::parser::UnifiedGamepadInput;
+use super::ControllerSnapshot;
 
 const ERROR_SUCCESS: u32 = 0;
 pub(super) const XINPUT_MAX_SLOTS: u32 = 4;
@@ -18,8 +20,14 @@ const BTN_START: u16 = 0x0010;
 const BTN_BACK: u16 = 0x0020;
 const BTN_LB: u16 = 0x0100;
 const BTN_RB: u16 = 0x0200;
+const BTN_GUIDE: u16 = 0x0400;
 const BTN_A: u16 = 0x1000;
 const BTN_B: u16 = 0x2000;
+
+const BATTERY_DEVTYPE_GAMEPAD: u8 = 0x00;
+const BATTERY_TYPE_WIRED: u8 = 0x01;
+const BATTERY_TYPE_DISCONNECTED: u8 = 0x00;
+const BATTERY_TYPE_UNKNOWN: u8 = 0xFF;
 
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
@@ -47,12 +55,21 @@ pub(super) struct XInputVibration {
     pub right_motor_speed: u16,
 }
 
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct XInputBatteryInfo {
+    battery_type: u8,
+    battery_level: u8,
+}
+
 type GetStateFn = unsafe extern "system" fn(u32, *mut XInputState) -> u32;
+type GetBatteryFn = unsafe extern "system" fn(u32, u8, *mut XInputBatteryInfo) -> u32;
 pub(super) type SetStateFn = unsafe extern "system" fn(u32, *const XInputVibration) -> u32;
 
 pub(super) struct XInputBackend {
     lib: HMODULE,
     get_state: GetStateFn,
+    get_battery: Option<GetBatteryFn>,
     set_state: Option<SetStateFn>,
 }
 
@@ -63,16 +80,23 @@ impl XInputBackend {
                 .or_else(|_| LoadLibraryW(w!("xinput1_3.dll")))
                 .or_else(|_| LoadLibraryW(w!("xinput9_1_0.dll")))
                 .ok()?;
-            let Some(gs_raw) = GetProcAddress(lib, s!("XInputGetState")) else {
+            // Prefer XInputGetStateEx (ordinal 100) so Guide (0x0400) is exposed.
+            let gs_raw = GetProcAddress(lib, PCSTR(100usize as *const u8))
+                .or_else(|| GetProcAddress(lib, s!("XInputGetState")));
+            let Some(gs_fn) = gs_raw else {
                 let _ = FreeLibrary(lib);
                 return None;
             };
-            let get_state: GetStateFn = std::mem::transmute(gs_raw);
+            let get_state: GetStateFn = std::mem::transmute(gs_fn);
+            let get_battery: Option<GetBatteryFn> =
+                GetProcAddress(lib, s!("XInputGetBatteryInformation"))
+                    .map(|p| std::mem::transmute(p));
             let set_state: Option<SetStateFn> =
                 GetProcAddress(lib, s!("XInputSetState")).map(|p| std::mem::transmute(p));
             Some(Self {
                 lib,
                 get_state,
+                get_battery,
                 set_state,
             })
         }
@@ -104,7 +128,49 @@ impl XInputBackend {
         slots
     }
 
-    pub(super) fn read_first(&self) -> Option<UnifiedGamepadInput> {
+    fn read_battery(&self, slot: u32) -> (Option<u8>, bool, &'static str) {
+        let Some(fn_bat) = self.get_battery else {
+            return (None, false, "XInput");
+        };
+        let mut info = XInputBatteryInfo::default();
+        if unsafe { fn_bat(slot, BATTERY_DEVTYPE_GAMEPAD, &mut info) } != ERROR_SUCCESS {
+            return (None, false, "XInput");
+        }
+        match info.battery_type {
+            BATTERY_TYPE_WIRED => (Some(100), true, "USB / XInput"),
+            BATTERY_TYPE_DISCONNECTED | BATTERY_TYPE_UNKNOWN => (None, false, "XInput"),
+            _ => {
+                let pct = match info.battery_level {
+                    0 => 5,
+                    1 => 25,
+                    2 => 65,
+                    _ => 100,
+                };
+                (Some(pct), false, "Inalámbrico / XInput")
+            }
+        }
+    }
+
+    pub(super) fn slot_snapshots(&self) -> Vec<ControllerSnapshot> {
+        let mut out = Vec::new();
+        for slot in 0..XINPUT_MAX_SLOTS {
+            let mut st = XInputState::default();
+            if unsafe { (self.get_state)(slot, &mut st) } == ERROR_SUCCESS {
+                let (pct, chg, transport) = self.read_battery(slot);
+                out.push(ControllerSnapshot {
+                    key: format!("xinput:{slot}"),
+                    name: format!("Mando XInput {}", slot + 1),
+                    transport,
+                    battery_percent: pct,
+                    battery_charging: chg,
+                });
+            }
+        }
+        out
+    }
+
+    pub(super) fn read_all(&self) -> Option<UnifiedGamepadInput> {
+        let mut merged: Option<UnifiedGamepadInput> = None;
         for slot in 0..XINPUT_MAX_SLOTS {
             let mut st = XInputState::default();
             if unsafe { (self.get_state)(slot, &mut st) } == ERROR_SUCCESS {
@@ -129,18 +195,25 @@ impl XInputBackend {
                 } else {
                     0.0
                 };
-                return Some(UnifiedGamepadInput {
+                let inp = UnifiedGamepadInput {
                     dir,
                     confirm: (btns & BTN_A) != 0,
                     back: (btns & BTN_B) != 0,
                     tab_prev: (btns & BTN_LB) != 0,
                     tab_next: (btns & BTN_RB) != 0,
                     combo_held: combo_lbrb || combo_bs,
+                    guide_pressed: (btns & BTN_GUIDE) != 0,
                     rstick_x,
+                    battery_percent: None,
+                    battery_charging: false,
+                };
+                merged = Some(match merged {
+                    Some(prev) => prev.merge(inp),
+                    None => inp,
                 });
             }
         }
-        None
+        merged
     }
 
     pub(super) fn stop_all_rumble(&self) {

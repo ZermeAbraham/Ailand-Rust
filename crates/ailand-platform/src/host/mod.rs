@@ -7,6 +7,7 @@ mod hotkeys;
 mod input;
 mod media_ctl;
 mod productivity_ctl;
+mod services_ctl;
 mod settings_ctl;
 mod smoke;
 mod timers;
@@ -17,10 +18,11 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use ailand_core::{
-    compute_stage_bounds_for_mode, stage_size_for_mode, AppSettings, DisplayAudioProfile,
-    GameBarTab, HotkeyAction, HubTab, IslandModel, IslandState, ScreenRect, StageMode, ThemeId,
+    compute_stage_bounds_for_mode, stage_size_for_mode, AppLaunchKind, AppLaunchSpec,
+    AppSettings, ColorRgba, DisplayAudioProfile, GameBarTab, HotkeyAction, HubTab, IslandModel,
+    IslandState, ScreenRect, StageMode, ThemeId, ToastKind,
 };
-use ailand_gaming::{load_profiles, GameTracker, GamepadInput};
+use ailand_gaming::{load_profiles, AppLaunchHook, ForegroundKind, GameTracker, GamepadInput};
 use ailand_media::MediaService;
 use ailand_productivity::{ClipboardService, ShelfService, WeatherService};
 use ailand_render::{RenderBackend, RenderEngine};
@@ -41,6 +43,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::dnd::{DropEvent, OleGuard};
 use crate::monitor::{enable_per_monitor_dpi, primary_monitor_metrics};
+use crate::services::{
+    register_device_notifications, unregister_device_notifications, DownloadMonitor,
+    NotificationService, PowerMonitor,
+};
 use crate::settings_win::{SettingsEvent, SettingsWindow};
 use crate::telemetry::{local_time_hhmm, sample_memory};
 use crate::tray::{show_context_menu, TrayIcon, CMD_TOGGLE_EXPAND, WM_APP_TRAY};
@@ -51,6 +57,12 @@ pub(super) const WM_APP_DND: u32 = WM_APP + 4;
 pub(super) const WM_APP_SETTINGS: u32 = WM_APP + 5;
 pub(super) const WM_APP_GAME_STATE: u32 = WM_APP + 7;
 pub(super) const WM_APP_ASYNC_TOAST: u32 = WM_APP + 8;
+pub(super) const WM_APP_LAUNCH: u32 = WM_APP + 9;
+pub(super) const WM_APP_NOTIFICATION: u32 = WM_APP + 10;
+pub(super) const WM_APP_DOWNLOAD: u32 = WM_APP + 11;
+pub(super) const WM_INPUT_MSG: u32 = 0x00FF;
+pub(super) const WM_POWERBROADCAST_MSG: u32 = 0x0218;
+pub(super) const PBT_APMPOWERSTATUSCHANGE: usize = 0x000A;
 pub(super) const WM_DEVICECHANGE_MSG: u32 = 0x0219;
 pub(super) const WM_HOTKEY_MSG: u32 = 0x0312;
 pub(super) const WM_CLIPBOARDUPDATE_MSG: u32 = 0x031D;
@@ -88,10 +100,14 @@ pub(super) struct AppState {
     pub(super) stage_mode: StageMode,
     pub(super) anim_timer_active: bool,
     pub(super) media_timer_active: bool,
+    pub(super) media_timer_ms: u32,
+    pub(super) media_trim_accum_sec: f32,
     pub(super) hover_open_armed: bool,
     pub(super) leave_close_armed: bool,
     pub(super) clip_debounce_armed: bool,
     pub(super) drag_open_armed: bool,
+    pub(super) fg_debounce_armed: bool,
+    pub(super) pending_fg_kind: Option<ForegroundKind>,
     pub(super) oled_timer_active: bool,
     pub(super) oled_shift_idx: usize,
     pub(super) gp_combo_armed: bool,
@@ -108,10 +124,21 @@ pub(super) struct AppState {
     pub(super) async_tx: mpsc::Sender<AsyncToast>,
     pub(super) game_tracker: Option<GameTracker>,
     pub(super) gamepad: Option<GamepadInput>,
+    pub(super) raw_input_registered: bool,
+    pub(super) dev_notify_handle: Option<isize>,
+    pub(super) gamepad_initialized: bool,
+    pub(super) last_raw_home: Option<Instant>,
     pub(super) profiles: Vec<DisplayAudioProfile>,
     pub(super) tv_mode_active: bool,
     pub(super) hotkey_statuses: Vec<(HotkeyAction, bool, String)>,
     pub(super) hotkeys_registered: bool,
+    // Phase C event-driven services
+    pub(super) app_launch_hook: Option<AppLaunchHook>,
+    pub(super) notif_service: Option<NotificationService>,
+    pub(super) notif_status: String,
+    pub(super) download_monitor: Option<DownloadMonitor>,
+    pub(super) power_monitor: PowerMonitor,
+    pub(super) last_otp: Option<(String, Instant)>,
 }
 
 impl AppState {
@@ -179,10 +206,14 @@ impl AppState {
             stage_mode: initial_mode,
             anim_timer_active: false,
             media_timer_active: false,
+            media_timer_ms: 0,
+            media_trim_accum_sec: 0.0,
             hover_open_armed: false,
             leave_close_armed: false,
             clip_debounce_armed: false,
             drag_open_armed: false,
+            fg_debounce_armed: false,
+            pending_fg_kind: None,
             oled_timer_active: false,
             oled_shift_idx: 0,
             gp_combo_armed: false,
@@ -198,10 +229,20 @@ impl AppState {
             async_tx,
             game_tracker: None,
             gamepad: None,
+            raw_input_registered: false,
+            dev_notify_handle: None,
+            gamepad_initialized: false,
+            last_raw_home: None,
             profiles: Vec::new(),
             tv_mode_active: false,
             hotkey_statuses: Vec::new(),
             hotkeys_registered: false,
+            app_launch_hook: None,
+            notif_service: None,
+            notif_status: String::from("Desactivado"),
+            download_monitor: None,
+            power_monitor: PowerMonitor::new(),
+            last_otp: None,
         };
         app.force_stage_geometry(initial_mode);
         app.refresh_telemetry();
@@ -297,11 +338,26 @@ impl AppState {
             self.on_exiting_gamebar();
         }
         self.cancel_hover_timers();
-        let target_stage = match next {
-            IslandState::GameBar => StageMode::GameBarStage,
-            _ => StageMode::FullStage,
-        };
-        self.ensure_stage_mode(target_stage);
+        // Avoid upsizing to FullStage on Compact <-> Peek so transitions stay silky smooth!
+        match next {
+            IslandState::GameBar => self.ensure_stage_mode(StageMode::GameBarStage),
+            IslandState::Expanded | IslandState::Toast | IslandState::AppLaunch => {
+                self.ensure_stage_mode(StageMode::FullStage);
+            }
+            IslandState::Compact => {
+                if self.stage_mode == StageMode::TightPeek {
+                    let target = if self.model.media.has_media {
+                        StageMode::TightCompactMedia
+                    } else {
+                        StageMode::TightCompact
+                    };
+                    self.ensure_stage_mode(target);
+                }
+            }
+            IslandState::Peek => {
+                // Keep current stage while shrinking; on_anim_tick trims to TightPeek once settled.
+            }
+        }
         self.model.transition_to(next);
         if next == IslandState::Expanded {
             self.model.peek_hover_wake = false;
@@ -313,15 +369,29 @@ impl AppState {
         self.refresh_telemetry();
         let _ = self.render.render(&self.model, true);
         self.sync_anim_timer();
+        self.sync_media_timer();
     }
 
     pub(super) fn trigger_toast(&mut self, title: &str, subtitle: &str, dur_sec: f32) {
+        self.trigger_toast_kind(title, subtitle, dur_sec, ToastKind::Info, None, None);
+    }
+
+    pub(super) fn trigger_toast_kind(
+        &mut self,
+        title: &str,
+        subtitle: &str,
+        dur_sec: f32,
+        kind: ToastKind,
+        accent: Option<ColorRgba>,
+        action_path: Option<String>,
+    ) {
         if self.model.in_game_hidden {
             return;
         }
         self.cancel_hover_timers();
         self.ensure_stage_mode(StageMode::FullStage);
-        self.model.trigger_toast(title, subtitle, dur_sec);
+        self.model
+            .trigger_toast_kind(title, subtitle, dur_sec, kind, accent, action_path);
         let _ = self.render.render(&self.model, true);
         self.sync_anim_timer();
     }
@@ -420,6 +490,16 @@ unsafe extern "system" fn wnd_proc(
             WM_APP_SETTINGS => { app.on_settings_events(); return LRESULT(0); }
             WM_APP_GAME_STATE => { app.on_game_state_changed(); return LRESULT(0); }
             WM_APP_ASYNC_TOAST => { app.on_async_toast(); return LRESULT(0); }
+            WM_APP_LAUNCH => { app.on_app_launch_events(); return LRESULT(0); }
+            WM_APP_NOTIFICATION => { app.on_notification_events(); return LRESULT(0); }
+            WM_APP_DOWNLOAD => { app.on_download_events(); return LRESULT(0); }
+            WM_INPUT_MSG => { app.on_raw_input(lparam); return LRESULT(0); }
+            WM_POWERBROADCAST_MSG => {
+                if wparam.0 == PBT_APMPOWERSTATUSCHANGE {
+                    app.on_power_broadcast();
+                }
+                return LRESULT(0);
+            }
             WM_DEVICECHANGE_MSG => { app.refresh_gamepad_presence(); return LRESULT(0); }
             WM_HOTKEY_MSG => { app.on_hotkey(wparam.0 as i32); return LRESULT(0); }
             WM_CLIPBOARDUPDATE_MSG => { app.on_clipboard_update_msg(); return LRESULT(0); }
@@ -491,7 +571,11 @@ unsafe extern "system" fn wnd_proc(
                 if let Some(sw) = app.settings_win.take() {
                     sw.close();
                 }
+                app.stop_phase_c_services();
                 app.stop_gaming_monitors();
+                if let Some(h) = app.dev_notify_handle.take() {
+                    unregister_device_notifications(h);
+                }
                 app.unregister_hotkeys();
                 app.disable_productivity_hooks();
                 app.media_service = None;
@@ -522,6 +606,9 @@ pub struct RunOptions {
     pub open_gamebar: bool,
     pub gamebar_tab: GameBarTab,
     pub demo_games: bool,
+    pub start_peek: bool,
+    pub demo_app_launch: bool,
+    pub demo_toast: bool,
 }
 
 impl Default for RunOptions {
@@ -537,6 +624,9 @@ impl Default for RunOptions {
             open_gamebar: false,
             gamebar_tab: GameBarTab::Utilities,
             demo_games: false,
+            start_peek: false,
+            demo_app_launch: false,
+            demo_toast: false,
         }
     }
 }
@@ -551,6 +641,8 @@ impl IslandApp {
         let metrics = primary_monitor_metrics();
         let mode = if opts.start_expanded {
             StageMode::FullStage
+        } else if opts.start_peek {
+            StageMode::TightPeek
         } else if opts.demo_media {
             StageMode::TightCompactMedia
         } else {
@@ -600,9 +692,16 @@ impl IslandApp {
         }
         if !opts.demo_productivity {
             state.enable_productivity_hooks();
+            state.dev_notify_handle = register_device_notifications(hwnd);
             state.start_gaming_monitors();
+            state.start_phase_c_services();
         }
         state.register_hotkeys();
+        if opts.start_peek {
+            state.model.manual_peek = true;
+            state.model.snap_to_state(IslandState::Peek);
+            state.force_stage_geometry(StageMode::TightPeek);
+        }
         state.trim_idle_resources();
         state.refresh_telemetry();
         let _ = state.render.render(&state.model, true);
@@ -616,6 +715,36 @@ impl IslandApp {
         }
         if opts.open_gamebar {
             state.open_gamebar(opts.gamebar_tab);
+        }
+        if opts.demo_app_launch {
+            state.ensure_stage_mode(StageMode::FullStage);
+            let spec = AppLaunchSpec {
+                display_name: "VS Code".into(),
+                subtitle: "Abriendo editor…".into(),
+                accent: ColorRgba::from_hex(0x3B82F6, 1.0),
+                kind: AppLaunchKind::Full,
+                duration_sec: 4.5,
+            };
+            state.model.trigger_app_launch(spec);
+            for _ in 0..32 {
+                state.model.step(1.0 / 60.0);
+            }
+            let _ = state.render.render(&state.model, true);
+            state.sync_anim_timer();
+        }
+        if opts.demo_toast {
+            state.trigger_toast_kind(
+                "OTP copiado · 482910",
+                "Banco Digital (excluido de Win+V)",
+                6.0,
+                ToastKind::Otp,
+                None,
+                None,
+            );
+            for _ in 0..35 {
+                state.model.step(1.0 / 60.0);
+            }
+            let _ = state.render.render(&state.model, true);
         }
 
         let mut msg = MSG::default();

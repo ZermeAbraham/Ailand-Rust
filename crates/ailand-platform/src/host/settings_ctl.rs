@@ -96,6 +96,8 @@ impl AppState {
             SettingsAction::ToggleAudioWaves => {
                 self.model.settings.audio_reactive_waves =
                     !self.model.settings.audio_reactive_waves;
+                self.sync_media_visualizer_state();
+                self.sync_media_timer();
             }
             SettingsAction::CycleAuraIntensity => self.model.settings.cycle_aura_intensity(),
             SettingsAction::ToggleHoverOpen => {
@@ -170,10 +172,15 @@ impl AppState {
             }
             SettingsAction::ToggleModNotifications => {
                 self.model.settings.mod_notifications = !self.model.settings.mod_notifications;
+                self.sync_notification_service();
                 status = if self.model.settings.mod_notifications {
-                    "Notificaciones WinRT activadas (escucha en Fase C)".into()
+                    if self.notif_status.is_empty() {
+                        "Iniciando escucha WinRT de notificaciones...".into()
+                    } else {
+                        self.notif_status.clone()
+                    }
                 } else {
-                    "Notificaciones WinRT desactivadas".into()
+                    "Notificaciones WinRT desactivadas (0 MB)".into()
                 };
             }
             SettingsAction::ToggleHdrAll => {

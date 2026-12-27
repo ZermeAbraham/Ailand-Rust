@@ -1,4 +1,4 @@
-//! Event-driven Win32 timer management (zero polling at idle).
+//! Event-driven Win32 timer management (zero polling at idle, adaptive music cadence).
 
 use std::sync::atomic::Ordering;
 use std::time::Instant;
@@ -20,16 +20,21 @@ const TIMER_DRAG_OPEN: usize = 7;
 const TIMER_OLED_SHIFT: usize = 8;
 const TIMER_GP_COMBO: usize = 9;
 const TIMER_GAMEBAR_INPUT: usize = 10;
+const TIMER_FG_DEBOUNCE: usize = 11;
 
 const ANIM_INTERVAL_MS: u32 = 8;
 const HOVER_OPEN_DELAY_MS: u32 = 260;
 const LEAVE_CLOSE_DELAY_MS: u32 = 240;
-const MEDIA_UI_INTERVAL_MS: u32 = 33; // ~30 Hz only while audio is actively playing.
+const MEDIA_UI_FAST_MS: u32 = 33; // ~30 Hz only for Aura/Expanded reactive waves
+const MEDIA_UI_PEEK_MS: u32 = 50; // ~20 Hz for Peek micro-equalizer bars
+const MEDIA_UI_LYRIC_MS: u32 = 250; // 4 Hz when static lyric only
+const MEDIA_UI_IDLE_MS: u32 = 500;
 const CLIP_DEBOUNCE_MS: u32 = 65;
 const DRAG_OPEN_DELAY_MS: u32 = 120;
 const OLED_SHIFT_INTERVAL_MS: u32 = 180_000;
-const GP_COMBO_INTERVAL_MS: u32 = 160;
-const GAMEBAR_INPUT_MS: u32 = 16; // 60 Hz ONLY while IslandState::GameBar is active.
+const GP_COMBO_INTERVAL_MS: u32 = 50; // Fast enough for crisp Home/Guide/PS taps (only when connected)
+const GAMEBAR_INPUT_MS: u32 = 16; // 60 Hz ONLY while IslandState::GameBar is active
+const FG_DEBOUNCE_MS: u32 = 240;
 
 const OLED_SHIFT_PATTERN: [(f32, f32); 5] = [
     (0.0, 0.0),
@@ -107,6 +112,18 @@ impl AppState {
         }
     }
 
+    pub(super) fn arm_fg_debounce(&mut self) {
+        unsafe { let _ = SetTimer(Some(self.hwnd), TIMER_FG_DEBOUNCE, FG_DEBOUNCE_MS, None); }
+        self.fg_debounce_armed = true;
+    }
+
+    pub(super) fn cancel_fg_debounce(&mut self) {
+        if self.fg_debounce_armed {
+            unsafe { let _ = KillTimer(Some(self.hwnd), TIMER_FG_DEBOUNCE); }
+            self.fg_debounce_armed = false;
+        }
+    }
+
     pub(super) fn set_gp_combo_timer(&mut self, active: bool) {
         if active && !self.gp_combo_armed {
             unsafe { let _ = SetTimer(Some(self.hwnd), TIMER_GP_COMBO, GP_COMBO_INTERVAL_MS, None); }
@@ -139,18 +156,43 @@ impl AppState {
         }
     }
 
+    pub(super) fn desired_media_interval_ms(&self) -> u32 {
+        let waves = self.model.settings.audio_reactive_waves;
+        match self.model.state {
+            IslandState::Peek => {
+                if waves { MEDIA_UI_PEEK_MS } else { MEDIA_UI_IDLE_MS }
+            }
+            IslandState::Compact => {
+                if waves && self.model.theme == ThemeId::AlbumAura {
+                    MEDIA_UI_FAST_MS
+                } else {
+                    MEDIA_UI_LYRIC_MS
+                }
+            }
+            IslandState::Expanded => {
+                if waves { MEDIA_UI_FAST_MS } else { MEDIA_UI_LYRIC_MS }
+            }
+            IslandState::Toast | IslandState::AppLaunch | IslandState::GameBar => MEDIA_UI_LYRIC_MS,
+        }
+    }
+
     pub(super) fn sync_media_timer(&mut self) {
         let want = !self.model.in_game_hidden
             && self.model.media.has_media
             && self.model.media.is_playing
             && self.model.state != IslandState::GameBar;
-        if want && !self.media_timer_active {
-            self.last_media_tick = Instant::now();
-            unsafe { let _ = SetTimer(Some(self.hwnd), TIMER_MEDIA_UI, MEDIA_UI_INTERVAL_MS, None); }
-            self.media_timer_active = true;
-        } else if !want && self.media_timer_active {
+        if want {
+            let interval = self.desired_media_interval_ms();
+            if !self.media_timer_active || self.media_timer_ms != interval {
+                self.last_media_tick = Instant::now();
+                unsafe { let _ = SetTimer(Some(self.hwnd), TIMER_MEDIA_UI, interval, None); }
+                self.media_timer_active = true;
+                self.media_timer_ms = interval;
+            }
+        } else if self.media_timer_active {
             unsafe { let _ = KillTimer(Some(self.hwnd), TIMER_MEDIA_UI); }
             self.media_timer_active = false;
+            self.media_timer_ms = 0;
         }
     }
 
@@ -193,6 +235,7 @@ impl AppState {
             self.render.trim_idle();
         }
         self.sync_anim_timer();
+        self.sync_media_timer();
     }
 
     pub(super) fn on_minute_tick(&mut self) {
@@ -226,6 +269,11 @@ impl AppState {
             TIMER_OLED_SHIFT => self.on_oled_shift_tick(),
             TIMER_GP_COMBO => self.on_gamepad_combo_tick(),
             TIMER_GAMEBAR_INPUT => self.on_gamebar_input_tick(),
+            TIMER_FG_DEBOUNCE => {
+                self.fg_debounce_armed = false;
+                let _ = unsafe { KillTimer(Some(self.hwnd), TIMER_FG_DEBOUNCE) };
+                self.apply_pending_foreground_kind();
+            }
             TIMER_CLIP_DEBOUNCE => {
                 self.clip_debounce_armed = false;
                 let _ = unsafe { KillTimer(Some(self.hwnd), TIMER_CLIP_DEBOUNCE) };
@@ -276,6 +324,7 @@ impl AppState {
             TIMER_OLED_SHIFT,
             TIMER_GP_COMBO,
             TIMER_GAMEBAR_INPUT,
+            TIMER_FG_DEBOUNCE,
         ] {
             let _ = unsafe { KillTimer(Some(self.hwnd), tid) };
         }

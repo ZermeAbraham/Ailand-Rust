@@ -203,7 +203,8 @@ pub fn paint_frame(d2d: &mut D2dContext, model: &IslandModel) -> Result<()> {
         dc.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
     }
 
-    if model.state != IslandState::Peek {
+    let is_peek_visual = model.state == IslandState::Peek && pill.h <= 18.0;
+    if !is_peek_visual {
         shell::paint_shell_chrome(
             dc,
             brush,
@@ -220,7 +221,8 @@ pub fn paint_frame(d2d: &mut D2dContext, model: &IslandModel) -> Result<()> {
 
     match model.state {
         IslandState::Peek => {
-            peek::paint_peek(dc, brush, pill, r, model, accent_col, hover);
+            let peek_alpha = ((22.0 - pill.h) / 10.0).clamp(0.0, 1.0);
+            peek::paint_peek(dc, brush, pill, r, model, accent_col, hover, peek_alpha);
         }
         IslandState::Compact => {
             let alpha = ((72.0 - pill.h) / 24.0).clamp(0.0, 1.0);
@@ -303,9 +305,27 @@ pub fn paint_frame(d2d: &mut D2dContext, model: &IslandModel) -> Result<()> {
                     &mut d2d.utf16_scratch,
                     &d2d.formats,
                     pill,
+                    r,
                     model,
                     theme,
                     accent_col,
+                    translucent,
+                    alpha,
+                )?;
+            }
+        }
+        IslandState::AppLaunch => {
+            let alpha = ((pill.w - 170.0) / 80.0).clamp(0.0, 1.0);
+            if alpha > 0.05 {
+                app_launch::paint_app_launch(
+                    dc,
+                    brush,
+                    &mut d2d.utf16_scratch,
+                    &d2d.formats,
+                    pill,
+                    r,
+                    model,
+                    theme,
                     translucent,
                     alpha,
                 )?;

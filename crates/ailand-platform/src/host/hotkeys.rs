@@ -81,9 +81,7 @@ impl AppState {
             HotkeyAction::Screenshot => {
                 self.trigger_toast("Captura + OCR", "Disponible en Fase D", 2.0);
             }
-            HotkeyAction::PasteOtp => {
-                self.trigger_toast("Lector OTP", "Escucha en tiempo real en Fase C", 2.0);
-            }
+            HotkeyAction::PasteOtp => self.paste_last_otp(),
         }
     }
 

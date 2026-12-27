@@ -1,6 +1,8 @@
-//! Native Hito 2 crate: Display/Audio/HDR profiles, Steam/Epic/Playnite library,
-//! passive GameTracker (`SetWinEventHook`), XInput gamepad, OTP clipboard helper, and Discord IPC.
+//! Native Hito 2/3 crate: Display/Audio/HDR profiles, Steam/Epic/Playnite library,
+//! passive GameTracker & AppLaunchHook (`SetWinEventHook`), XInput + Sony HID gamepad,
+//! OTP clipboard helper, and Discord IPC.
 
+pub mod app_launch_hook;
 pub mod discord;
 pub mod display;
 pub mod game_library;
@@ -8,6 +10,7 @@ pub mod game_tracker;
 pub mod gamepad;
 pub mod otp;
 
+pub use app_launch_hook::AppLaunchHook;
 pub use discord::is_discord_ipc_available;
 pub use display::{
     apply_profile, capture_current_profile, list_audio_devices, list_displays, load_profiles,
@@ -18,5 +21,8 @@ pub use game_library::{
     scan_installed_games,
 };
 pub use game_tracker::{ForegroundKind, GameTracker};
-pub use gamepad::{GamepadAction, GamepadInput, HapticPattern};
+pub use gamepad::{
+    is_raw_consumer_home_report, ControllerEvent, ControllerSnapshot, GamepadAction, GamepadInput,
+    HapticPattern,
+};
 pub use otp::copy_otp_excluded;

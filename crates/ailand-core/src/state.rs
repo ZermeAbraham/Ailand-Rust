@@ -1,10 +1,14 @@
 //! Pure state machine coordinating island modes, media, elastic springs, toasts, and telemetry.
 
+use crate::app_launch::{
+    AppLaunchData, AppLaunchKind, AppLaunchSpec, APP_LAUNCH_PULSE_H, APP_LAUNCH_PULSE_RADIUS,
+    APP_LAUNCH_PULSE_W,
+};
 use crate::gaming::GameBarModel;
 use crate::layout::{
     compute_target_pill_with_compact_w, stage_size_for_mode, ExpandedAction, HubTab, PillGeometry,
     RectF, StageMode, COMPACT_MEDIA_H, COMPACT_MEDIA_MAX_W, COMPACT_MEDIA_MIN_W, COMPACT_MEDIA_W,
-    EXPANDED_H, EXPANDED_W, SHADOW_MARGIN,
+    COMPACT_W, EXPANDED_H, EXPANDED_W, TOP_PAD_NORMAL,
 };
 use crate::media::{resolve_compact_lyric_text, MediaSnapshot};
 use crate::motion::{
@@ -26,6 +30,19 @@ pub enum IslandState {
     Expanded,
     GameBar,
     Toast,
+    AppLaunch,
+}
+
+/// Visual category for enriched island toast notifications.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ToastKind {
+    #[default]
+    Info,
+    Otp,
+    Gamepad,
+    Power,
+    Download,
+    Notification,
 }
 
 /// Payload shown in `IslandState::Toast`.
@@ -35,16 +52,33 @@ pub struct ToastData {
     pub subtitle: String,
     pub total_sec: f32,
     pub remaining_sec: f32,
+    pub kind: ToastKind,
+    pub accent: Option<ColorRgba>,
+    pub action_path: Option<String>,
 }
 
 impl ToastData {
     pub fn new(title: impl Into<String>, subtitle: impl Into<String>, duration_sec: f32) -> Self {
+        Self::with_kind(title, subtitle, duration_sec, ToastKind::Info, None, None)
+    }
+
+    pub fn with_kind(
+        title: impl Into<String>,
+        subtitle: impl Into<String>,
+        duration_sec: f32,
+        kind: ToastKind,
+        accent: Option<ColorRgba>,
+        action_path: Option<String>,
+    ) -> Self {
         let dur = duration_sec.max(0.5);
         Self {
             title: title.into(),
             subtitle: subtitle.into(),
             total_sec: dur,
             remaining_sec: dur,
+            kind,
+            accent,
+            action_path,
         }
     }
 
@@ -66,6 +100,7 @@ pub struct IslandModel {
     pub cursor_dip: Option<(f32, f32)>,
     pub pill_spring: SpringRect,
     pub toast: Option<ToastData>,
+    pub app_launch: Option<AppLaunchData>,
     pub media: MediaSnapshot,
     pub compact_media_w_dip: f32,
     pub last_compact_text: String,
@@ -123,7 +158,7 @@ impl IslandModel {
             false,
             COMPACT_MEDIA_W,
             stage_w_dip,
-            SHADOW_MARGIN,
+            TOP_PAD_NORMAL,
             0.0,
         );
         Self {
@@ -137,6 +172,7 @@ impl IslandModel {
             cursor_dip: None,
             pill_spring: SpringRect::from_geometry(initial_pill),
             toast: None,
+            app_launch: None,
             media: MediaSnapshot::default(),
             compact_media_w_dip: COMPACT_MEDIA_W,
             last_compact_text: String::new(),
@@ -267,7 +303,7 @@ impl IslandModel {
                 true,
                 self.compact_media_w_dip,
                 self.stage_w_dip,
-                SHADOW_MARGIN,
+                TOP_PAD_NORMAL,
                 0.0,
             );
             self.pill_spring.set_target(target);
@@ -333,7 +369,7 @@ impl IslandModel {
                 has_media,
                 self.compact_media_w_dip,
                 self.stage_w_dip,
-                SHADOW_MARGIN,
+                TOP_PAD_NORMAL,
                 0.0,
             );
             self.pill_spring.set_target(target);
@@ -350,7 +386,10 @@ impl IslandModel {
         let (dw, dh, dy) = match self.state {
             IslandState::Compact => (16.0 * pop, 5.0 * pop, 1.5 * pop),
             IslandState::Peek => (8.0 * pop, 1.5 * pop, 0.0),
-            IslandState::Expanded | IslandState::GameBar | IslandState::Toast => (0.0, 0.0, 0.0),
+            IslandState::Expanded
+            | IslandState::GameBar
+            | IslandState::Toast
+            | IslandState::AppLaunch => (0.0, 0.0, 0.0),
         };
         let w = (base.rect.w + dw).max(12.0);
         let h = (base.rect.h + dh).max(4.0);
@@ -377,13 +416,25 @@ impl IslandModel {
             {
                 return StageMode::GameBarStage;
             }
+            if matches!(self.state, IslandState::Compact | IslandState::Peek)
+                && self.pill_spring.h.value <= COMPACT_MEDIA_H + 14.0
+                && self.pill_spring.w.value <= COMPACT_MEDIA_MAX_W
+            {
+                return if self.media.has_media || self.pill_spring.w.value > COMPACT_W + 60.0 {
+                    StageMode::TightCompactMedia
+                } else {
+                    StageMode::TightCompact
+                };
+            }
             return StageMode::FullStage;
         }
         match self.state {
             IslandState::Peek => StageMode::TightPeek,
             IslandState::Compact if self.media.has_media => StageMode::TightCompactMedia,
             IslandState::Compact => StageMode::TightCompact,
-            IslandState::Expanded | IslandState::Toast => StageMode::FullStage,
+            IslandState::Expanded | IslandState::Toast | IslandState::AppLaunch => {
+                StageMode::FullStage
+            }
             IslandState::GameBar => StageMode::GameBarStage,
         }
     }
@@ -392,7 +443,7 @@ impl IslandModel {
         self.pill_spring.is_settled()
             && self.hover_spring.is_settled(0.004, 0.02)
             && self.hover_pop_spring.is_settled(0.004, 0.02)
-            && self.state != IslandState::Toast
+            && !matches!(self.state, IslandState::Toast | IslandState::AppLaunch)
             && self.drop_burst_progress <= 0.0
             && (self.state != IslandState::GameBar
                 || (self.gamebar.carousel_spring.is_settled(0.002, 0.008)
@@ -426,7 +477,7 @@ impl IslandModel {
             self.media.has_media,
             self.compact_media_w_dip,
             new_w,
-            SHADOW_MARGIN,
+            TOP_PAD_NORMAL,
             0.0,
         );
         self.pill_spring.set_target(target);
@@ -437,9 +488,14 @@ impl IslandModel {
         if next != IslandState::Toast {
             self.toast = None;
         }
+        if next != IslandState::AppLaunch {
+            self.app_launch = None;
+        }
         let mode = match next {
             IslandState::GameBar => StageMode::GameBarStage,
-            IslandState::Expanded | IslandState::Toast => StageMode::FullStage,
+            IslandState::Expanded | IslandState::Toast | IslandState::AppLaunch => {
+                StageMode::FullStage
+            }
             IslandState::Peek => StageMode::TightPeek,
             IslandState::Compact if self.media.has_media => StageMode::TightCompactMedia,
             IslandState::Compact => StageMode::TightCompact,
@@ -452,7 +508,7 @@ impl IslandModel {
             self.media.has_media,
             self.compact_media_w_dip,
             sw,
-            SHADOW_MARGIN,
+            TOP_PAD_NORMAL,
             0.0,
         );
         self.pill_spring.snap(target);
@@ -463,11 +519,14 @@ impl IslandModel {
         if next != IslandState::Toast {
             self.toast = None;
         }
+        if next != IslandState::AppLaunch {
+            self.app_launch = None;
+        }
         let params = match next {
             IslandState::Expanded => SPRING_EXPAND,
             IslandState::GameBar => SPRING_GAMEBAR,
             IslandState::Peek => SPRING_PEEK,
-            IslandState::Toast => SPRING_TOAST,
+            IslandState::Toast | IslandState::AppLaunch => SPRING_TOAST,
             IslandState::Compact => SPRING_COLLAPSE,
         };
         self.active_spring = params;
@@ -477,7 +536,10 @@ impl IslandModel {
             let (gw, gh) = stage_size_for_mode(StageMode::GameBarStage);
             self.sync_stage_size(gw, gh);
             self.hover_pop_spring.set_target(0.0);
-        } else if matches!(next, IslandState::Expanded | IslandState::Toast) {
+        } else if matches!(
+            next,
+            IslandState::Expanded | IslandState::Toast | IslandState::AppLaunch
+        ) {
             let (mw, mh) = stage_size_for_mode(StageMode::FullStage);
             self.sync_stage_size(mw, mh);
             self.hover_pop_spring.set_target(0.0);
@@ -485,14 +547,24 @@ impl IslandModel {
         if next != IslandState::Expanded {
             self.hovered_action = None;
         }
-        let target = compute_target_pill_with_compact_w(
-            next,
-            self.media.has_media,
-            self.compact_media_w_dip,
-            self.stage_w_dip,
-            SHADOW_MARGIN,
-            0.0,
-        );
+        let target = if next == IslandState::AppLaunch
+            && self.app_launch.as_ref().is_some_and(|a| a.kind == AppLaunchKind::Pulse)
+        {
+            let x = ((self.stage_w_dip - APP_LAUNCH_PULSE_W) * 0.5).max(0.0);
+            PillGeometry {
+                rect: RectF::new(x, TOP_PAD_NORMAL, APP_LAUNCH_PULSE_W, APP_LAUNCH_PULSE_H),
+                radius: APP_LAUNCH_PULSE_RADIUS,
+            }
+        } else {
+            compute_target_pill_with_compact_w(
+                next,
+                self.media.has_media,
+                self.compact_media_w_dip,
+                self.stage_w_dip,
+                TOP_PAD_NORMAL,
+                0.0,
+            )
+        };
         self.pill_spring.set_target(target);
     }
 
@@ -520,11 +592,40 @@ impl IslandModel {
         subtitle: impl Into<String>,
         duration_sec: f32,
     ) {
-        if self.state != IslandState::Toast {
+        self.trigger_toast_kind(title, subtitle, duration_sec, ToastKind::Info, None, None);
+    }
+
+    pub fn trigger_toast_kind(
+        &mut self,
+        title: impl Into<String>,
+        subtitle: impl Into<String>,
+        duration_sec: f32,
+        kind: ToastKind,
+        accent: Option<ColorRgba>,
+        action_path: Option<String>,
+    ) {
+        if !matches!(self.state, IslandState::Toast | IslandState::AppLaunch) {
             self.return_state = self.state;
         }
-        self.toast = Some(ToastData::new(title, subtitle, duration_sec));
+        self.app_launch = None;
+        self.toast = Some(ToastData::with_kind(
+            title,
+            subtitle,
+            duration_sec,
+            kind,
+            accent,
+            action_path,
+        ));
         self.transition_to(IslandState::Toast);
+    }
+
+    pub fn trigger_app_launch(&mut self, spec: AppLaunchSpec) {
+        if !matches!(self.state, IslandState::Toast | IslandState::AppLaunch) {
+            self.return_state = self.state;
+        }
+        self.toast = None;
+        self.app_launch = Some(AppLaunchData::from_spec(spec));
+        self.transition_to(IslandState::AppLaunch);
     }
 
     /// Handles UI-only expanded actions; platform-backed actions are dispatched by `ailand-platform`.
@@ -568,6 +669,20 @@ impl IslandModel {
                 self.transition_to(back);
                 return true;
             }
+        } else if self.state == IslandState::AppLaunch {
+            if let Some(launch) = self.app_launch.as_mut() {
+                launch.elapsed_sec += clamped_dt;
+                if launch.elapsed_sec >= launch.total_sec {
+                    let back = self.return_state;
+                    self.transition_to(back);
+                    return true;
+                }
+                toast_active = true;
+            } else {
+                let back = self.return_state;
+                self.transition_to(back);
+                return true;
+            }
         }
 
         let mut burst_active = false;
@@ -593,7 +708,7 @@ mod tests {
         compute_stage_bounds, compute_stage_bounds_for_mode, compute_target_pill,
         hit_test_expanded, rounded_rect_contains, ExpandedButtons, ScreenRect, COMPACT_H,
         COMPACT_MEDIA_W, COMPACT_W, EXPANDED_H, EXPANDED_W, HOVER_POP_H, HOVER_POP_W,
-        OVERSHOOT_PAD, PEEK_H, PEEK_W,
+        OVERSHOOT_PAD, PEEK_H, PEEK_W, SHADOW_MARGIN, TOP_MARGIN,
     };
 
     #[test]
@@ -629,14 +744,14 @@ mod tests {
         assert!(cw < ew);
         assert!(ch < eh);
         assert_eq!(cw as f32, COMPACT_W + 76.0 + HOVER_POP_W + SHADOW_MARGIN * 2.0);
-        assert_eq!(ch as f32, COMPACT_H + HOVER_POP_H + SHADOW_MARGIN * 2.0);
+        assert_eq!(ch as f32, COMPACT_H + HOVER_POP_H + SHADOW_MARGIN * 2.0 + TOP_MARGIN);
         assert_eq!(
             ew as f32,
             EXPANDED_W + OVERSHOOT_PAD * 2.0 + SHADOW_MARGIN * 2.0
         );
         assert_eq!(
             eh as f32,
-            EXPANDED_H + OVERSHOOT_PAD * 2.0 + SHADOW_MARGIN * 2.0
+            EXPANDED_H + OVERSHOOT_PAD * 2.0 + SHADOW_MARGIN * 2.0 + TOP_MARGIN
         );
         assert_eq!(cx + cw / 2, 1280);
         assert_eq!(ex + ew / 2, 1280);
@@ -717,7 +832,9 @@ mod tests {
 
         let screen = ScreenRect { left: 0, top: 0, width: 2560, height: 1440 };
         let (_px, py, _pw, _ph) = compute_stage_bounds_for_mode(StageMode::TightPeek, screen, 1.0, 0.0);
+        let (_cx, cy, _cw, _ch) = compute_stage_bounds_for_mode(StageMode::TightCompact, screen, 1.0, 0.0);
         assert_eq!(py, screen.top);
+        assert_eq!(cy, screen.top);
 
         model.trigger_toast("Hi", "Test", 1.0);
         for _ in 0..200 {

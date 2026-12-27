@@ -5,8 +5,8 @@ use std::ptr;
 
 use windows::core::{s, w, GUID, PCWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, FreeLibrary, GetLastError, ERROR_IO_PENDING, GENERIC_READ, GENERIC_WRITE,
-    HANDLE, HMODULE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+    CloseHandle, FreeLibrary, GetLastError, ERROR_IO_INCOMPLETE, ERROR_IO_PENDING, GENERIC_READ,
+    GENERIC_WRITE, HANDLE, HMODULE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, ReadFile, WriteFile, FILE_FLAG_OVERLAPPED, FILE_SHARE_READ, FILE_SHARE_WRITE,
@@ -14,19 +14,20 @@ use windows::Win32::Storage::FileSystem::{
 };
 use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
-use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+use windows::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForSingleObject};
 
 use super::parser::{
     build_dualsense_rumble_report, build_dualshock4_rumble_report, parse_dualsense_report,
     parse_dualshock4_report, UnifiedGamepadInput,
 };
+use super::ControllerSnapshot;
 
 const SONY_VID: u16 = 0x054C;
 const DIGCF_PRESENT: u32 = 0x02;
 const DIGCF_DEVICEINTERFACE: u32 = 0x10;
+const MAX_DRAIN_PACKETS: usize = 8;
 
 fn sony_pid_info(pid: u16) -> Option<(&'static str, bool)> {
-    // Returns (name, is_dualsense)
     match pid {
         0x0CE6 => Some(("DualSense", true)),
         0x0DF2 => Some(("DualSense Edge", true)),
@@ -53,6 +54,7 @@ struct HiddAttributes {
     version_number: u16,
 }
 
+/// Win32 `HIDP_CAPS` = 32 `u16` fields (64 bytes exact).
 #[repr(C)]
 #[derive(Default)]
 struct HidpCaps {
@@ -62,12 +64,17 @@ struct HidpCaps {
     output_report_byte_length: u16,
     feature_report_byte_length: u16,
     reserved: [u16; 17],
-    rest: [u16; 9],
+    rest: [u16; 10],
 }
 
-type SetupDiGetClassDevsWFn = unsafe extern "system" fn(*const GUID, PCWSTR, *mut c_void, u32) -> HANDLE;
-type SetupDiEnumDeviceInterfacesFn = unsafe extern "system" fn(HANDLE, *const c_void, *const GUID, u32, *mut SpDeviceInterfaceData) -> i32;
-type SetupDiGetDeviceInterfaceDetailWFn = unsafe extern "system" fn(HANDLE, *const SpDeviceInterfaceData, *mut c_void, u32, *mut u32, *mut c_void) -> i32;
+const _: () = assert!(std::mem::size_of::<HidpCaps>() == 64);
+
+type SetupDiGetClassDevsWFn =
+    unsafe extern "system" fn(*const GUID, PCWSTR, *mut c_void, u32) -> HANDLE;
+type SetupDiEnumDeviceInterfacesFn =
+    unsafe extern "system" fn(HANDLE, *const c_void, *const GUID, u32, *mut SpDeviceInterfaceData) -> i32;
+type SetupDiGetDeviceInterfaceDetailWFn =
+    unsafe extern "system" fn(HANDLE, *const SpDeviceInterfaceData, *mut c_void, u32, *mut u32, *mut c_void) -> i32;
 type SetupDiDestroyDeviceInfoListFn = unsafe extern "system" fn(HANDLE) -> i32;
 
 type HidDGetHidGuidFn = unsafe extern "system" fn(*mut GUID);
@@ -76,7 +83,6 @@ type HidDGetPreparsedDataFn = unsafe extern "system" fn(HANDLE, *mut *mut c_void
 type HidDFreePreparsedDataFn = unsafe extern "system" fn(*mut c_void) -> i32;
 type HidPGetCapsFn = unsafe extern "system" fn(*mut c_void, *mut HidpCaps) -> i32;
 type HidDGetFeatureFn = unsafe extern "system" fn(HANDLE, *mut c_void, u32) -> i32;
-type HidDFlushQueueFn = unsafe extern "system" fn(HANDLE) -> i32;
 
 struct HidApi {
     _setupapi: HMODULE,
@@ -91,7 +97,6 @@ struct HidApi {
     free_preparsed: HidDFreePreparsedDataFn,
     get_caps: HidPGetCapsFn,
     get_feature: HidDGetFeatureFn,
-    flush_queue: HidDFlushQueueFn,
 }
 
 impl HidApi {
@@ -108,7 +113,9 @@ impl HidApi {
             macro_rules! load_fn {
                 ($lib:expr, $name:literal, $ty:ty) => {
                     match GetProcAddress($lib, s!($name)) {
-                        Some(p) => std::mem::transmute::<unsafe extern "system" fn() -> isize, $ty>(p),
+                        Some(p) => {
+                            std::mem::transmute::<unsafe extern "system" fn() -> isize, $ty>(p)
+                        }
                         None => {
                             let _ = FreeLibrary(hid);
                             let _ = FreeLibrary(setupapi);
@@ -130,7 +137,6 @@ impl HidApi {
                 free_preparsed: load_fn!(hid, "HidD_FreePreparsedData", HidDFreePreparsedDataFn),
                 get_caps: load_fn!(hid, "HidP_GetCaps", HidPGetCapsFn),
                 get_feature: load_fn!(hid, "HidD_GetFeature", HidDGetFeatureFn),
-                flush_queue: load_fn!(hid, "HidD_FlushQueue", HidDFlushQueueFn),
             })
         }
     }
@@ -146,6 +152,7 @@ impl Drop for HidApi {
 }
 
 pub(super) struct SonyHidDevice {
+    pub(super) path_low: String,
     pub(super) handle: HANDLE,
     pub(super) name: &'static str,
     pub(super) is_dualsense: bool,
@@ -156,15 +163,28 @@ pub(super) struct SonyHidDevice {
     read_buf: Vec<u8>,
     read_pending: bool,
     pub(super) disconnected: bool,
+    pub(super) battery_percent: Option<u8>,
+    pub(super) battery_charging: bool,
     last_input: Option<UnifiedGamepadInput>,
 }
 
 unsafe impl Send for SonyHidDevice {}
 
 impl SonyHidDevice {
+    fn parse_slice(&self, slice: &[u8]) -> Option<UnifiedGamepadInput> {
+        if self.is_dualsense {
+            parse_dualsense_report(slice, self.is_bt)
+        } else {
+            parse_dualshock4_report(slice, self.is_bt)
+        }
+    }
+
     fn arm_read(&mut self) {
         if self.disconnected {
             return;
+        }
+        unsafe {
+            let _ = ResetEvent(self.read_event);
         }
         self.read_ov = OVERLAPPED {
             hEvent: self.read_event,
@@ -179,7 +199,10 @@ impl SonyHidDevice {
                 Some(&mut self.read_ov),
             )
         };
-        if res.is_ok() || unsafe { GetLastError() } == ERROR_IO_PENDING {
+        if res.is_ok() {
+            // Completed synchronously; process right away on next poll check.
+            self.read_pending = true;
+        } else if unsafe { GetLastError() } == ERROR_IO_PENDING {
             self.read_pending = true;
         } else {
             self.read_pending = false;
@@ -187,36 +210,46 @@ impl SonyHidDevice {
         }
     }
 
-    fn poll_input(&mut self, api: &HidApi) -> Option<UnifiedGamepadInput> {
+    fn poll_input(&mut self) -> Option<UnifiedGamepadInput> {
         if self.disconnected {
             return None;
         }
-        if !self.read_pending {
+        for _ in 0..MAX_DRAIN_PACKETS {
+            if !self.read_pending {
+                self.arm_read();
+                if !self.read_pending {
+                    break;
+                }
+            }
+            if unsafe { WaitForSingleObject(self.read_event, 0) } != WAIT_OBJECT_0 {
+                break;
+            }
+            let mut n_read = 0u32;
+            let ok = unsafe { GetOverlappedResult(self.handle, &self.read_ov, &mut n_read, false) };
+            if ok.is_err() {
+                let err = unsafe { GetLastError() };
+                if err == ERROR_IO_INCOMPLETE {
+                    // Spurious wakeup or still completing — keep read armed.
+                    break;
+                }
+                self.read_pending = false;
+                self.disconnected = true;
+                return None;
+            }
+            self.read_pending = false;
+            if n_read == 0 {
+                self.disconnected = true;
+                return None;
+            }
+            let slice = &self.read_buf[..(n_read as usize).min(self.read_buf.len())];
+            if let Some(parsed) = self.parse_slice(slice) {
+                if parsed.battery_percent.is_some() {
+                    self.battery_percent = parsed.battery_percent;
+                    self.battery_charging = parsed.battery_charging;
+                }
+                self.last_input = Some(parsed);
+            }
             self.arm_read();
-            return self.last_input;
-        }
-        if unsafe { WaitForSingleObject(self.read_event, 0) } != WAIT_OBJECT_0 {
-            return self.last_input;
-        }
-        let mut n_read = 0u32;
-        let ok = unsafe { GetOverlappedResult(self.handle, &self.read_ov, &mut n_read, false) };
-        self.read_pending = false;
-        if ok.is_err() || n_read == 0 {
-            self.disconnected = true;
-            return None;
-        }
-        let slice = &self.read_buf[..(n_read as usize).min(self.read_buf.len())];
-        let parsed = if self.is_dualsense {
-            parse_dualsense_report(slice, self.is_bt)
-        } else {
-            parse_dualshock4_report(slice, self.is_bt)
-        };
-        unsafe {
-            let _ = (api.flush_queue)(self.handle);
-        }
-        self.arm_read();
-        if parsed.is_some() {
-            self.last_input = parsed;
         }
         self.last_input
     }
@@ -255,7 +288,13 @@ impl Drop for SonyHidDevice {
     }
 }
 
-pub(super) fn write_sony_rumble(handle_raw: isize, is_dualsense: bool, is_bt: bool, left: f32, right: f32) {
+pub(super) fn write_sony_rumble(
+    handle_raw: isize,
+    is_dualsense: bool,
+    is_bt: bool,
+    left: f32,
+    right: f32,
+) {
     if handle_raw == 0 {
         return;
     }
@@ -299,9 +338,6 @@ impl SonyHidBackend {
 
     pub(super) fn rescan(&mut self) {
         self.devices.retain_mut(|d| d.is_alive(&self.api));
-        if !self.devices.is_empty() {
-            return;
-        }
         unsafe {
             let mut guid = GUID::default();
             (self.api.get_hid_guid)(&mut guid);
@@ -322,7 +358,14 @@ impl SonyHidBackend {
             while (self.api.enum_ifaces)(h_info, ptr::null(), &guid, idx, &mut iface) != 0 {
                 idx += 1;
                 let mut req = 0u32;
-                let _ = (self.api.get_detail)(h_info, &iface, ptr::null_mut(), 0, &mut req, ptr::null_mut());
+                let _ = (self.api.get_detail)(
+                    h_info,
+                    &iface,
+                    ptr::null_mut(),
+                    0,
+                    &mut req,
+                    ptr::null_mut(),
+                );
                 if req <= 4 {
                     continue;
                 }
@@ -355,6 +398,9 @@ impl SonyHidBackend {
                         && !low.contains("05c4")
                         && !low.contains("09cc"))
                 {
+                    continue;
+                }
+                if self.devices.iter().any(|d| d.path_low == low) {
                     continue;
                 }
                 let mut wide_path = path_u16;
@@ -406,18 +452,23 @@ impl SonyHidBackend {
                     let _ = CloseHandle(h_dev);
                     continue;
                 }
-                let is_bt = caps.input_report_byte_length > 64 || low.contains("{00001124-");
+                let is_bt = caps.input_report_byte_length > 64
+                    || low.contains("{00001124-")
+                    || low.contains("bthenum");
                 if is_bt {
-                    let feat_len = (caps.feature_report_byte_length as usize).max(if is_dualsense { 41 } else { 37 });
+                    let feat_len = (caps.feature_report_byte_length as usize)
+                        .max(if is_dualsense { 41 } else { 37 });
                     let mut feat = vec![0u8; feat_len];
                     feat[0] = if is_dualsense { 0x05 } else { 0x02 };
-                    let _ = (self.api.get_feature)(h_dev, feat.as_mut_ptr().cast(), feat_len as u32);
+                    let _ =
+                        (self.api.get_feature)(h_dev, feat.as_mut_ptr().cast(), feat_len as u32);
                 }
                 let Ok(read_event) = CreateEventW(None, true, false, None) else {
                     let _ = CloseHandle(h_dev);
                     continue;
                 };
                 let mut dev = SonyHidDevice {
+                    path_low: low,
                     handle: h_dev,
                     name,
                     is_dualsense,
@@ -428,6 +479,8 @@ impl SonyHidBackend {
                     read_buf: vec![0u8; (caps.input_report_byte_length as usize).max(64)],
                     read_pending: false,
                     disconnected: false,
+                    battery_percent: None,
+                    battery_charging: false,
                     last_input: None,
                 };
                 dev.arm_read();
@@ -437,17 +490,18 @@ impl SonyHidBackend {
         }
     }
 
-    pub(super) fn poll_first(&mut self) -> Option<UnifiedGamepadInput> {
-        let mut out = None;
+    pub(super) fn poll_all(&mut self) -> Option<UnifiedGamepadInput> {
+        let mut merged: Option<UnifiedGamepadInput> = None;
         for d in &mut self.devices {
-            if let Some(inp) = d.poll_input(&self.api) {
-                if out.is_none() {
-                    out = Some(inp);
-                }
+            if let Some(inp) = d.poll_input() {
+                merged = Some(match merged {
+                    Some(prev) => prev.merge(inp),
+                    None => inp,
+                });
             }
         }
         self.devices.retain(|d| !d.disconnected);
-        out
+        merged
     }
 
     pub(super) fn writable_targets(&self) -> Vec<(isize, bool, bool)> {
@@ -458,9 +512,23 @@ impl SonyHidBackend {
             .collect()
     }
 
+    pub(super) fn device_snapshots(&self) -> Vec<ControllerSnapshot> {
+        self.devices
+            .iter()
+            .filter(|d| !d.disconnected)
+            .map(|d| ControllerSnapshot {
+                key: format!("sony:{}", d.path_low),
+                name: d.name.to_string(),
+                transport: if d.is_bt { "Bluetooth" } else { "USB" },
+                battery_percent: d.battery_percent,
+                battery_charging: d.battery_charging,
+            })
+            .collect()
+    }
+
     pub(super) fn summary(&self) -> Option<String> {
-        self.devices.first().map(|d| {
-            format!("{} ({})", d.name, if d.is_bt { "BT" } else { "USB" })
-        })
+        self.devices
+            .first()
+            .map(|d| format!("{} ({})", d.name, if d.is_bt { "BT" } else { "USB" }))
     }
 }

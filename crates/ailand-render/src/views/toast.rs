@@ -1,12 +1,168 @@
-//! Ephemeral toast notification renderer.
+//! Enriched ephemeral toast notification renderer with category icons & accents.
+//! ZERO `dc.PushLayer` calls.
 
-use ailand_core::{ColorRgba, IslandModel, RectF, ThemeSpec};
+use ailand_core::{ColorRgba, IslandModel, RectF, ThemeSpec, ToastKind};
 use windows::core::Result;
 use windows::Win32::Graphics::Direct2D::{ID2D1DeviceContext, ID2D1SolidColorBrush, D2D1_ELLIPSE};
 use windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_ALIGNMENT_LEADING;
 use windows_numerics::Vector2;
 
-use super::{draw_text, rounded_rect, set_color};
+use super::{draw_text, paint_soft_spot, rounded_rect, set_color};
+
+fn toast_accent(kind: ToastKind, custom: Option<ColorRgba>, fallback: ColorRgba) -> ColorRgba {
+    if let Some(c) = custom {
+        return c;
+    }
+    match kind {
+        ToastKind::Info => fallback,
+        ToastKind::Otp => ColorRgba::from_hex(0x34D399, 1.0),
+        ToastKind::Gamepad => ColorRgba::from_hex(0x818CF8, 1.0),
+        ToastKind::Power => ColorRgba::from_hex(0xFBBF24, 1.0),
+        ToastKind::Download => ColorRgba::from_hex(0x38BDF8, 1.0),
+        ToastKind::Notification => ColorRgba::from_hex(0xA78BFA, 1.0),
+    }
+}
+
+fn draw_kind_glyph(
+    dc: &ID2D1DeviceContext,
+    brush: &ID2D1SolidColorBrush,
+    cx: f32,
+    cy: f32,
+    kind: ToastKind,
+    col: ColorRgba,
+) {
+    let b = set_color(brush, col);
+    unsafe {
+        match kind {
+            ToastKind::Info => {
+                dc.FillEllipse(
+                    &D2D1_ELLIPSE { point: Vector2 { X: cx, Y: cy }, radiusX: 4.5, radiusY: 4.5 },
+                    b,
+                );
+            }
+            ToastKind::Otp => {
+                // Minimal key glyph
+                dc.DrawEllipse(
+                    &D2D1_ELLIPSE {
+                        point: Vector2 { X: cx - 3.2, Y: cy },
+                        radiusX: 3.1,
+                        radiusY: 3.1,
+                    },
+                    b,
+                    1.6,
+                    None,
+                );
+                dc.DrawLine(
+                    Vector2 { X: cx, Y: cy },
+                    Vector2 { X: cx + 6.2, Y: cy },
+                    b,
+                    1.6,
+                    None,
+                );
+                dc.DrawLine(
+                    Vector2 { X: cx + 4.4, Y: cy },
+                    Vector2 { X: cx + 4.4, Y: cy + 2.8 },
+                    b,
+                    1.5,
+                    None,
+                );
+            }
+            ToastKind::Gamepad => {
+                dc.DrawRoundedRectangle(
+                    &rounded_rect(RectF::new(cx - 6.5, cy - 3.8, 13.0, 7.6), 3.2),
+                    b,
+                    1.4,
+                    None,
+                );
+                dc.DrawLine(
+                    Vector2 { X: cx - 4.0, Y: cy },
+                    Vector2 { X: cx - 1.4, Y: cy },
+                    b,
+                    1.2,
+                    None,
+                );
+                dc.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: Vector2 { X: cx + 3.4, Y: cy },
+                        radiusX: 1.0,
+                        radiusY: 1.0,
+                    },
+                    b,
+                );
+            }
+            ToastKind::Power => {
+                // Minimal battery silhouette + core fill
+                dc.DrawRoundedRectangle(
+                    &rounded_rect(RectF::new(cx - 6.5, cy - 3.6, 11.4, 7.2), 1.8),
+                    b,
+                    1.3,
+                    None,
+                );
+                dc.FillRectangle(
+                    &super::to_d2d_rect(RectF::new(cx + 5.2, cy - 1.6, 1.8, 3.2)),
+                    b,
+                );
+                dc.FillRoundedRectangle(
+                    &rounded_rect(RectF::new(cx - 4.6, cy - 1.8, 6.2, 3.6), 0.8),
+                    b,
+                );
+            }
+            ToastKind::Download => {
+                dc.DrawLine(
+                    Vector2 { X: cx, Y: cy - 5.2 },
+                    Vector2 { X: cx, Y: cy + 2.6 },
+                    b,
+                    1.6,
+                    None,
+                );
+                dc.DrawLine(
+                    Vector2 { X: cx - 3.6, Y: cy - 0.6 },
+                    Vector2 { X: cx, Y: cy + 3.0 },
+                    b,
+                    1.6,
+                    None,
+                );
+                dc.DrawLine(
+                    Vector2 { X: cx + 3.6, Y: cy - 0.6 },
+                    Vector2 { X: cx, Y: cy + 3.0 },
+                    b,
+                    1.6,
+                    None,
+                );
+                dc.DrawLine(
+                    Vector2 { X: cx - 5.2, Y: cy + 5.2 },
+                    Vector2 { X: cx + 5.2, Y: cy + 5.2 },
+                    b,
+                    1.5,
+                    None,
+                );
+            }
+            ToastKind::Notification => {
+                dc.DrawRoundedRectangle(
+                    &rounded_rect(RectF::new(cx - 4.5, cy - 4.8, 9.0, 8.0), 4.0),
+                    b,
+                    1.4,
+                    None,
+                );
+                dc.DrawLine(
+                    Vector2 { X: cx - 5.8, Y: cy + 3.4 },
+                    Vector2 { X: cx + 5.8, Y: cy + 3.4 },
+                    b,
+                    1.4,
+                    None,
+                );
+                dc.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: Vector2 { X: cx, Y: cy + 5.3 },
+                        radiusX: 1.3,
+                        radiusY: 1.3,
+                    },
+                    b,
+                );
+            }
+        }
+    }
+}
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn paint_toast(
@@ -15,6 +171,7 @@ pub(super) fn paint_toast(
     scratch: &mut Vec<u16>,
     formats: &crate::d2d::TextFormats,
     pill: RectF,
+    pill_radius: f32,
     model: &IslandModel,
     theme: ThemeSpec,
     accent_col: ColorRgba,
@@ -24,18 +181,35 @@ pub(super) fn paint_toast(
     let Some(toast) = model.toast.as_ref() else {
         return Ok(());
     };
+    let cat_col = toast_accent(toast.kind, toast.accent, accent_col);
+    let _ = paint_soft_spot(
+        dc,
+        pill,
+        pill_radius,
+        pill.x + 28.0,
+        pill.center_y(),
+        72.0,
+        42.0,
+        cat_col,
+        0.24 * alpha,
+    );
+
     let cx = pill.x + 26.0;
     let cy = pill.center_y();
     unsafe {
         dc.FillEllipse(
-            &D2D1_ELLIPSE { point: Vector2 { X: cx, Y: cy }, radiusX: 12.0, radiusY: 12.0 },
-            set_color(brush, accent_col.with_alpha(0.24 * alpha)),
+            &D2D1_ELLIPSE { point: Vector2 { X: cx, Y: cy }, radiusX: 13.0, radiusY: 13.0 },
+            set_color(brush, cat_col.with_alpha(0.22 * alpha)),
         );
-        dc.FillEllipse(
-            &D2D1_ELLIPSE { point: Vector2 { X: cx, Y: cy }, radiusX: 5.0, radiusY: 5.0 },
-            set_color(brush, accent_col.with_alpha(alpha)),
+        dc.DrawEllipse(
+            &D2D1_ELLIPSE { point: Vector2 { X: cx, Y: cy }, radiusX: 13.0, radiusY: 13.0 },
+            set_color(brush, cat_col.with_alpha(0.45 * alpha)),
+            0.9,
+            None,
         );
     }
+    draw_kind_glyph(dc, brush, cx, cy, toast.kind, cat_col.with_alpha(alpha));
+
     draw_text(
         dc,
         scratch,
@@ -63,7 +237,7 @@ pub(super) fn paint_toast(
         unsafe {
             dc.FillRoundedRectangle(
                 &rounded_rect(RectF::new(pill.x + 24.0, pill.bottom() - 4.5, bar_w, 2.2), 1.1),
-                set_color(brush, accent_col.with_alpha(alpha)),
+                set_color(brush, cat_col.with_alpha(alpha)),
             );
         }
     }

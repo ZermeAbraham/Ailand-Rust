@@ -57,6 +57,7 @@ impl SmtcWorker {
         let playing_cb = Arc::new(on_playing_changed);
         let thread = thread::Builder::new()
             .name("ailand-smtc".into())
+            .stack_size(256 * 1024)
             .spawn(move || {
                 let com_ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
                 run_smtc_loop(hwnd_raw, notify_msg, shared_snap, rx, tx_clone, playing_cb);

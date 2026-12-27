@@ -1,6 +1,6 @@
 //! Passive zero-polling foreground tracker via `SetWinEventHook`.
 //! Distinguishes real games (`Game`), top-tab/maximized browsers & non-game fullscreen (`TopEdgePeek`),
-//! and normal desktop windows (`Normal`).
+//! and normal desktop windows (`Normal`). Ignores tool windows, small popups, and transient shells.
 
 use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
 use std::sync::Mutex;
@@ -15,9 +15,10 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, IsZoomed, PostMessageW,
-    EVENT_OBJECT_LOCATIONCHANGE, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MOVESIZEEND,
-    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
+    GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
+    IsWindowVisible, IsZoomed, PostMessageW, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
+    EVENT_SYSTEM_MOVESIZEEND, GWL_EXSTYLE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
+    WS_EX_TOOLWINDOW,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,20 +45,14 @@ const KNOWN_EMULATORS: &[(&str, &str)] = &[
 ];
 
 const TOP_TAB_BROWSER_EXES: &[&str] = &[
-    "chrome.exe",
-    "msedge.exe",
-    "firefox.exe",
-    "brave.exe",
-    "opera.exe",
-    "opera_gx.exe",
-    "vivaldi.exe",
-    "arc.exe",
-    "zen.exe",
-    "librewolf.exe",
-    "waterfox.exe",
-    "thorium.exe",
-    "floorp.exe",
-    "windowsterminal.exe",
+    "chrome.exe", "msedge.exe", "firefox.exe", "brave.exe", "opera.exe", "opera_gx.exe",
+    "vivaldi.exe", "arc.exe", "zen.exe", "librewolf.exe", "waterfox.exe", "thorium.exe",
+    "floorp.exe", "windowsterminal.exe",
+];
+
+const TRANSIENT_SHELL_EXES: &[&str] = &[
+    "searchhost.exe", "shellexperiencehost.exe", "startmenuexperiencehost.exe",
+    "textinputhost.exe", "screenclippinghost.exe", "snippingtool.exe",
 ];
 
 const NON_GAME_APP_EXES: &[&str] = &[
@@ -115,11 +110,7 @@ fn query_exe_path(hwnd: HWND) -> Option<String> {
     }
 }
 
-fn is_fullscreen_or_top_covering(hwnd: HWND) -> (bool, bool) {
-    let mut wr = RECT::default();
-    if unsafe { GetWindowRect(hwnd, &mut wr) }.is_err() {
-        return (false, false);
-    }
+fn is_fullscreen_or_top_covering(hwnd: HWND, wr: RECT) -> (bool, bool) {
     let mon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
     let mut mi = MONITORINFO {
         cbSize: std::mem::size_of::<MONITORINFO>() as u32,
@@ -134,25 +125,42 @@ fn is_fullscreen_or_top_covering(hwnd: HWND) -> (bool, bool) {
         && wr.right >= mr.right - 2
         && wr.bottom >= mr.bottom - 2;
     let center_x = (mr.left + mr.right) / 2;
-    let covers_top_edge = wr.top <= mr.top + 12 && wr.left <= center_x - 100 && wr.right >= center_x + 100;
+    let covers_top_edge =
+        wr.top <= mr.top + 12 && wr.left <= center_x - 100 && wr.right >= center_x + 100;
     (fullscreen, covers_top_edge)
 }
 
-fn classify_hwnd(hwnd: HWND) -> ForegroundKind {
-    let Some(path) = query_exe_path(hwnd) else {
-        return ForegroundKind::Normal;
-    };
+/// Returns `None` for transient popups / tool windows / tiny dialogs so state never flickers.
+fn classify_hwnd(hwnd: HWND) -> Option<ForegroundKind> {
+    if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
+        return None;
+    }
+    let ex_style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
+    if (ex_style & WS_EX_TOOLWINDOW.0) != 0 {
+        return None;
+    }
+    let mut wr = RECT::default();
+    if unsafe { GetWindowRect(hwnd, &mut wr) }.is_err() {
+        return None;
+    }
+    if (wr.right - wr.left) < 240 || (wr.bottom - wr.top) < 140 {
+        return None;
+    }
+    let path = query_exe_path(hwnd)?;
     let low = path.to_ascii_lowercase();
     let exe_name = low.rsplit('\\').next().unwrap_or(&low);
 
+    if TRANSIENT_SHELL_EXES.contains(&exe_name) {
+        return None;
+    }
     for (emu_exe, label) in KNOWN_EMULATORS {
         if exe_name == *emu_exe {
-            return ForegroundKind::Game((*label).to_string());
+            return Some(ForegroundKind::Game((*label).to_string()));
         }
     }
     let is_non_game = NON_GAME_APP_EXES.contains(&exe_name);
     let in_game_dir = GAME_DIR_MARKERS.iter().any(|m| low.contains(m));
-    let (fullscreen, covers_top_edge) = is_fullscreen_or_top_covering(hwnd);
+    let (fullscreen, covers_top_edge) = is_fullscreen_or_top_covering(hwnd, wr);
 
     if in_game_dir || (fullscreen && !is_non_game) {
         let stem = path
@@ -161,18 +169,20 @@ fn classify_hwnd(hwnd: HWND) -> ForegroundKind {
             .unwrap_or("Juego")
             .trim_end_matches(".exe")
             .trim_end_matches(".EXE");
-        return ForegroundKind::Game(stem.to_string());
+        return Some(ForegroundKind::Game(stem.to_string()));
     }
 
     let is_zoomed = unsafe { IsZoomed(hwnd) }.as_bool();
     if fullscreen || (TOP_TAB_BROWSER_EXES.contains(&exe_name) && (is_zoomed || covers_top_edge)) {
-        return ForegroundKind::TopEdgePeek;
+        return Some(ForegroundKind::TopEdgePeek);
     }
-    ForegroundKind::Normal
+    Some(ForegroundKind::Normal)
 }
 
 fn evaluate_and_notify(hwnd: HWND) {
-    let next = classify_hwnd(hwnd);
+    let Some(next) = classify_hwnd(hwnd) else {
+        return;
+    };
     let changed = if let Ok(mut cur) = CURRENT_KIND.lock() {
         if *cur != next {
             *cur = next;
@@ -203,15 +213,12 @@ unsafe extern "system" fn win_event_proc(
     _thread: u32,
     _time: u32,
 ) {
-    if hwnd.0.is_null() {
-        return;
-    }
-    if event == EVENT_OBJECT_LOCATIONCHANGE && (id_object != 0 || hwnd != unsafe { GetForegroundWindow() }) {
+    if hwnd.0.is_null() || id_object != 0 {
         return;
     }
     if matches!(
         event,
-        EVENT_SYSTEM_FOREGROUND | EVENT_SYSTEM_MOVESIZEEND | EVENT_OBJECT_LOCATIONCHANGE
+        EVENT_SYSTEM_FOREGROUND | EVENT_SYSTEM_MOVESIZEEND | EVENT_SYSTEM_MINIMIZEEND
     ) {
         evaluate_and_notify(hwnd);
     }
@@ -231,7 +238,7 @@ impl GameTracker {
             for (lo, hi) in [
                 (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
                 (EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZEEND),
-                (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE),
+                (EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZEEND),
             ] {
                 let h = SetWinEventHook(lo, hi, None, Some(win_event_proc), 0, 0, flags);
                 if !h.0.is_null() {
@@ -250,7 +257,10 @@ impl GameTracker {
     }
 
     pub fn current_state(&self) -> ForegroundKind {
-        CURRENT_KIND.lock().map(|g| g.clone()).unwrap_or(ForegroundKind::Normal)
+        CURRENT_KIND
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or(ForegroundKind::Normal)
     }
 
     pub fn current_game(&self) -> Option<String> {

@@ -118,6 +118,9 @@ fn main() {
     let open_gamebar = args.iter().any(|a| a == "--open-gamebar");
     let gamebar_tab = parse_gamebar_tab(&args);
     let demo_games = args.iter().any(|a| a == "--demo-games");
+    let start_peek = args.iter().any(|a| a == "--start-peek");
+    let demo_app_launch = args.iter().any(|a| a == "--demo-app-launch");
+    let demo_toast = args.iter().any(|a| a == "--demo-toast");
 
     if args.iter().any(|a| a == "--smoke-test") {
         let report_path = parse_report_path(&args);
@@ -152,6 +155,9 @@ fn main() {
         open_gamebar,
         gamebar_tab,
         demo_games,
+        start_peek,
+        demo_app_launch,
+        demo_toast,
     };
     if let Err(err) = IslandApp::run(opts) {
         eprintln!("Ailand Native failed to start: {err}");

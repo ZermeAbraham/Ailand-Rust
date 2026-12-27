@@ -89,6 +89,7 @@ impl HapticEngine {
 
         let spawned = std::thread::Builder::new()
             .name("ailand-haptics".into())
+            .stack_size(256 * 1024)
             .spawn(move || {
                 let mut current: Option<HapticCommand> = None;
                 let mut step_idx = 0usize;

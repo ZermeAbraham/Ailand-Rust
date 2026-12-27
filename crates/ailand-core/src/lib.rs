@@ -1,5 +1,6 @@
 //! Pure Rust core for Ailand Native: themes, media, productivity, gaming, settings, physics, and layout.
 
+pub mod app_launch;
 pub mod gaming;
 pub mod hotkeys;
 pub mod json;
@@ -10,6 +11,12 @@ pub mod productivity;
 pub mod settings;
 pub mod state;
 pub mod theme;
+
+pub use app_launch::{
+    classify_app_launch, AppLaunchData, AppLaunchKind, AppLaunchSpec, APP_LAUNCH_FULL_H,
+    APP_LAUNCH_FULL_RADIUS, APP_LAUNCH_FULL_W, APP_LAUNCH_PULSE_H, APP_LAUNCH_PULSE_RADIUS,
+    APP_LAUNCH_PULSE_W,
+};
 
 pub use gaming::{
     extract_otp_code, parse_profiles_json, serialize_profiles_json, DisplayAudioProfile,
@@ -30,8 +37,9 @@ pub use layout::{
     ExpandedHeaderLayout, HubTab, PillGeometry, RectF, ScreenRect, ShelfLayout, ShelfTileRects,
     StageMode, WeatherLayout, COMPACT_H, COMPACT_MEDIA_H, COMPACT_MEDIA_MAX_W, COMPACT_MEDIA_MIN_W,
     COMPACT_MEDIA_RADIUS, COMPACT_MEDIA_W, COMPACT_RADIUS, COMPACT_W, EXPANDED_H, EXPANDED_RADIUS,
-    EXPANDED_W, HOVER_POP_H, HOVER_POP_W, OVERSHOOT_PAD, PEEK_H, PEEK_RADIUS, PEEK_W,
-    SHADOW_MARGIN, TOAST_H, TOAST_RADIUS, TOAST_W, TOP_MARGIN,
+    EXPANDED_W, HOVER_POP_H, HOVER_POP_W, OVERSHOOT_PAD, PEEK_H, PEEK_MEDIA_H, PEEK_MEDIA_W,
+    PEEK_RADIUS, PEEK_W, SHADOW_MARGIN, TOAST_H, TOAST_RADIUS, TOAST_W, TOP_MARGIN,
+    TOP_PAD_NORMAL,
 };
 pub use media::{
     active_lyric_at, build_aura_wash, extract_aura_palette, extract_dominant_color,
@@ -49,5 +57,5 @@ pub use productivity::{
     WeatherHour, WeatherIcon, WeatherSnapshot, CLIPBOARD_VISIBLE_ROWS, SHELF_VISIBLE_TILES,
 };
 pub use settings::{AppSettings, SettingsSection};
-pub use state::{IslandModel, IslandState, ToastData};
+pub use state::{IslandModel, IslandState, ToastData, ToastKind};
 pub use theme::{theme_spec, ColorRgba, ThemeId, ThemeSpec};

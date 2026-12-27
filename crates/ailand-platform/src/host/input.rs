@@ -46,7 +46,9 @@ impl AppState {
                         .is_some()
                 }),
             IslandState::Expanded => self.model.hovered && self.model.hovered_action.is_some(),
-            IslandState::Compact | IslandState::Peek | IslandState::Toast => self.model.hovered,
+            IslandState::Compact | IslandState::Peek | IslandState::Toast | IslandState::AppLaunch => {
+                self.model.hovered
+            }
         }
     }
 
@@ -286,7 +288,21 @@ impl AppState {
             return;
         }
         match self.model.state {
-            IslandState::Peek | IslandState::Compact | IslandState::Toast => {
+            IslandState::Toast => {
+                if let Some(path) = self
+                    .model
+                    .toast
+                    .as_ref()
+                    .and_then(|t| t.action_path.clone())
+                {
+                    ShelfService::open_item(&path);
+                    let back = self.idle_return_state();
+                    self.transition_to(back);
+                } else {
+                    self.transition_to(IslandState::Expanded);
+                }
+            }
+            IslandState::Peek | IslandState::Compact | IslandState::AppLaunch => {
                 self.transition_to(IslandState::Expanded);
             }
             IslandState::Expanded => {

@@ -53,6 +53,7 @@ impl AudioVisualizer {
                 let stop = Arc::clone(&self.stop_flag);
                 self.worker = thread::Builder::new()
                     .name("ailand-wasapi".into())
+                    .stack_size(256 * 1024)
                     .spawn(move || run_loopback(bars, stop))
                     .ok();
             }

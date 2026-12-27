@@ -2,12 +2,18 @@
 //! (`IslandState::GameBar` inside the main island — 0 extra RenderEngine!), TV mode,
 //! calibrated monotonic haptics, and background Display/HDR workers.
 
-use ailand_core::{DisplayAudioProfile, GameBarTab, GameEntry, IslandState, MediaArtwork, ColorRgba};
+use ailand_core::{
+    ColorRgba, DisplayAudioProfile, GameBarTab, GameEntry, IslandState, MediaArtwork, ToastKind,
+};
 use ailand_gaming::{
     apply_profile, decode_game_cover_wic, find_playnite_exe, launch_game,
-    launch_or_focus_playnite, scan_installed_games, toggle_monitor_hdr, ForegroundKind,
-    GameTracker, GamepadAction, GamepadInput, HapticPattern,
+    launch_or_focus_playnite, scan_installed_games, toggle_monitor_hdr, ControllerEvent,
+    ForegroundKind, GameTracker, GamepadAction, GamepadInput, HapticPattern,
 };
+use crate::services::{
+    raw_input_is_consumer_home, register_gamepad_raw_input, unregister_gamepad_raw_input,
+};
+use std::time::{Duration, Instant};
 use ailand_render::GameBarHit;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -32,21 +38,48 @@ const VK_E: usize = 0x45;
 
 impl AppState {
     pub(super) fn start_gaming_monitors(&mut self) {
-        if self.game_tracker.is_none() && (self.model.settings.mod_gaming || self.model.settings.smart_browser_peek) {
+        if self.game_tracker.is_none()
+            && (self.model.settings.mod_gaming || self.model.settings.smart_browser_peek)
+        {
             self.game_tracker = GameTracker::start(self.hwnd.0 as isize, WM_APP_GAME_STATE);
         }
+        if self.model.settings.mod_gaming && !self.raw_input_registered {
+            register_gamepad_raw_input(self.hwnd);
+            self.raw_input_registered = true;
+        }
         self.refresh_gamepad_presence();
+        self.gamepad_initialized = true;
         self.on_game_state_changed();
     }
 
     pub(super) fn stop_gaming_monitors(&mut self) {
         self.game_tracker = None;
+        self.cancel_fg_debounce();
+        if self.raw_input_registered {
+            unregister_gamepad_raw_input();
+            self.raw_input_registered = false;
+        }
         self.set_gp_combo_timer(false);
         self.set_gamebar_input_timer(false);
         if let Some(ref gp) = self.gamepad {
             gp.stop_rumble();
         }
         self.gamepad = None;
+        self.gamepad_initialized = false;
+    }
+
+    pub(super) fn on_raw_input(&mut self, lparam: LPARAM) {
+        if !self.model.settings.mod_gaming || !raw_input_is_consumer_home(lparam) {
+            return;
+        }
+        let now = Instant::now();
+        let cooled = self
+            .last_raw_home
+            .is_none_or(|t| now.duration_since(t) >= Duration::from_millis(350));
+        if cooled {
+            self.last_raw_home = Some(now);
+            self.toggle_gamebar(GameBarTab::Utilities);
+        }
     }
 
     pub(super) fn refresh_gamepad_presence(&mut self) {
@@ -55,16 +88,51 @@ impl AppState {
             self.gamepad = None;
             return;
         }
-        if let Some(ref mut gp) = self.gamepad {
-            gp.rescan_devices();
+        let events = if let Some(ref mut gp) = self.gamepad {
+            gp.rescan_and_diff()
         } else {
             self.gamepad = GamepadInput::try_load();
-        }
+            Vec::new()
+        };
         let connected = self
             .gamepad
             .as_ref()
             .is_some_and(GamepadInput::has_any_connected);
         self.set_gp_combo_timer(connected);
+
+        if self.gamepad_initialized && !self.model.in_game_hidden && self.model.state != IslandState::GameBar {
+            for ev in events {
+                match ev {
+                    ControllerEvent::Connected(snap) => {
+                        let sub = match snap.battery_percent {
+                            Some(p) if snap.battery_charging => {
+                                format!("{} · Cargando {p}%", snap.transport)
+                            }
+                            Some(p) => format!("{} · Batería {p}%", snap.transport),
+                            None => snap.transport.to_string(),
+                        };
+                        self.trigger_toast_kind(
+                            &format!("{} conectado", snap.name),
+                            &sub,
+                            3.0,
+                            ToastKind::Gamepad,
+                            None,
+                            None,
+                        );
+                    }
+                    ControllerEvent::Disconnected(name) => {
+                        self.trigger_toast_kind(
+                            &format!("{name} desconectado"),
+                            "Mando desconectado",
+                            2.4,
+                            ToastKind::Gamepad,
+                            None,
+                            None,
+                        );
+                    }
+                }
+            }
+        }
     }
 
     pub(super) fn gamepad_summary(&self) -> String {
@@ -89,24 +157,41 @@ impl AppState {
             .map(GameTracker::current_state)
             .unwrap_or(ForegroundKind::Normal);
 
-        match kind {
-            ForegroundKind::Game(name) => {
-                self.model.gamebar.game_name = name;
-                self.model.smart_peek_active = false;
-                if self.model.settings.game_mode_hide_island && self.model.state != IslandState::GameBar {
-                    if !self.model.in_game_hidden {
-                        self.model.in_game_hidden = true;
-                        self.cancel_hover_timers();
-                        self.sync_anim_timer();
-                        self.sync_media_timer();
-                        self.sync_oled_timer();
-                        unsafe { let _ = ShowWindow(self.hwnd, SW_HIDE); }
-                        self.trim_idle_resources();
-                    }
-                } else if self.model.in_game_hidden {
-                    self.restore_island_from_game();
+        if let ForegroundKind::Game(name) = kind {
+            self.cancel_fg_debounce();
+            self.model.gamebar.game_name = name;
+            self.model.smart_peek_active = false;
+            if self.model.settings.game_mode_hide_island && self.model.state != IslandState::GameBar {
+                if !self.model.in_game_hidden {
+                    self.model.in_game_hidden = true;
+                    self.cancel_hover_timers();
+                    self.sync_anim_timer();
+                    self.sync_media_visualizer_state();
+                    self.sync_media_timer();
+                    self.sync_oled_timer();
+                    unsafe { let _ = ShowWindow(self.hwnd, SW_HIDE); }
+                    self.trim_idle_resources();
                 }
+            } else if self.model.in_game_hidden {
+                self.restore_island_from_game();
             }
+            return;
+        }
+
+        // Debounce TopEdgePeek <-> Normal transitions to prevent Chrome tooltip/popup jitter.
+        self.pending_fg_kind = Some(kind);
+        self.arm_fg_debounce();
+    }
+
+    pub(super) fn apply_pending_foreground_kind(&mut self) {
+        let Some(kind) = self.pending_fg_kind.take() else {
+            return;
+        };
+        if matches!(self.model.state, IslandState::Expanded | IslandState::GameBar) {
+            return;
+        }
+        match kind {
+            ForegroundKind::Game(_) => {}
             ForegroundKind::TopEdgePeek => {
                 self.model.gamebar.game_name.clear();
                 if self.model.in_game_hidden {
@@ -127,7 +212,7 @@ impl AppState {
                 }
                 if self.model.smart_peek_active {
                     self.model.smart_peek_active = false;
-                    if !self.model.manual_peek && self.model.state == IslandState::Peek {
+                    if !self.model.manual_peek && self.model.state == IslandState::Peek && !self.model.hovered {
                         self.transition_to(IslandState::Compact);
                     }
                 }
@@ -138,6 +223,7 @@ impl AppState {
     pub(super) fn restore_island_from_game(&mut self) {
         self.model.in_game_hidden = false;
         self.sync_oled_timer();
+        self.sync_media_visualizer_state();
         self.sync_media_timer();
         self.sync_anim_timer();
         unsafe { let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE); }
@@ -348,7 +434,7 @@ impl AppState {
                     self.trigger_gamebar_confirm();
                     return;
                 }
-                GamepadAction::Back => {
+                GamepadAction::Back | GamepadAction::ToggleGameBar => {
                     self.close_gamebar();
                     return;
                 }

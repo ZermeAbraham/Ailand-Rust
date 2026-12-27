@@ -1,32 +1,46 @@
-//! SMTC media controller, Nusa compact lyric width sync, and transport actions.
+//! SMTC media controller, Nusa compact lyric width sync, adaptive WASAPI gating, and periodic RAM trim.
 
 use std::time::Instant;
 
-use ailand_core::{compute_compact_media_width, ExpandedAction, IslandState, MediaCommand, StageMode};
+use ailand_core::{
+    compute_compact_media_width, ExpandedAction, IslandState, MediaCommand, StageMode, ThemeId,
+};
 use ailand_media::MediaService;
 
 use super::{AppState, WM_APP_MEDIA};
+
+const PERIODIC_TRIM_SEC: f32 = 8.0;
 
 impl AppState {
     pub(super) fn start_media_service(&mut self) {
         if self.media_service.is_none() {
             let svc = MediaService::start(self.hwnd.0 as isize, WM_APP_MEDIA);
             self.media_service = Some(svc);
+            self.sync_media_visualizer_state();
         }
     }
 
-    pub(super) fn sync_compact_media_width(&mut self) {
+    pub(super) fn sync_media_visualizer_state(&self) {
+        if let Some(svc) = &self.media_service {
+            let want = self.model.settings.audio_reactive_waves && !self.model.in_game_hidden;
+            svc.set_visualizer_enabled(want);
+        }
+    }
+
+    /// Returns true if the compact single-line lyric text changed.
+    pub(super) fn sync_compact_media_width(&mut self) -> bool {
         let Some(line) = self.model.active_compact_lyric_line() else {
-            return;
+            return false;
         };
         if line == self.model.last_compact_text {
-            return;
+            return false;
         }
         let measured = self.render.measure_compact_lyric_width(&line);
         let target_w = compute_compact_media_width(measured);
         self.model.last_compact_text = line;
         self.model.set_compact_media_width(target_w);
         self.sync_anim_timer();
+        true
     }
 
     pub(super) fn on_media_update(&mut self) {
@@ -41,6 +55,7 @@ impl AppState {
         }
         self.model.apply_media_snapshot(snap);
         self.sync_compact_media_width();
+        self.sync_media_visualizer_state();
         self.sync_media_timer();
         self.sync_anim_timer();
         if !self.model.in_game_hidden {
@@ -59,13 +74,35 @@ impl AppState {
             self.sync_media_timer();
             return;
         }
-        self.model.playback_elapsed_sec += dt.clamp(0.0, 0.25);
-        if let Some(svc) = &self.media_service {
-            self.model.media.audio_bars = svc.audio_bars();
+        self.model.playback_elapsed_sec += dt.clamp(0.0, 0.75);
+        self.media_trim_accum_sec += dt.clamp(0.0, 0.75);
+
+        let waves_on = self.model.settings.audio_reactive_waves;
+        let visual_wave_visible = waves_on
+            && (self.model.state == IslandState::Expanded
+                || self.model.state == IslandState::Peek
+                || (self.model.state == IslandState::Compact
+                    && self.model.theme == ThemeId::AlbumAura));
+
+        if visual_wave_visible {
+            if let Some(svc) = &self.media_service {
+                self.model.media.audio_bars = svc.audio_bars();
+            }
+            self.model.update_audio_aura(dt);
         }
-        self.model.update_audio_aura(dt);
-        self.sync_compact_media_width();
-        let _ = self.render.render(&self.model, false);
+
+        let lyric_changed = self.sync_compact_media_width();
+        let should_render = visual_wave_visible
+            || lyric_changed
+            || self.model.state == IslandState::Expanded;
+
+        if should_render {
+            let _ = self.render.render(&self.model, false);
+        }
+        if self.media_trim_accum_sec >= PERIODIC_TRIM_SEC {
+            self.media_trim_accum_sec = 0.0;
+            self.render.trim_idle();
+        }
     }
 
     pub(super) fn handle_media_action(&mut self, action: ExpandedAction) -> bool {

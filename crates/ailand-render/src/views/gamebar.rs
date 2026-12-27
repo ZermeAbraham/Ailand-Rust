@@ -1,10 +1,9 @@
 //! Integrated 2-Tab Game Bar rendered INSIDE the main island (`IslandState::GameBar`).
 //! Draws strictly relative to `pill` (never `(0,0)`) so spring morphs stay centered.
+//! Cards strictly stay inside `[pill.x + 22, pill.right() - 22]` with smooth edge fade.
 //! ZERO `dc.PushLayer` calls; covers cleared from `d2d.game_cover_cache` on exit.
 
-use ailand_core::{
-    ColorRgba, GameBarModel, GameBarTab, RectF, ThemeSpec, GAMEBAR_RADIUS,
-};
+use ailand_core::{ColorRgba, GameBarModel, GameBarTab, RectF, ThemeSpec, GAMEBAR_RADIUS};
 use windows::core::Result;
 use windows::Win32::Graphics::Direct2D::{
     ID2D1Bitmap1, ID2D1DeviceContext, ID2D1SolidColorBrush, D2D1_ELLIPSE,
@@ -16,9 +15,12 @@ use windows_numerics::Vector2;
 
 use crate::d2d::TextFormats;
 
-use super::{
-    draw_text, paint_rounded_bitmap, paint_soft_spot, rounded_rect, set_color, to_d2d_rect,
-};
+use super::{draw_text, paint_rounded_bitmap, paint_soft_spot, rounded_rect, set_color, to_d2d_rect};
+
+const CAROUSEL_INNER_PAD: f32 = 22.0;
+const CAROUSEL_SPACING: f32 = 104.0;
+const CAROUSEL_EDGE_FADE_PX: f32 = 28.0;
+const CAROUSEL_MAX_DIST: f32 = 2.25;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GameBarHit {
@@ -52,6 +54,37 @@ pub fn gamebar_utility_rects(pill: RectF) -> (RectF, RectF) {
     )
 }
 
+/// Shared carousel card geometry guaranteeing hit-testing and drawing stay strictly inside `pill`.
+fn carousel_card_geom(
+    pill: RectF,
+    pos: f32,
+    pop: f32,
+    index: usize,
+) -> Option<(RectF, f32, f32, bool, f32)> {
+    let offset = index as f32 - pos;
+    let dist = offset.abs();
+    if dist > CAROUSEL_MAX_DIST {
+        return None;
+    }
+    let is_center = dist < 0.35;
+    let lift = (1.0 - (dist / 1.3).min(1.0)) * 7.0;
+    let scale = (1.0 / (1.0 + dist * 0.24)) * (if is_center { 0.96 + 0.06 * pop } else { 1.0 });
+    let cw = 104.0 * scale;
+    let ch = 142.0 * scale;
+    let cx = pill.center_x() + offset * CAROUSEL_SPACING;
+    let cy = (pill.y + 137.0 - lift).max(pill.y + 52.0 + ch * 0.5);
+    let card = RectF::new(cx - cw * 0.5, cy - ch * 0.5, cw, ch);
+
+    let inner_left = pill.x + CAROUSEL_INNER_PAD;
+    let inner_right = pill.right() - CAROUSEL_INNER_PAD;
+    if card.x < inner_left || card.right() > inner_right {
+        return None;
+    }
+    let edge_margin = (card.x - inner_left).min(inner_right - card.right());
+    let edge_fade = (edge_margin / CAROUSEL_EDGE_FADE_PX).clamp(0.0, 1.0);
+    Some((card, scale, dist, is_center, edge_fade))
+}
+
 pub fn hit_test_gamebar_in_pill(
     pill: RectF,
     model: &GameBarModel,
@@ -77,23 +110,16 @@ pub fn hit_test_gamebar_in_pill(
             }
         }
         GameBarTab::Games => {
-            let center_x = pill.center_x();
             let pos = model.carousel_spring.value;
-            let base_y = pill.y + 140.0;
-            let mut order: Vec<(usize, f32)> = (0..model.games.len())
-                .map(|i| (i, (i as f32 - pos).abs()))
-                .filter(|(_, d)| *d <= 2.6)
+            let pop = model.focus_pop_spring.value;
+            let mut order: Vec<(usize, RectF, f32)> = (0..model.games.len())
+                .filter_map(|i| {
+                    let (card, _s, dist, _c, _f) = carousel_card_geom(pill, pos, pop, i)?;
+                    Some((i, card, dist))
+                })
                 .collect();
-            order.sort_by(|a, b| a.1.total_cmp(&b.1));
-            for (i, _) in order {
-                let offset = i as f32 - pos;
-                let dist = offset.abs();
-                let scale = 1.0 / (1.0 + dist * 0.22);
-                let cw = 112.0 * scale;
-                let ch = 154.0 * scale;
-                let cx = center_x + offset * 124.0;
-                let cy = base_y - (1.0 - (dist / 1.5).min(1.0)) * 7.0;
-                let card = RectF::new(cx - cw * 0.5, cy - ch * 0.5, cw, ch);
+            order.sort_by(|a, b| a.2.total_cmp(&b.2));
+            for (i, card, _) in order {
                 if card.contains(px, py) {
                     return Some(GameBarHit::GameCard(i));
                 }
@@ -149,15 +175,14 @@ pub(super) fn paint_gamebar(
     let sec = ColorRgba::from_hex(0xB8BCC8, 0.85 * alpha);
     let muted = ColorRgba::from_hex(0x8A90A0, 0.78 * alpha);
 
-    // Soft atmospheric aura from focused game or accent
     let _ = paint_soft_spot(
         dc,
         pill,
         GAMEBAR_RADIUS,
         pill.center_x(),
         pill.y + 138.0,
-        260.0,
-        120.0,
+        240.0,
+        112.0,
         accent,
         0.24 * alpha,
     );
@@ -275,33 +300,38 @@ pub(super) fn paint_gamebar(
                     DWRITE_TEXT_ALIGNMENT_CENTER,
                 )?;
             } else {
-                let center_x = pill.center_x();
-                let base_y = pill.y + 138.0;
                 let pos = model.carousel_spring.value;
                 let pop = model.focus_pop_spring.value;
 
-                let mut order: Vec<(usize, f32)> = (0..model.games.len())
-                    .map(|i| (i, (i as f32 - pos).abs()))
-                    .filter(|(_, d)| *d <= 2.65)
+                let mut order: Vec<(usize, RectF, f32, f32, bool, f32)> = (0..model.games.len())
+                    .filter_map(|i| {
+                        let (card, scale, dist, is_center, fade) =
+                            carousel_card_geom(pill, pos, pop, i)?;
+                        Some((i, card, scale, dist, is_center, fade))
+                    })
                     .collect();
-                order.sort_by(|a, b| b.1.total_cmp(&a.1));
+                order.sort_by(|a, b| b.3.total_cmp(&a.3));
 
-                for (i, dist) in order {
+                for (i, card, scale, dist, is_center, edge_fade) in order {
                     let g = &model.games[i];
-                    let offset = i as f32 - pos;
-                    let is_center = dist < 0.35;
-                    let lift = (1.0 - (dist / 1.3).min(1.0)) * 9.0;
-                    let scale = (1.0 / (1.0 + dist * 0.22)) * (if is_center { 0.96 + 0.08 * pop } else { 1.0 });
-                    let cw = 112.0 * scale;
-                    let ch = 152.0 * scale;
-                    let cx = center_x + offset * 124.0;
-                    let cy = base_y - lift;
-                    let card = RectF::new(cx - cw * 0.5, cy - ch * 0.5, cw, ch);
-                    let opacity = (1.0 - dist * 0.26).clamp(0.32, 1.0) * alpha;
+                    let opacity = (1.0 - dist * 0.24).clamp(0.32, 1.0) * edge_fade * alpha;
+                    if opacity <= 0.02 {
+                        continue;
+                    }
 
                     if is_center {
                         let c_acc = g.accent.unwrap_or(accent);
-                        let _ = paint_soft_spot(dc, pill, GAMEBAR_RADIUS, cx, cy + 4.0, cw * 0.95, ch * 0.72, c_acc, 0.36 * alpha);
+                        let _ = paint_soft_spot(
+                            dc,
+                            pill,
+                            GAMEBAR_RADIUS,
+                            card.center_x(),
+                            card.center_y() + 4.0,
+                            card.w * 0.92,
+                            card.h * 0.68,
+                            c_acc,
+                            0.36 * alpha,
+                        );
                     }
 
                     let bmp_opt = g
@@ -312,15 +342,40 @@ pub(super) fn paint_gamebar(
                     if let Some(bmp) = bmp_opt {
                         let _ = paint_rounded_bitmap(dc, bmp, card, 13.0 * scale, opacity);
                     } else {
-                        let card_col = g.accent.unwrap_or(ColorRgba::from_hex(0x272A36, 1.0)).with_alpha(0.36 * opacity);
-                        unsafe { dc.FillRoundedRectangle(&rounded_rect(card, 13.0 * scale), set_color(brush, card_col)); }
-                        draw_text(dc, scratch, brush, prim.with_alpha(opacity), false, &g.title, &f.chip, RectF::new(card.x + 8.0, card.y + 8.0, card.w - 16.0, card.h - 16.0), DWRITE_TEXT_ALIGNMENT_CENTER)?;
+                        let card_col = g
+                            .accent
+                            .unwrap_or(ColorRgba::from_hex(0x272A36, 1.0))
+                            .with_alpha(0.36 * opacity);
+                        unsafe {
+                            dc.FillRoundedRectangle(
+                                &rounded_rect(card, 13.0 * scale),
+                                set_color(brush, card_col),
+                            );
+                        }
+                        draw_text(
+                            dc,
+                            scratch,
+                            brush,
+                            prim.with_alpha(opacity),
+                            false,
+                            &g.title,
+                            &f.chip,
+                            RectF::new(card.x + 8.0, card.y + 8.0, card.w - 16.0, card.h - 16.0),
+                            DWRITE_TEXT_ALIGNMENT_CENTER,
+                        )?;
                     }
 
                     unsafe {
                         dc.DrawRoundedRectangle(
                             &rounded_rect(card, 13.0 * scale),
-                            set_color(brush, if is_center { prim.with_alpha(0.92 * alpha) } else { ColorRgba::new(1.0, 1.0, 1.0, 0.14 * opacity) }),
+                            set_color(
+                                brush,
+                                if is_center {
+                                    prim.with_alpha(0.92 * opacity)
+                                } else {
+                                    ColorRgba::new(1.0, 1.0, 1.0, 0.14 * opacity)
+                                },
+                            ),
                             if is_center { 1.8 } else { 0.8 },
                             None,
                         );
@@ -328,9 +383,9 @@ pub(super) fn paint_gamebar(
                 }
 
                 if let Some(sel) = model.games.get(model.selected_game) {
-                    draw_text(dc, scratch, brush, prim, translucent, &sel.title, &f.title, RectF::new(pill.x + 40.0, pill.y + 218.0, pill.w - 80.0, 22.0), DWRITE_TEXT_ALIGNMENT_CENTER)?;
+                    draw_text(dc, scratch, brush, prim, translucent, &sel.title, &f.title, RectF::new(pill.x + 40.0, pill.y + 216.0, pill.w - 80.0, 22.0), DWRITE_TEXT_ALIGNMENT_CENTER)?;
                     let meta = format!("{}  ·  {}  ·  [A] Jugar", sel.playtime_label(), sel.store.to_ascii_uppercase());
-                    draw_text(dc, scratch, brush, sec, false, &meta, &f.sub, RectF::new(pill.x + 40.0, pill.y + 238.0, pill.w - 80.0, 18.0), DWRITE_TEXT_ALIGNMENT_CENTER)?;
+                    draw_text(dc, scratch, brush, sec, false, &meta, &f.sub, RectF::new(pill.x + 40.0, pill.y + 236.0, pill.w - 80.0, 18.0), DWRITE_TEXT_ALIGNMENT_CENTER)?;
                 }
             }
         }
@@ -339,7 +394,7 @@ pub(super) fn paint_gamebar(
     let foot_txt = if !model.status_text.is_empty() {
         model.status_text.as_str()
     } else {
-        "LB/RB Pestañas  ·  Stick / D-Pad Navegar  ·  RS Desplazar  ·  A Confirmar  ·  B Cerrar"
+        "LB/RB Pestañas  ·  Stick / D-Pad Navegar  ·  RS Desplazar  ·  A Confirmar  ·  B / PS Cerrar"
     };
     draw_text(dc, scratch, brush, muted, false, foot_txt, &f.tiny, RectF::new(pill.x + 22.0, pill.bottom() - 26.0, pill.w - 44.0, 18.0), DWRITE_TEXT_ALIGNMENT_CENTER)
 }

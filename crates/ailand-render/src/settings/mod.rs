@@ -1,11 +1,12 @@
 //! Native frameless Direct2D painter for the 7-section Ailand Settings Window (0 MB when closed).
 
+mod integrations;
 mod sections;
 
 use ailand_core::{
     theme_spec, AppSettings, ColorRgba, DisplayAudioProfile, DisplayMonitorInfo, HotkeyAction,
-    HotkeyBinding, RectF, SettingsSection, ThemeId, SETTINGS_WIN_H, SETTINGS_WIN_RADIUS,
-    SETTINGS_WIN_W,
+    HotkeyBinding, OtpDiagnostic, RectF, SettingsSection, ThemeId, SETTINGS_WIN_H,
+    SETTINGS_WIN_RADIUS, SETTINGS_WIN_W,
 };
 use windows::core::Result;
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_RECT_F};
@@ -22,6 +23,18 @@ use windows_numerics::Vector2;
 use crate::d2d::D2dContext;
 
 pub const HOTKEY_VISIBLE_ROWS: usize = 6;
+pub use integrations::{INTEGRATIONS_TOTAL_ROWS, INTEGRATIONS_VISIBLE_ROWS};
+
+/// Editable inline text fields inside `SettingsSection::Integrations`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsTextField {
+    ImapHost,
+    ImapPort,
+    ImapEmail,
+    ImapPassword,
+    DiscordClientId,
+    DiscordSecret,
+}
 
 /// Snapshot rendered by `paint_settings_frame`.
 pub struct SettingsViewState<'a> {
@@ -34,8 +47,14 @@ pub struct SettingsViewState<'a> {
     pub discord_ipc_online: bool,
     pub playnite_found: bool,
     pub gemini_key_configured: bool,
+    pub imap_pass_configured: bool,
+    pub discord_secret_configured: bool,
+    pub otp_diag: &'a OtpDiagnostic,
     pub gamepad_summary: &'a str,
     pub hotkey_scroll: usize,
+    pub integrations_scroll: usize,
+    pub editing_field: Option<SettingsTextField>,
+    pub edit_buffer: &'a str,
     pub capturing_hotkey: Option<HotkeyAction>,
     pub hotkey_statuses: &'a [(HotkeyAction, bool, String)],
     pub status_message: &'a str,
@@ -75,6 +94,13 @@ pub enum SettingsAction {
     // Integrations
     LaunchOrDetectPlaynite,
     TestOtpCopy,
+    ToggleOtpAllowAnyApp,
+    RecheckNotifPermission,
+    ToggleImapEnabled,
+    CycleImapProvider,
+    TestImapConnection,
+    ClearImapPassword,
+    FocusTextField(SettingsTextField),
     PasteGeminiKey,
     ClearGeminiKey,
     // Hotkeys
@@ -208,6 +234,7 @@ pub fn hit_test_settings(
     section: SettingsSection,
     profile_count: usize,
     hotkey_scroll: usize,
+    integrations_scroll: usize,
     px: f32,
     py: f32,
 ) -> Option<SettingsAction> {
@@ -271,21 +298,7 @@ pub fn hit_test_settings(
             if row_rect(5).contains(px, py) { return Some(SettingsAction::ToggleModDiscord); }
         }
         SettingsSection::Integrations => {
-            // Row 0: Discord RPC toggle
-            if row_rect(0).contains(px, py) { return Some(SettingsAction::ToggleModDiscord); }
-            // Row 1: Playnite button
-            if row_pill_rect(1, 92.0).contains(px, py) { return Some(SettingsAction::LaunchOrDetectPlaynite); }
-            // Row 2: WinRT Notifications toggle
-            if row_rect(2).contains(px, py) { return Some(SettingsAction::ToggleModNotifications); }
-            // Row 3: OTP Reader (Test button + toggle)
-            if row_toggle_rect(3).contains(px, py) { return Some(SettingsAction::ToggleModOtp); }
-            let test_otp = RectF::new(row_toggle_rect(3).x - 94.0, row_rect(3).center_y() - 12.0, 84.0, 24.0);
-            if test_otp.contains(px, py) { return Some(SettingsAction::TestOtpCopy); }
-            // Row 4: Gemini API Key (DPAPI): Paste + Clear
-            let clr_r = RectF::new(row_rect(4).right() - 62.0, row_rect(4).center_y() - 12.0, 60.0, 24.0);
-            let paste_r = RectF::new(clr_r.x - 72.0, row_rect(4).center_y() - 12.0, 64.0, 24.0);
-            if clr_r.contains(px, py) { return Some(SettingsAction::ClearGeminiKey); }
-            if paste_r.contains(px, py) { return Some(SettingsAction::PasteGeminiKey); }
+            return integrations::hit_test_integrations(integrations_scroll, px, py);
         }
         SettingsSection::Hotkeys => {
             if hotkey_reset_rect().contains(px, py) {

@@ -161,52 +161,7 @@ pub(super) fn paint_active_section(
             draw_sep(dc, brush, r5.x, r5.bottom(), r5.w);
         }
         SettingsSection::Integrations => {
-            // Row 0: Discord Local RPC
-            let r0 = row_rect(0);
-            text(dc, scratch, brush, prim, "Discord Local RPC", &f.label, RectF::new(r0.x, r0.y + 4.0, r0.w - 64.0, 20.0), DWRITE_TEXT_ALIGNMENT_LEADING);
-            text(dc, scratch, brush, sec, if st.discord_ipc_online { "Cliente detectado (Named Pipe activo)" } else { "Discord cerrado o no detectado" }, &f.sub, RectF::new(r0.x, r0.y + 23.0, r0.w - 64.0, 18.0), DWRITE_TEXT_ALIGNMENT_LEADING);
-            draw_toggle(dc, brush, row_toggle_rect(0), st.settings.mod_discord, accent);
-            draw_sep(dc, brush, r0.x, r0.bottom(), r0.w);
-
-            // Row 1: Playnite
-            let r1 = row_rect(1);
-            text(dc, scratch, brush, prim, "Playnite", &f.label, RectF::new(r1.x, r1.y + 4.0, r1.w - 110.0, 20.0), DWRITE_TEXT_ALIGNMENT_LEADING);
-            text(dc, scratch, brush, sec, if st.playnite_found { "Ejecutable encontrado en el sistema" } else { "No detectado en %LOCALAPPDATA%\\Playnite" }, &f.sub, RectF::new(r1.x, r1.y + 23.0, r1.w - 110.0, 18.0), DWRITE_TEXT_ALIGNMENT_LEADING);
-            let p1 = row_pill_rect(1, 92.0);
-            unsafe { dc.FillRoundedRectangle(&rr(p1, 10.0), col(brush, accent.with_alpha(0.28))); }
-            text(dc, scratch, brush, prim, if st.playnite_found { "Abrir" } else { "Detectar" }, &f.tiny, p1, DWRITE_TEXT_ALIGNMENT_CENTER);
-            draw_sep(dc, brush, r1.x, r1.bottom(), r1.w);
-
-            // Row 2: WinRT Notifications (opt-in)
-            let r2 = row_rect(2);
-            text(dc, scratch, brush, prim, "Notificaciones WinRT (opt-in)", &f.label, RectF::new(r2.x, r2.y + 4.0, r2.w - 64.0, 20.0), DWRITE_TEXT_ALIGNMENT_LEADING);
-            text(dc, scratch, brush, muted, "Escucha en tiempo real (Fase C · 0 polling en reposo)", &f.sub, RectF::new(r2.x, r2.y + 23.0, r2.w - 64.0, 18.0), DWRITE_TEXT_ALIGNMENT_LEADING);
-            draw_toggle(dc, brush, row_toggle_rect(2), st.settings.mod_notifications, accent);
-            draw_sep(dc, brush, r2.x, r2.bottom(), r2.w);
-
-            // Row 3: Lector OTP (Win+V exclusion + Test button)
-            let r3 = row_rect(3);
-            text(dc, scratch, brush, prim, "Lector OTP (exclusión Win+V)", &f.label, RectF::new(r3.x, r3.y + 4.0, r3.w - 160.0, 20.0), DWRITE_TEXT_ALIGNMENT_LEADING);
-            text(dc, scratch, brush, muted, "Evita nube e historial al copiar códigos 2FA", &f.sub, RectF::new(r3.x, r3.y + 23.0, r3.w - 160.0, 18.0), DWRITE_TEXT_ALIGNMENT_LEADING);
-            let test_otp = RectF::new(row_toggle_rect(3).x - 94.0, r3.center_y() - 12.0, 84.0, 24.0);
-            unsafe { dc.FillRoundedRectangle(&rr(test_otp, 8.0), col(brush, ColorRgba::new(1.0, 1.0, 1.0, 0.10))); }
-            text(dc, scratch, brush, prim, "Probar OTP", &f.tiny, test_otp, DWRITE_TEXT_ALIGNMENT_CENTER);
-            draw_toggle(dc, brush, row_toggle_rect(3), st.settings.mod_otp, accent);
-            draw_sep(dc, brush, r3.x, r3.bottom(), r3.w);
-
-            // Row 4: Gemini API Key (Windows DPAPI)
-            let r4 = row_rect(4);
-            text(dc, scratch, brush, prim, "Gemini API Key (DPAPI)", &f.label, RectF::new(r4.x, r4.y + 4.0, r4.w - 160.0, 20.0), DWRITE_TEXT_ALIGNMENT_LEADING);
-            text(dc, scratch, brush, if st.gemini_key_configured { ColorRgba::from_hex(0x4ADE80, 0.92) } else { muted }, if st.gemini_key_configured { "Clave guardada y cifrada con Windows DPAPI" } else { "Sin configurar — copia tu clave y pulsa Pegar" }, &f.sub, RectF::new(r4.x, r4.y + 23.0, r4.w - 160.0, 18.0), DWRITE_TEXT_ALIGNMENT_LEADING);
-            let clr_r = RectF::new(r4.right() - 62.0, r4.center_y() - 12.0, 60.0, 24.0);
-            let paste_r = RectF::new(clr_r.x - 72.0, r4.center_y() - 12.0, 64.0, 24.0);
-            unsafe {
-                dc.FillRoundedRectangle(&rr(paste_r, 8.0), col(brush, accent.with_alpha(0.28)));
-                dc.FillRoundedRectangle(&rr(clr_r, 8.0), col(brush, ColorRgba::from_hex(0xEF4444, if st.gemini_key_configured { 0.28 } else { 0.12 })));
-            }
-            text(dc, scratch, brush, prim, "Pegar", &f.tiny, paste_r, DWRITE_TEXT_ALIGNMENT_CENTER);
-            text(dc, scratch, brush, prim, "Borrar", &f.tiny, clr_r, DWRITE_TEXT_ALIGNMENT_CENTER);
-            draw_sep(dc, brush, r4.x, r4.bottom(), r4.w);
+            super::integrations::paint_integrations_section(dc, brush, scratch, f, st, accent, prim, sec, muted);
         }
         SettingsSection::Hotkeys => {
             for i in 0..HOTKEY_VISIBLE_ROWS {

@@ -8,6 +8,7 @@ pub mod json;
 pub mod layout;
 pub mod media;
 pub mod motion;
+pub mod otp;
 pub mod productivity;
 pub mod settings;
 pub mod state;
@@ -22,10 +23,14 @@ pub use app_launch::{
 pub use converter::{evaluate_quick_query, QuickCalcResult};
 
 pub use gaming::{
-    extract_otp_code, parse_profiles_json, serialize_profiles_json, DisplayAudioProfile,
-    DisplayMonitorInfo, GameBarModel, GameBarTab, GameEntry, ProfileMonitorSpec, GAMEBAR_H,
-    GAMEBAR_RADIUS, GAMEBAR_W, SETTINGS_WIN_H, SETTINGS_WIN_RADIUS, SETTINGS_WIN_W,
-    SPRING_CAROUSEL, SPRING_FOCUS_POP,
+    parse_profiles_json, serialize_profiles_json, DisplayAudioProfile, DisplayMonitorInfo,
+    GameBarModel, GameBarTab, GameEntry, ProfileMonitorSpec, GAMEBAR_H, GAMEBAR_RADIUS, GAMEBAR_W,
+    SETTINGS_WIN_H, SETTINGS_WIN_RADIUS, SETTINGS_WIN_W, SPRING_CAROUSEL, SPRING_FOCUS_POP,
+};
+pub use otp::{
+    diagnose_otp_extraction, extract_otp_code, imap_preset_by_id, imap_preset_next,
+    is_allowed_otp_source, is_imap_provider_available, is_mail_or_bridge_app, text_has_otp_anchor,
+    OtpDiagnostic, IMAP_PRESETS,
 };
 pub use hotkeys::{
     validate_hotkey_binding, HotkeyAction, HotkeyBinding, HotkeyConfig, HotkeyValidation,

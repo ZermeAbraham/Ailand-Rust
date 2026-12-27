@@ -1,29 +1,32 @@
 //! Independent lazy frameless Settings window (0 MB RAM when closed).
+//! Supports scrollable Hotkeys & Integrations with inline keyboard-editable fields (DPAPI secrets).
 
 use std::sync::mpsc::Sender;
 
 use ailand_core::{
     validate_hotkey_binding, AppSettings, DisplayAudioProfile, DisplayMonitorInfo, HotkeyAction,
-    HotkeyBinding, HotkeyValidation, ScreenRect, SettingsSection, HK_MOD_ALT, HK_MOD_CONTROL,
-    HK_MOD_SHIFT, HK_MOD_WIN, SETTINGS_WIN_H, SETTINGS_WIN_W,
+    HotkeyBinding, HotkeyValidation, OtpDiagnostic, ScreenRect, SettingsSection, HK_MOD_ALT,
+    HK_MOD_CONTROL, HK_MOD_SHIFT, HK_MOD_WIN, SETTINGS_WIN_H, SETTINGS_WIN_W,
 };
-use ailand_gaming::{find_playnite_exe, is_discord_ipc_available, list_displays};
+use ailand_gaming::{
+    find_playnite_exe, is_discord_ipc_available, list_displays, read_clipboard_text_win32,
+};
 use ailand_render::{
-    hit_test_settings, RenderBackend, RenderEngine, SettingsAction, SettingsViewState,
-    HOTKEY_VISIBLE_ROWS,
+    hit_test_settings, RenderBackend, RenderEngine, SettingsAction, SettingsTextField,
+    SettingsViewState, HOTKEY_VISIBLE_ROWS, INTEGRATIONS_TOTAL_ROWS, INTEGRATIONS_VISIBLE_ROWS,
 };
 use windows::core::{w, BOOL, Result};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_HOSTBACKDROPBRUSH};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, ReleaseCapture};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, ReleaseCapture, VK_CONTROL};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, LoadCursorW, PostMessageW,
     RegisterClassExW, SendMessageW, SetForegroundWindow, SetWindowLongPtrW, ShowWindow,
     CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HMENU, HTCAPTION, IDC_ARROW, SW_MINIMIZE, SW_SHOW,
-    WM_CLOSE, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_NCLBUTTONDOWN, WM_SYSKEYDOWN, WNDCLASSEXW, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
-    WS_POPUP,
+    WM_CHAR, WM_CLOSE, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_NCLBUTTONDOWN, WM_SYSKEYDOWN, WNDCLASSEXW, WS_EX_NOREDIRECTIONBITMAP,
+    WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
 use crate::telemetry::sample_memory;
@@ -31,10 +34,26 @@ use crate::telemetry::sample_memory;
 const VK_ESCAPE: usize = 0x1B;
 const VK_BACK: usize = 0x08;
 const VK_DELETE: usize = 0x2E;
+const VK_RETURN: usize = 0x0D;
+const VK_V: usize = 0x56;
 
 pub enum SettingsEvent {
     Action(SettingsAction),
+    CommitField(SettingsTextField, String),
     Closed,
+}
+
+/// Snapshot passed when opening or refreshing the Settings window.
+pub struct SettingsInitData {
+    pub settings: AppSettings,
+    pub profiles: Vec<DisplayAudioProfile>,
+    pub gemini_key_configured: bool,
+    pub imap_pass_configured: bool,
+    pub discord_secret_configured: bool,
+    pub otp_diag: OtpDiagnostic,
+    pub gamepad_summary: String,
+    pub hotkey_statuses: Vec<(HotkeyAction, bool, String)>,
+    pub initial_section: SettingsSection,
 }
 
 struct SettingsWinState {
@@ -50,8 +69,14 @@ struct SettingsWinState {
     discord_online: bool,
     playnite_found: bool,
     gemini_key_configured: bool,
+    imap_pass_configured: bool,
+    discord_secret_configured: bool,
+    otp_diag: OtpDiagnostic,
     gamepad_summary: String,
     hotkey_scroll: usize,
+    integrations_scroll: usize,
+    editing_field: Option<SettingsTextField>,
+    edit_buffer: String,
     capturing_hotkey: Option<HotkeyAction>,
     hotkey_statuses: Vec<(HotkeyAction, bool, String)>,
     status_message: String,
@@ -71,8 +96,14 @@ impl SettingsWinState {
             discord_ipc_online: self.discord_online,
             playnite_found: self.playnite_found,
             gemini_key_configured: self.gemini_key_configured,
+            imap_pass_configured: self.imap_pass_configured,
+            discord_secret_configured: self.discord_secret_configured,
+            otp_diag: &self.otp_diag,
             gamepad_summary: &self.gamepad_summary,
             hotkey_scroll: self.hotkey_scroll,
+            integrations_scroll: self.integrations_scroll,
+            editing_field: self.editing_field,
+            edit_buffer: &self.edit_buffer,
             capturing_hotkey: self.capturing_hotkey,
             hotkey_statuses: &self.hotkey_statuses,
             status_message: &self.status_message,
@@ -86,6 +117,21 @@ impl SettingsWinState {
         unsafe {
             let _ = PostMessageW(Some(self.parent_hwnd), self.notify_msg, WPARAM(0), LPARAM(0));
         }
+    }
+
+    fn seed_field_buffer(&mut self, field: SettingsTextField) {
+        self.editing_field = Some(field);
+        self.capturing_hotkey = None;
+        self.edit_buffer = match field {
+            SettingsTextField::ImapHost => self.settings.imap_host.clone(),
+            SettingsTextField::ImapPort => self.settings.imap_port.to_string(),
+            SettingsTextField::ImapEmail => self.settings.imap_email.clone(),
+            SettingsTextField::ImapPassword => String::new(),
+            SettingsTextField::DiscordClientId => self.settings.discord_client_id.clone(),
+            SettingsTextField::DiscordSecret => String::new(),
+        };
+        self.status_message = String::from("Escribe o Ctrl+V · Enter guarda · Esc cancela");
+        self.redraw();
     }
 
     fn handle_capture_key(&mut self, act: HotkeyAction, vk: u32) {
@@ -141,11 +187,7 @@ impl SettingsWindow {
         dpi: f32,
         scale: f32,
         backend: RenderBackend,
-        settings: AppSettings,
-        profiles: Vec<DisplayAudioProfile>,
-        gemini_key_configured: bool,
-        gamepad_summary: String,
-        hotkey_statuses: Vec<(HotkeyAction, bool, String)>,
+        init: SettingsInitData,
     ) -> Result<Self> {
         let hinstance = unsafe { GetModuleHandleW(None)? };
         let class_name = w!("AilandNativeSettingsWin");
@@ -191,31 +233,37 @@ impl SettingsWindow {
             );
         }
 
-        let render = match RenderEngine::new(hwnd, pw as u32, ph as u32, dpi, settings.theme, backend) {
+        let render = match RenderEngine::new(hwnd, pw as u32, ph as u32, dpi, init.settings.theme, backend) {
             Ok(r) => r,
             Err(e) => {
                 unsafe { let _ = DestroyWindow(hwnd); }
                 return Err(e);
             }
         };
-        let playnite_found = find_playnite_exe(&settings.playnite_path).is_some();
+        let playnite_found = find_playnite_exe(&init.settings.playnite_path).is_some();
         let mut st = Box::new(SettingsWinState {
             parent_hwnd,
             notify_msg,
             tx,
             render,
             scale: scale.max(0.5),
-            section: SettingsSection::General,
-            settings,
+            section: init.initial_section,
+            settings: init.settings,
             displays: list_displays(),
-            profiles,
+            profiles: init.profiles,
             discord_online: is_discord_ipc_available(),
             playnite_found,
-            gemini_key_configured,
-            gamepad_summary,
+            gemini_key_configured: init.gemini_key_configured,
+            imap_pass_configured: init.imap_pass_configured,
+            discord_secret_configured: init.discord_secret_configured,
+            otp_diag: init.otp_diag,
+            gamepad_summary: init.gamepad_summary,
             hotkey_scroll: 0,
+            integrations_scroll: 0,
+            editing_field: None,
+            edit_buffer: String::new(),
             capturing_hotkey: None,
-            hotkey_statuses,
+            hotkey_statuses: init.hotkey_statuses,
             status_message: String::new(),
             hover_id: None,
         });
@@ -229,27 +277,21 @@ impl SettingsWindow {
         Ok(Self { hwnd })
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn update_state(
-        &self,
-        settings: AppSettings,
-        profiles: Vec<DisplayAudioProfile>,
-        gemini_key_configured: bool,
-        gamepad_summary: String,
-        hotkey_statuses: Vec<(HotkeyAction, bool, String)>,
-        status_message: String,
-    ) {
+    pub fn update_state(&self, data: SettingsInitData, status_message: String) {
         let ptr = unsafe { GetWindowLongPtrW(self.hwnd, GWLP_USERDATA) } as *mut SettingsWinState;
         if !ptr.is_null() {
             let st = unsafe { &mut *ptr };
-            st.settings = settings;
-            st.profiles = profiles;
+            st.settings = data.settings;
+            st.profiles = data.profiles;
             st.displays = list_displays();
             st.playnite_found = find_playnite_exe(&st.settings.playnite_path).is_some();
             st.discord_online = is_discord_ipc_available();
-            st.gemini_key_configured = gemini_key_configured;
-            st.gamepad_summary = gamepad_summary;
-            st.hotkey_statuses = hotkey_statuses;
+            st.gemini_key_configured = data.gemini_key_configured;
+            st.imap_pass_configured = data.imap_pass_configured;
+            st.discord_secret_configured = data.discord_secret_configured;
+            st.otp_diag = data.otp_diag;
+            st.gamepad_summary = data.gamepad_summary;
+            st.hotkey_statuses = data.hotkey_statuses;
             st.status_message = status_message;
             st.redraw();
         }
@@ -282,7 +324,14 @@ unsafe extern "system" fn settings_wnd_proc(
             WM_MOUSEMOVE => {
                 let x = (lparam.0 & 0xFFFF) as i16 as f32 / st.scale;
                 let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / st.scale;
-                let hit = hit_test_settings(st.section, st.profiles.len(), st.hotkey_scroll, x, y);
+                let hit = hit_test_settings(
+                    st.section,
+                    st.profiles.len(),
+                    st.hotkey_scroll,
+                    st.integrations_scroll,
+                    x,
+                    y,
+                );
                 if hit != st.hover_id {
                     st.hover_id = hit;
                     st.redraw();
@@ -290,14 +339,22 @@ unsafe extern "system" fn settings_wnd_proc(
                 return LRESULT(0);
             }
             WM_MOUSEWHEEL => {
+                let delta = ((wparam.0 >> 16) & 0xFFFF) as u16 as i16;
                 if st.section == SettingsSection::Hotkeys {
-                    let delta = ((wparam.0 >> 16) & 0xFFFF) as u16 as i16;
                     let max_scroll = HotkeyAction::ALL.len().saturating_sub(HOTKEY_VISIBLE_ROWS);
-                    if delta > 0 {
-                        st.hotkey_scroll = st.hotkey_scroll.saturating_sub(1);
+                    st.hotkey_scroll = if delta > 0 {
+                        st.hotkey_scroll.saturating_sub(1)
                     } else {
-                        st.hotkey_scroll = (st.hotkey_scroll + 1).min(max_scroll);
-                    }
+                        (st.hotkey_scroll + 1).min(max_scroll)
+                    };
+                    st.redraw();
+                } else if st.section == SettingsSection::Integrations {
+                    let max_scroll = INTEGRATIONS_TOTAL_ROWS.saturating_sub(INTEGRATIONS_VISIBLE_ROWS);
+                    st.integrations_scroll = if delta > 0 {
+                        st.integrations_scroll.saturating_sub(1)
+                    } else {
+                        (st.integrations_scroll + 1).min(max_scroll)
+                    };
                     st.redraw();
                 }
                 return LRESULT(0);
@@ -305,7 +362,17 @@ unsafe extern "system" fn settings_wnd_proc(
             WM_LBUTTONDOWN => {
                 let x = (lparam.0 & 0xFFFF) as i16 as f32 / st.scale;
                 let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / st.scale;
-                if y < 52.0 && hit_test_settings(st.section, st.profiles.len(), st.hotkey_scroll, x, y).is_none() {
+                if y < 52.0
+                    && hit_test_settings(
+                        st.section,
+                        st.profiles.len(),
+                        st.hotkey_scroll,
+                        st.integrations_scroll,
+                        x,
+                        y,
+                    )
+                    .is_none()
+                {
                     unsafe {
                         let _ = ReleaseCapture();
                         SendMessageW(hwnd, WM_NCLBUTTONDOWN, Some(WPARAM(HTCAPTION as usize)), Some(LPARAM(0)));
@@ -316,7 +383,14 @@ unsafe extern "system" fn settings_wnd_proc(
             WM_LBUTTONUP => {
                 let x = (lparam.0 & 0xFFFF) as i16 as f32 / st.scale;
                 let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / st.scale;
-                if let Some(act) = hit_test_settings(st.section, st.profiles.len(), st.hotkey_scroll, x, y) {
+                if let Some(act) = hit_test_settings(
+                    st.section,
+                    st.profiles.len(),
+                    st.hotkey_scroll,
+                    st.integrations_scroll,
+                    x,
+                    y,
+                ) {
                     match act {
                         SettingsAction::Close => {
                             let _ = unsafe { DestroyWindow(hwnd) };
@@ -327,6 +401,8 @@ unsafe extern "system" fn settings_wnd_proc(
                         SettingsAction::SelectSection(sec) => {
                             st.section = sec;
                             st.capturing_hotkey = None;
+                            st.editing_field = None;
+                            st.edit_buffer.clear();
                             if sec == SettingsSection::Displays {
                                 st.displays = list_displays();
                             } else if sec == SettingsSection::Integrations {
@@ -336,19 +412,69 @@ unsafe extern "system" fn settings_wnd_proc(
                             st.redraw();
                         }
                         SettingsAction::StartCaptureHotkey(hk_act) => {
+                            st.editing_field = None;
                             st.capturing_hotkey = Some(hk_act);
                             st.status_message = format!("Pulsa una combinación para «{}»...", hk_act.label());
                             st.redraw();
                         }
+                        SettingsAction::FocusTextField(field) => {
+                            st.seed_field_buffer(field);
+                        }
                         other => {
                             st.capturing_hotkey = None;
+                            st.editing_field = None;
+                            st.edit_buffer.clear();
                             st.post_event(SettingsEvent::Action(other));
                         }
                     }
+                } else if st.editing_field.is_some() {
+                    st.editing_field = None;
+                    st.edit_buffer.clear();
+                    st.redraw();
                 }
                 return LRESULT(0);
             }
+            WM_CHAR => {
+                if st.editing_field.is_some() {
+                    if let Some(c) = char::from_u32(wparam.0 as u32) {
+                        if !c.is_control() && st.edit_buffer.chars().count() < 128 {
+                            st.edit_buffer.push(c);
+                            st.redraw();
+                        }
+                    }
+                    return LRESULT(0);
+                }
+            }
             WM_KEYDOWN | WM_SYSKEYDOWN => {
+                if let Some(field) = st.editing_field {
+                    let ctrl = unsafe { (GetKeyState(VK_CONTROL.0 as i32) as u16) & 0x8000 != 0 };
+                    match wparam.0 {
+                        VK_ESCAPE => {
+                            st.editing_field = None;
+                            st.edit_buffer.clear();
+                            st.status_message = String::from("Edición cancelada");
+                            st.redraw();
+                        }
+                        VK_BACK => {
+                            st.edit_buffer.pop();
+                            st.redraw();
+                        }
+                        VK_V if ctrl => {
+                            if let Some(txt) = read_clipboard_text_win32(hwnd) {
+                                let clean: String = txt.chars().filter(|c| !c.is_control()).take(128).collect();
+                                st.edit_buffer.push_str(&clean);
+                                st.redraw();
+                            }
+                        }
+                        VK_RETURN => {
+                            let val = std::mem::take(&mut st.edit_buffer);
+                            st.editing_field = None;
+                            st.post_event(SettingsEvent::CommitField(field, val));
+                        }
+                        _ => {}
+                    }
+                    return LRESULT(0);
+                }
                 if let Some(hk_act) = st.capturing_hotkey {
                     st.handle_capture_key(hk_act, wparam.0 as u32);
                     return LRESULT(0);

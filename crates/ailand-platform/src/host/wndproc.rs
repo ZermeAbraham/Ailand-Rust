@@ -20,9 +20,9 @@ use crate::services::unregister_device_notifications;
 use crate::tray::{show_context_menu, CMD_TOGGLE_EXPAND, WM_APP_TRAY};
 
 use super::{
-    AppState, WM_APP_ASYNC_TOAST, WM_APP_DND, WM_APP_DOWNLOAD, WM_APP_GAME_STATE, WM_APP_LAUNCH,
-    WM_APP_MEDIA, WM_APP_NOTIFICATION, WM_APP_QUICK_ASK, WM_APP_SCREENSHOT, WM_APP_SETTINGS,
-    WM_APP_WEATHER,
+    AppState, WM_APP_ASYNC_TOAST, WM_APP_DND, WM_APP_DOWNLOAD, WM_APP_GAME_STATE, WM_APP_IMAP,
+    WM_APP_LAUNCH, WM_APP_MEDIA, WM_APP_NOTIFICATION, WM_APP_QUICK_ASK, WM_APP_SCREENSHOT,
+    WM_APP_SETTINGS, WM_APP_WEATHER,
 };
 
 const WM_ACTIVATE_MSG: u32 = 0x0006;
@@ -130,6 +130,7 @@ unsafe extern "system" fn wnd_proc(
             WM_APP_DOWNLOAD => { app.on_download_events(); return LRESULT(0); }
             WM_APP_QUICK_ASK => { app.on_quick_ask_ai_events(); return LRESULT(0); }
             WM_APP_SCREENSHOT => { app.on_screenshot_events(); return LRESULT(0); }
+            WM_APP_IMAP => { app.on_imap_events(); return LRESULT(0); }
             WM_INPUT_MSG => { app.on_raw_input(lparam); return LRESULT(0); }
             WM_POWERBROADCAST_MSG => {
                 if wparam.0 == PBT_APMPOWERSTATUSCHANGE {

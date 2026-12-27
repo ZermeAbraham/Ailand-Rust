@@ -46,6 +46,7 @@ pub struct ToastData {
     pub kind: ToastKind,
     pub accent: Option<ColorRgba>,
     pub action_path: Option<String>,
+    pub action_label: Option<String>,
 }
 
 impl ToastData {
@@ -70,7 +71,13 @@ impl ToastData {
             kind,
             accent,
             action_path,
+            action_label: None,
         }
+    }
+
+    pub fn with_action_label(mut self, label: impl Into<String>) -> Self {
+        self.action_label = Some(label.into());
+        self
     }
 
     pub fn progress(&self) -> f32 {

@@ -1,47 +1,68 @@
-//! Lazy Settings window lifecycle (0 MB when closed), Integrations (OTP/Playnite/DPAPI),
+//! Lazy Settings window lifecycle (0 MB when closed), Integrations (OTP/WinRT/IMAP/DPAPI),
 //! and live customizable hotkeys management.
 
 use std::sync::mpsc;
 
-use ailand_gaming::{capture_current_profile, copy_otp_excluded, launch_or_focus_playnite, save_profiles};
-use ailand_productivity::{ClipboardService, ShelfPasteData};
-use ailand_render::SettingsAction;
+use ailand_core::{imap_preset_next, is_imap_provider_available, SettingsSection};
+use ailand_gaming::{capture_current_profile, launch_or_focus_playnite, save_profiles};
+use ailand_productivity::{test_imap_connection, ClipboardService, ImapConfig, ShelfPasteData};
+use ailand_render::{SettingsAction, SettingsTextField};
 use ailand_storage::unix_now_sec;
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
-use crate::settings_win::{SettingsEvent, SettingsWindow};
+use crate::settings_win::{SettingsEvent, SettingsInitData, SettingsWindow};
 
-use super::{AppState, WM_APP_SETTINGS};
+use super::services_ctl::SECRET_IMAP_PASS;
+use super::{AppState, AsyncToast, WM_APP_ASYNC_TOAST, WM_APP_SETTINGS};
 
 const SECRET_GEMINI_KEY: &str = "gemini_api_key";
+const SECRET_DISCORD_SECRET: &str = "discord_client_secret";
 
 impl AppState {
-    pub(super) fn gemini_key_configured(&mut self) -> bool {
-        self.ensure_storage()
-            .is_some_and(|db| db.has_secret(SECRET_GEMINI_KEY))
+    fn build_settings_init(&mut self, initial_section: SettingsSection) -> SettingsInitData {
+        let (gemini_ok, imap_ok, discord_ok) = if let Some(db) = self.ensure_storage() {
+            (
+                db.has_secret(SECRET_GEMINI_KEY),
+                db.has_secret(SECRET_IMAP_PASS),
+                db.has_secret(SECRET_DISCORD_SECRET),
+            )
+        } else {
+            (false, false, false)
+        };
+        SettingsInitData {
+            settings: self.model.settings.clone(),
+            profiles: self.profiles.clone(),
+            gemini_key_configured: gemini_ok,
+            imap_pass_configured: imap_ok,
+            discord_secret_configured: discord_ok,
+            otp_diag: self.otp_diag.clone(),
+            gamepad_summary: self.gamepad_summary(),
+            hotkey_statuses: self.hotkey_statuses.clone(),
+            initial_section,
+        }
     }
 
     pub(super) fn push_settings_update(&mut self, status: String) {
-        let gemini_ok = self.gemini_key_configured();
-        let gp_summary = self.gamepad_summary();
+        if self.settings_win.is_none() {
+            return;
+        }
+        let data = self.build_settings_init(SettingsSection::General);
         if let Some(ref sw) = self.settings_win {
-            sw.update_state(
-                self.model.settings.clone(),
-                self.profiles.clone(),
-                gemini_ok,
-                gp_summary,
-                self.hotkey_statuses.clone(),
-                status,
-            );
+            sw.update_state(data, status);
         }
     }
 
     pub(super) fn open_settings_window(&mut self) {
+        self.open_settings_section(SettingsSection::General);
+    }
+
+    pub(super) fn open_settings_section(&mut self, section: SettingsSection) {
         if let Some(ref sw) = self.settings_win {
             sw.focus();
             return;
         }
-        let gemini_ok = self.gemini_key_configured();
-        let gp_summary = self.gamepad_summary();
+        let data = self.build_settings_init(section);
         let (tx, rx) = mpsc::channel();
         if let Ok(sw) = SettingsWindow::open(
             self.hwnd,
@@ -51,11 +72,7 @@ impl AppState {
             self.dpi,
             self.scale,
             self.backend,
-            self.model.settings.clone(),
-            self.profiles.clone(),
-            gemini_ok,
-            gp_summary,
-            self.hotkey_statuses.clone(),
+            data,
         ) {
             self.settings_win = Some(sw);
             self.settings_rx = Some(rx);
@@ -75,8 +92,126 @@ impl AppState {
                     self.trim_idle_resources();
                 }
                 SettingsEvent::Action(act) => self.handle_settings_action(act),
+                SettingsEvent::CommitField(field, val) => self.handle_settings_field(field, val),
             }
         }
+    }
+
+    fn handle_settings_field(&mut self, field: SettingsTextField, raw: String) {
+        let val = raw.trim();
+        let mut status = String::new();
+        let mut persist = false;
+        let mut sync_imap = false;
+        match field {
+            SettingsTextField::ImapHost => {
+                if let Err(e) = is_imap_provider_available("custom", val) {
+                    status = e.into();
+                } else {
+                    self.model.settings.imap_host = val.to_string();
+                    persist = true;
+                    sync_imap = true;
+                    status = "Servidor IMAP guardado".into();
+                }
+            }
+            SettingsTextField::ImapPort => {
+                if let Ok(p) = val.parse::<u16>() {
+                    if p > 0 {
+                        self.model.settings.imap_port = p;
+                        persist = true;
+                        sync_imap = true;
+                        status = format!("Puerto IMAP guardado ({p})");
+                    } else {
+                        status = "Puerto inválido".into();
+                    }
+                } else {
+                    status = "Escribe un puerto numérico válido (ej. 993)".into();
+                }
+            }
+            SettingsTextField::ImapEmail => {
+                self.model.settings.imap_email = val.to_string();
+                persist = true;
+                sync_imap = true;
+                status = "Correo IMAP guardado".into();
+            }
+            SettingsTextField::ImapPassword => {
+                if val.is_empty() {
+                    status = "Contraseña vacía (sin cambios)".into();
+                } else if let Some(db) = self.ensure_storage() {
+                    if db.set_secret(SECRET_IMAP_PASS, val) {
+                        sync_imap = true;
+                        status = "Contraseña de app IMAP cifrada con DPAPI".into();
+                    } else {
+                        status = "Error DPAPI al cifrar la contraseña".into();
+                    }
+                }
+            }
+            SettingsTextField::DiscordClientId => {
+                self.model.settings.discord_client_id = val.to_string();
+                persist = true;
+                status = "Discord Client ID guardado".into();
+            }
+            SettingsTextField::DiscordSecret => {
+                if val.is_empty() {
+                    status = "Secret vacío (sin cambios)".into();
+                } else if let Some(db) = self.ensure_storage() {
+                    if db.set_secret(SECRET_DISCORD_SECRET, val) {
+                        status = "Discord Client Secret cifrado con DPAPI".into();
+                    } else {
+                        status = "Error DPAPI al cifrar secret".into();
+                    }
+                }
+            }
+        }
+        if persist {
+            self.persist_settings();
+        }
+        if sync_imap {
+            self.sync_imap_watcher();
+        }
+        self.push_settings_update(status);
+    }
+
+    fn spawn_imap_test(&mut self) {
+        let s = &self.model.settings;
+        let provider = s.imap_provider.clone();
+        let host = s.imap_host.clone();
+        let port = s.imap_port;
+        let email = s.imap_email.clone();
+        let password = self
+            .ensure_storage()
+            .and_then(|db| db.get_secret(SECRET_IMAP_PASS))
+            .unwrap_or_default();
+        let cfg = ImapConfig {
+            provider,
+            host,
+            port,
+            email,
+            password,
+        };
+        let tx = self.async_tx.clone();
+        let hwnd_raw = self.hwnd.0 as isize;
+        let _ = std::thread::Builder::new()
+            .name("ailand-imap-test".into())
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                let (title, body) = match test_imap_connection(&cfg) {
+                    Ok(ok_msg) => ("IMAP OK".into(), ok_msg),
+                    Err(err) => ("Error IMAP".into(), err),
+                };
+                let _ = tx.send(AsyncToast::Show {
+                    title,
+                    body,
+                    tv_state: None,
+                });
+                unsafe {
+                    let _ = PostMessageW(
+                        Some(HWND(hwnd_raw as *mut _)),
+                        WM_APP_ASYNC_TOAST,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            });
     }
 
     fn handle_settings_action(&mut self, act: SettingsAction) {
@@ -154,6 +289,7 @@ impl AppState {
                 {
                     self.model.active_tab = ailand_core::HubTab::Home;
                 }
+                self.sync_productivity_hooks();
             }
             SettingsAction::ToggleModShelf => {
                 self.model.settings.mod_shelf = !self.model.settings.mod_shelf;
@@ -162,6 +298,8 @@ impl AppState {
                 {
                     self.model.active_tab = ailand_core::HubTab::Home;
                 }
+                self.sync_productivity_hooks();
+                self.sync_download_monitor();
             }
             SettingsAction::ToggleModWeather => {
                 self.model.settings.mod_weather = !self.model.settings.mod_weather;
@@ -181,6 +319,51 @@ impl AppState {
             }
             SettingsAction::ToggleModOtp => {
                 self.model.settings.mod_otp = !self.model.settings.mod_otp;
+                self.sync_imap_watcher();
+            }
+            SettingsAction::ToggleOtpAllowAnyApp => {
+                self.model.settings.otp_allow_any_app = !self.model.settings.otp_allow_any_app;
+                status = if self.model.settings.otp_allow_any_app {
+                    "OTP acepta notificaciones de cualquier app".into()
+                } else {
+                    "OTP restringido a lista permitida".into()
+                };
+            }
+            SettingsAction::RecheckNotifPermission => {
+                persist = false;
+                self.model.settings.mod_notifications = true;
+                self.notif_service = None;
+                self.sync_notification_service();
+                status = "Reverificando permiso WinRT de notificaciones…".into();
+            }
+            SettingsAction::ToggleImapEnabled => {
+                self.model.settings.imap_enabled = !self.model.settings.imap_enabled;
+                self.sync_imap_watcher();
+                status = self.otp_diag.imap_status.clone();
+            }
+            SettingsAction::CycleImapProvider => {
+                let (pid, lbl, def_host, def_port) =
+                    imap_preset_next(&self.model.settings.imap_provider);
+                self.model.settings.imap_provider = pid.into();
+                if !def_host.is_empty() {
+                    self.model.settings.imap_host = def_host.into();
+                }
+                self.model.settings.imap_port = def_port;
+                self.sync_imap_watcher();
+                status = format!("Proveedor IMAP: {lbl}");
+            }
+            SettingsAction::TestImapConnection => {
+                persist = false;
+                self.spawn_imap_test();
+                status = "Probando conexión IMAP TLS…".into();
+            }
+            SettingsAction::ClearImapPassword => {
+                persist = false;
+                if let Some(db) = self.ensure_storage() {
+                    db.delete_secret(SECRET_IMAP_PASS);
+                }
+                self.sync_imap_watcher();
+                status = "Contraseña IMAP eliminada".into();
             }
             SettingsAction::ToggleModDiscord => {
                 self.model.settings.mod_discord = !self.model.settings.mod_discord;
@@ -189,11 +372,7 @@ impl AppState {
                 self.model.settings.mod_notifications = !self.model.settings.mod_notifications;
                 self.sync_notification_service();
                 status = if self.model.settings.mod_notifications {
-                    if self.notif_status.is_empty() {
-                        "Iniciando escucha WinRT de notificaciones...".into()
-                    } else {
-                        self.notif_status.clone()
-                    }
+                    "Iniciando escucha WinRT de notificaciones…".into()
                 } else {
                     "Notificaciones WinRT desactivadas (0 MB)".into()
                 };
@@ -201,7 +380,7 @@ impl AppState {
             SettingsAction::ToggleHdrAll => {
                 persist = false;
                 self.spawn_hdr_toggle();
-                status = "Alternando HDR...".into();
+                status = "Alternando HDR…".into();
             }
             SettingsAction::CaptureProfile => {
                 let n = self.profiles.len() + 1;
@@ -219,7 +398,7 @@ impl AppState {
                 if let Some(p) = self.profiles.get(idx).cloned() {
                     let is_tv = !self.model.settings.tv_profile_id.is_empty()
                         && p.id == self.model.settings.tv_profile_id;
-                    status = format!("Aplicando «{}»...", p.name);
+                    status = format!("Aplicando «{}»…", p.name);
                     self.spawn_apply_profile(p, Some(is_tv));
                 }
             }
@@ -257,12 +436,8 @@ impl AppState {
             }
             SettingsAction::TestOtpCopy => {
                 persist = false;
-                let ok = copy_otp_excluded(self.hwnd, "482910");
-                status = if ok {
-                    "OTP 482910 copiado con exclusión Win+V y nube".into()
-                } else {
-                    "No se pudo escribir en el portapapeles".into()
-                };
+                self.trigger_demo_otp_banner();
+                status = "Banner OTP demo mostrado (pulsa [Pegar] en la isla)".into();
             }
             SettingsAction::PasteGeminiKey => {
                 persist = false;
@@ -333,7 +508,8 @@ impl AppState {
             SettingsAction::Close
             | SettingsAction::Minimize
             | SettingsAction::SelectSection(_)
-            | SettingsAction::StartCaptureHotkey(_) => {
+            | SettingsAction::StartCaptureHotkey(_)
+            | SettingsAction::FocusTextField(_) => {
                 persist = false;
             }
         }

@@ -4,10 +4,17 @@
 use ailand_core::{ColorRgba, IslandModel, RectF, ThemeSpec, ToastKind};
 use windows::core::Result;
 use windows::Win32::Graphics::Direct2D::{ID2D1DeviceContext, ID2D1SolidColorBrush, D2D1_ELLIPSE};
-use windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_ALIGNMENT_LEADING;
+use windows::Win32::Graphics::DirectWrite::{
+    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
+};
 use windows_numerics::Vector2;
 
 use super::{draw_text, paint_soft_spot, rounded_rect, set_color};
+
+/// Rect of the right-side interactive action pill (e.g. `[Pegar]` on OTP banners).
+pub fn toast_action_btn_rect(pill: RectF) -> RectF {
+    RectF::new(pill.right() - 78.0, pill.center_y() - 13.0, 64.0, 26.0)
+}
 
 fn toast_accent(kind: ToastKind, custom: Option<ColorRgba>, fallback: ColorRgba) -> ColorRgba {
     if let Some(c) = custom {
@@ -210,6 +217,7 @@ pub(super) fn paint_toast(
     }
     draw_kind_glyph(dc, brush, cx, cy, toast.kind, cat_col.with_alpha(alpha));
 
+    let text_right_pad = if toast.action_label.is_some() { 136.0 } else { 68.0 };
     draw_text(
         dc,
         scratch,
@@ -218,7 +226,7 @@ pub(super) fn paint_toast(
         translucent,
         &toast.title,
         &formats.toast_title,
-        RectF::new(pill.x + 48.0, pill.y + 7.0, pill.w - 68.0, 20.0),
+        RectF::new(pill.x + 48.0, pill.y + 7.0, (pill.w - text_right_pad).max(60.0), 20.0),
         DWRITE_TEXT_ALIGNMENT_LEADING,
     )?;
     draw_text(
@@ -229,9 +237,35 @@ pub(super) fn paint_toast(
         translucent,
         &toast.subtitle,
         &formats.toast_sub,
-        RectF::new(pill.x + 48.0, pill.y + 25.0, pill.w - 68.0, 18.0),
+        RectF::new(pill.x + 48.0, pill.y + 25.0, (pill.w - text_right_pad).max(60.0), 18.0),
         DWRITE_TEXT_ALIGNMENT_LEADING,
     )?;
+    if let Some(ref action_lbl) = toast.action_label {
+        let btn = toast_action_btn_rect(pill);
+        unsafe {
+            dc.FillRoundedRectangle(
+                &rounded_rect(btn, 13.0),
+                set_color(brush, cat_col.with_alpha(0.28 * alpha)),
+            );
+            dc.DrawRoundedRectangle(
+                &rounded_rect(btn, 13.0),
+                set_color(brush, cat_col.with_alpha(0.65 * alpha)),
+                0.9,
+                None,
+            );
+        }
+        draw_text(
+            dc,
+            scratch,
+            brush,
+            theme.text_primary.with_alpha(theme.text_primary.a * alpha),
+            translucent,
+            action_lbl,
+            &formats.chip,
+            btn,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+        )?;
+    }
     let bar_w = (pill.w - 48.0) * toast.progress();
     if bar_w > 2.0 {
         unsafe {

@@ -115,6 +115,7 @@ fn main() {
     let demo_media = args.iter().any(|a| a == "--demo-media");
     let demo_productivity = args.iter().any(|a| a == "--demo-productivity");
     let open_settings = args.iter().any(|a| a == "--open-settings");
+    let open_settings_integrations = args.iter().any(|a| a == "--open-settings-integrations");
     let open_gamebar = args.iter().any(|a| a == "--open-gamebar");
     let gamebar_tab = parse_gamebar_tab(&args);
     let demo_games = args.iter().any(|a| a == "--demo-games");
@@ -165,6 +166,7 @@ fn main() {
         demo_media,
         demo_productivity,
         open_settings,
+        open_settings_integrations,
         open_gamebar,
         gamebar_tab,
         demo_games,

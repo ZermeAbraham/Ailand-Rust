@@ -1,15 +1,37 @@
-//! Pure Win32 OTP clipboard writer excluded from Win+V history, cloud sync, and Ailand monitor.
+//! Pure Win32 OTP clipboard writer (excluded from Win+V history, cloud sync, and Ailand
+//! monitor) plus atomic `SendInput` Ctrl+V auto-paste with clipboard backup & restore.
 
 use std::ptr;
+use std::time::Duration;
 
 use windows::core::w;
-use windows::Win32::Foundation::{GlobalFree, HANDLE, HWND};
+use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND};
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
+    CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, RegisterClipboardFormatW,
+    SetClipboardData,
 };
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VIRTUAL_KEY,
+    VK_CONTROL, VK_V,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetForegroundWindow, IsWindow, SetForegroundWindow,
+};
 
 const CF_UNICODETEXT: u32 = 13;
+
+fn open_clipboard_retry(hwnd: HWND) -> bool {
+    for attempt in 0..8 {
+        if unsafe { OpenClipboard(Some(hwnd)) }.is_ok() {
+            return true;
+        }
+        if attempt < 7 {
+            std::thread::sleep(Duration::from_millis(6));
+        }
+    }
+    false
+}
 
 fn write_global(fmt: u32, bytes: &[u8]) -> bool {
     unsafe {
@@ -31,6 +53,62 @@ fn write_global(fmt: u32, bytes: &[u8]) -> bool {
     }
 }
 
+/// Reads plain Unicode text from the Windows clipboard without touching other formats.
+pub fn read_clipboard_text_win32(hwnd: HWND) -> Option<String> {
+    if !open_clipboard_retry(hwnd) {
+        return None;
+    }
+    let out = unsafe {
+        GetClipboardData(CF_UNICODETEXT).ok().and_then(|handle| {
+            let mem = HGLOBAL(handle.0);
+            let ptr = GlobalLock(mem) as *const u16;
+            if ptr.is_null() {
+                return None;
+            }
+            let mut len = 0usize;
+            while len < 65_536 && *ptr.add(len) != 0 {
+                len += 1;
+            }
+            let s = String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len));
+            let _ = GlobalUnlock(mem);
+            Some(s)
+        })
+    };
+    unsafe {
+        let _ = CloseClipboard();
+    }
+    out
+}
+
+/// Writes plain Unicode text back to the clipboard (used to restore the user's previous value).
+pub fn write_clipboard_text_plain(hwnd: HWND, text: &str) -> bool {
+    let mut wide: Vec<u16> = text.encode_utf16().collect();
+    wide.push(0);
+    let bytes: Vec<u8> = wide.iter().flat_map(|c| c.to_le_bytes()).collect();
+    if !open_clipboard_retry(hwnd) {
+        return false;
+    }
+    let ok = unsafe {
+        EmptyClipboard().is_ok() && write_global(CF_UNICODETEXT, &bytes)
+    };
+    unsafe {
+        let _ = CloseClipboard();
+    }
+    ok
+}
+
+/// Empties the clipboard cleanly so no OTP remnant remains if the clipboard was previously empty.
+pub fn clear_clipboard_win32(hwnd: HWND) -> bool {
+    if !open_clipboard_retry(hwnd) {
+        return false;
+    }
+    let ok = unsafe { EmptyClipboard().is_ok() };
+    unsafe {
+        let _ = CloseClipboard();
+    }
+    ok
+}
+
 /// Writes an OTP code to the clipboard while instructing Windows 10/11 & monitors to ignore it.
 pub fn copy_otp_excluded(hwnd: HWND, code: &str) -> bool {
     if code.is_empty() {
@@ -40,17 +118,7 @@ pub fn copy_otp_excluded(hwnd: HWND, code: &str) -> bool {
     wide.push(0);
     let txt_bytes: Vec<u8> = wide.iter().flat_map(|c| c.to_le_bytes()).collect();
 
-    let mut opened = false;
-    for attempt in 0..8 {
-        if unsafe { OpenClipboard(Some(hwnd)) }.is_ok() {
-            opened = true;
-            break;
-        }
-        if attempt < 7 {
-            std::thread::sleep(std::time::Duration::from_millis(6));
-        }
-    }
-    if !opened {
+    if !open_clipboard_retry(hwnd) {
         return false;
     }
 
@@ -78,4 +146,69 @@ pub fn copy_otp_excluded(hwnd: HWND, code: &str) -> bool {
         let _ = CloseClipboard();
         ok_txt
     }
+}
+
+pub fn capture_foreground_hwnd() -> isize {
+    unsafe { GetForegroundWindow().0 as isize }
+}
+
+fn make_key_input(vk: VIRTUAL_KEY, key_up: bool) -> INPUT {
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: vk,
+                wScan: 0,
+                dwFlags: if key_up { KEYEVENTF_KEYUP } else { Default::default() },
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    }
+}
+
+/// Atomically pastes an OTP into `target_hwnd` via excluded clipboard + `SendInput` Ctrl+V,
+/// then restores the previous clipboard text (or clears it) after 220 ms so no OTP lingers.
+pub fn paste_otp_into_window(owner_hwnd: HWND, target_hwnd: isize, code: &str) -> bool {
+    if code.is_empty() {
+        return false;
+    }
+    let backup = read_clipboard_text_win32(owner_hwnd);
+    if !copy_otp_excluded(owner_hwnd, code) {
+        return false;
+    }
+    if target_hwnd != 0 && target_hwnd != owner_hwnd.0 as isize {
+        let tgt = HWND(target_hwnd as *mut _);
+        if unsafe { IsWindow(Some(tgt)).as_bool() } {
+            unsafe {
+                let _ = SetForegroundWindow(tgt);
+            }
+            std::thread::sleep(Duration::from_millis(45));
+        }
+    }
+    let inputs = [
+        make_key_input(VK_CONTROL, false),
+        make_key_input(VK_V, false),
+        make_key_input(VK_V, true),
+        make_key_input(VK_CONTROL, true),
+    ];
+    let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
+
+    let owner_raw = owner_hwnd.0 as isize;
+    let _ = std::thread::Builder::new()
+        .name("ailand-otp-restore".into())
+        .stack_size(128 * 1024)
+        .spawn(move || {
+            std::thread::sleep(Duration::from_millis(220));
+            let hwnd = HWND(owner_raw as *mut _);
+            match backup {
+                Some(prev) => {
+                    let _ = write_clipboard_text_plain(hwnd, &prev);
+                }
+                None => {
+                    let _ = clear_clipboard_win32(hwnd);
+                }
+            }
+        });
+    sent == inputs.len() as u32
 }

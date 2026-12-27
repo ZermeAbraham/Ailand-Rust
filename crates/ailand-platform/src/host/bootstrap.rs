@@ -2,7 +2,7 @@
 
 use ailand_core::{
     compute_stage_bounds_for_mode, AppLaunchKind, AppLaunchSpec, ColorRgba, GameBarTab, HubTab,
-    IslandState, StageMode, ThemeId, ToastKind,
+    IslandState, StageMode, ThemeId,
 };
 use ailand_gaming::GamepadInput;
 use ailand_render::RenderBackend;
@@ -30,6 +30,7 @@ pub struct RunOptions {
     pub demo_media: bool,
     pub demo_productivity: bool,
     pub open_settings: bool,
+    pub open_settings_integrations: bool,
     pub open_gamebar: bool,
     pub gamebar_tab: GameBarTab,
     pub demo_games: bool,
@@ -51,6 +52,7 @@ impl Default for RunOptions {
             demo_media: false,
             demo_productivity: false,
             open_settings: false,
+            open_settings_integrations: false,
             open_gamebar: false,
             gamebar_tab: GameBarTab::Utilities,
             demo_games: false,
@@ -153,7 +155,9 @@ impl IslandApp {
         unsafe {
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         }
-        if opts.open_settings {
+        if opts.open_settings_integrations {
+            state.open_settings_section(ailand_core::SettingsSection::Integrations);
+        } else if opts.open_settings {
             state.open_settings_window();
         }
         if opts.open_quick_ask {
@@ -196,14 +200,7 @@ impl IslandApp {
             }
         }
         if opts.demo_toast {
-            state.trigger_toast_kind(
-                "OTP copiado · 482910",
-                "Servicio 2FA (excluido de Win+V)",
-                6.0,
-                ToastKind::Otp,
-                None,
-                None,
-            );
+            state.trigger_demo_otp_banner();
             for _ in 0..35 {
                 state.model.step(1.0 / 60.0);
             }

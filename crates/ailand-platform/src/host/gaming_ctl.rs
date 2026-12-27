@@ -172,6 +172,7 @@ impl AppState {
                     self.sync_media_visualizer_state();
                     self.sync_media_timer();
                     self.sync_oled_timer();
+                    self.suspend_otp_services(true);
                     unsafe { let _ = ShowWindow(self.hwnd, SW_HIDE); }
                     self.trim_idle_resources();
                 }
@@ -232,6 +233,7 @@ impl AppState {
         self.sync_media_visualizer_state();
         self.sync_media_timer();
         self.sync_anim_timer();
+        self.suspend_otp_services(false);
         unsafe { let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE); }
         let _ = self.render.render(&self.model, true);
     }

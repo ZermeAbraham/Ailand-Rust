@@ -27,4 +27,7 @@ pub use gamepad::{
     is_raw_consumer_home_report, ControllerEvent, ControllerSnapshot, GamepadAction, GamepadInput,
     HapticPattern,
 };
-pub use otp::copy_otp_excluded;
+pub use otp::{
+    capture_foreground_hwnd, clear_clipboard_win32, copy_otp_excluded, paste_otp_into_window,
+    read_clipboard_text_win32, write_clipboard_text_plain,
+};

@@ -4,6 +4,7 @@
 pub mod clipboard;
 pub mod gemini;
 pub mod http;
+pub mod imap;
 pub mod local_search;
 pub mod shelf;
 pub mod updater;
@@ -15,6 +16,7 @@ pub use clipboard::{
     ClipboardService, ShelfPasteData,
 };
 pub use gemini::{spawn_gemini_sse, GeminiStreamEvent};
+pub use imap::{test_imap_connection, ImapConfig, ImapEvent, ImapOtpWatcher};
 pub use local_search::{search_local_shortcuts, LocalSearchHit};
 pub use shelf::ShelfService;
 pub use updater::{

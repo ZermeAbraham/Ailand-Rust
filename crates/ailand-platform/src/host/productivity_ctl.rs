@@ -23,12 +23,24 @@ use super::{AppState, AsyncToast, WM_APP_ASYNC_TOAST, WM_APP_DND, WM_APP_WEATHER
 
 impl AppState {
     pub(super) fn enable_productivity_hooks(&mut self) {
-        if !self.clip_listener_added {
+        self.sync_productivity_hooks();
+    }
+
+    pub(super) fn sync_productivity_hooks(&mut self) {
+        let want_clip = self.model.settings.mod_clipboard && !self.demo_mode;
+        if want_clip && !self.clip_listener_added {
             unsafe {
                 self.clip_listener_added = AddClipboardFormatListener(self.hwnd).is_ok();
             }
+        } else if !want_clip && self.clip_listener_added {
+            unsafe {
+                let _ = RemoveClipboardFormatListener(self.hwnd);
+            }
+            self.clip_listener_added = false;
         }
-        if !self.drop_target_added {
+
+        let want_shelf = self.model.settings.mod_shelf && !self.demo_mode;
+        if want_shelf && !self.drop_target_added {
             let (tx, rx) = mpsc::channel();
             if register_drop_target(
                 self.hwnd,
@@ -42,6 +54,10 @@ impl AppState {
                 self.dnd_rx = Some(rx);
                 self.drop_target_added = true;
             }
+        } else if !want_shelf && self.drop_target_added {
+            revoke_drop_target(self.hwnd);
+            self.dnd_rx = None;
+            self.drop_target_added = false;
         }
     }
 

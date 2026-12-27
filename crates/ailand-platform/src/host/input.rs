@@ -394,7 +394,14 @@ impl AppState {
         }
         match self.model.state {
             IslandState::Toast => {
-                if let Some(path) = self
+                if self
+                    .model
+                    .toast
+                    .as_ref()
+                    .is_some_and(|t| t.kind == ailand_core::ToastKind::Otp)
+                {
+                    self.paste_active_otp_now();
+                } else if let Some(path) = self
                     .model
                     .toast
                     .as_ref()

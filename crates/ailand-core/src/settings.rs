@@ -66,6 +66,15 @@ pub struct AppSettings {
     pub mod_discord: bool,
     pub mod_notifications: bool,
     pub smart_browser_peek: bool,
+    pub otp_allow_any_app: bool,
+    pub imap_enabled: bool,
+    pub imap_provider: String,
+    pub imap_host: String,
+    pub imap_port: u16,
+    pub imap_email: String,
+    pub discord_client_id: String,
+    pub discord_channel_url: String,
+    pub discord_trigger_games: String,
     pub hotkeys: HotkeyConfig,
 }
 
@@ -94,6 +103,15 @@ impl Default for AppSettings {
             mod_discord: false,
             mod_notifications: false,
             smart_browser_peek: true,
+            otp_allow_any_app: false,
+            imap_enabled: false,
+            imap_provider: String::from("gmail"),
+            imap_host: String::from("imap.gmail.com"),
+            imap_port: 993,
+            imap_email: String::new(),
+            discord_client_id: String::new(),
+            discord_channel_url: String::new(),
+            discord_trigger_games: String::new(),
             hotkeys: HotkeyConfig::default(),
         }
     }
@@ -118,7 +136,7 @@ impl AppSettings {
 
     pub fn to_json(&self) -> String {
         format!(
-            r#"{{"theme":"{}","show_lyrics":{},"audio_reactive_waves":{},"aura_intensity":{},"hover_to_open":{},"auto_close_on_leave":{},"oled_care":{},"game_mode_hide_island":{},"gamepad_haptics":{},"clipboard_max_texts":{},"clipboard_max_images":{},"tv_profile_id":"{}","desktop_profile_id":"{}","playnite_path":"{}","mod_clipboard":{},"mod_shelf":{},"mod_weather":{},"mod_gaming":{},"mod_otp":{},"mod_discord":{},"mod_notifications":{},"smart_browser_peek":{},"hotkeys":{}}}"#,
+            r#"{{"theme":"{}","show_lyrics":{},"audio_reactive_waves":{},"aura_intensity":{},"hover_to_open":{},"auto_close_on_leave":{},"oled_care":{},"game_mode_hide_island":{},"gamepad_haptics":{},"clipboard_max_texts":{},"clipboard_max_images":{},"tv_profile_id":"{}","desktop_profile_id":"{}","playnite_path":"{}","mod_clipboard":{},"mod_shelf":{},"mod_weather":{},"mod_gaming":{},"mod_otp":{},"mod_discord":{},"mod_notifications":{},"smart_browser_peek":{},"otp_allow_any_app":{},"imap_enabled":{},"imap_provider":"{}","imap_host":"{}","imap_port":{},"imap_email":"{}","discord_client_id":"{}","discord_channel_url":"{}","discord_trigger_games":"{}","hotkeys":{}}}"#,
             Self::theme_key(self.theme),
             self.show_lyrics,
             self.audio_reactive_waves,
@@ -141,6 +159,15 @@ impl AppSettings {
             self.mod_discord,
             self.mod_notifications,
             self.smart_browser_peek,
+            self.otp_allow_any_app,
+            self.imap_enabled,
+            json_escape(&self.imap_provider),
+            json_escape(&self.imap_host),
+            self.imap_port,
+            json_escape(&self.imap_email),
+            json_escape(&self.discord_client_id),
+            json_escape(&self.discord_channel_url),
+            json_escape(&self.discord_trigger_games),
             self.hotkeys.to_json(),
         )
     }
@@ -214,6 +241,35 @@ impl AppSettings {
         if let Some(b) = v.get("smart_browser_peek").and_then(|x| x.as_bool()) {
             s.smart_browser_peek = b;
         }
+        if let Some(b) = v.get("otp_allow_any_app").and_then(|x| x.as_bool()) {
+            s.otp_allow_any_app = b;
+        }
+        if let Some(b) = v.get("imap_enabled").and_then(|x| x.as_bool()) {
+            s.imap_enabled = b;
+        }
+        if let Some(st) = v.get("imap_provider").and_then(|x| x.as_str()) {
+            s.imap_provider = st.to_string();
+        }
+        if let Some(st) = v.get("imap_host").and_then(|x| x.as_str()) {
+            s.imap_host = st.to_string();
+        }
+        if let Some(n) = v.get("imap_port").and_then(|x| x.as_i64()) {
+            if (1..=65535).contains(&n) {
+                s.imap_port = n as u16;
+            }
+        }
+        if let Some(st) = v.get("imap_email").and_then(|x| x.as_str()) {
+            s.imap_email = st.to_string();
+        }
+        if let Some(st) = v.get("discord_client_id").and_then(|x| x.as_str()) {
+            s.discord_client_id = st.to_string();
+        }
+        if let Some(st) = v.get("discord_channel_url").and_then(|x| x.as_str()) {
+            s.discord_channel_url = st.to_string();
+        }
+        if let Some(st) = v.get("discord_trigger_games").and_then(|x| x.as_str()) {
+            s.discord_trigger_games = st.to_string();
+        }
         if let Some(hk) = v.get("hotkeys") {
             s.hotkeys = HotkeyConfig::from_json_value(hk);
         }
@@ -242,6 +298,12 @@ mod tests {
             aura_intensity: 70,
             tv_profile_id: "tv_couch".into(),
             mod_discord: true,
+            otp_allow_any_app: true,
+            imap_enabled: true,
+            imap_provider: "icloud".into(),
+            imap_host: "imap.mail.me.com".into(),
+            imap_port: 993,
+            imap_email: "user@example.com".into(),
             ..Default::default()
         };
         let encoded = orig.to_json();

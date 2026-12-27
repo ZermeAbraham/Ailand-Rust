@@ -22,12 +22,14 @@ use std::time::Instant;
 
 use ailand_core::{
     compute_stage_bounds_for_mode, stage_size_for_mode, AppSettings, ColorRgba,
-    DisplayAudioProfile, HotkeyAction, HubTab, IslandModel, IslandState, ScreenRect, StageMode,
-    ThemeId, ToastKind,
+    DisplayAudioProfile, HotkeyAction, HubTab, IslandModel, IslandState, OtpDiagnostic,
+    ScreenRect, StageMode, ThemeId, ToastKind,
 };
 use ailand_gaming::{load_profiles, AppLaunchHook, ForegroundKind, GameTracker, GamepadInput};
 use ailand_media::MediaService;
-use ailand_productivity::{ClipboardService, GeminiStreamEvent, ShelfService, WeatherService};
+use ailand_productivity::{
+    ClipboardService, GeminiStreamEvent, ImapOtpWatcher, ShelfService, WeatherService,
+};
 use ailand_render::{RenderBackend, RenderEngine};
 use ailand_storage::Storage;
 use windows::core::Result;
@@ -56,6 +58,7 @@ pub(super) const WM_APP_NOTIFICATION: u32 = WM_APP + 10;
 pub(super) const WM_APP_DOWNLOAD: u32 = WM_APP + 11;
 pub(super) const WM_APP_QUICK_ASK: u32 = WM_APP + 12;
 pub(super) const WM_APP_SCREENSHOT: u32 = WM_APP + 13;
+pub(super) const WM_APP_IMAP: u32 = WM_APP + 14;
 
 pub(super) enum AsyncToast {
     Show {
@@ -141,7 +144,9 @@ pub(super) struct AppState {
     pub(super) notif_status: String,
     pub(super) download_monitor: Option<DownloadMonitor>,
     pub(super) power_monitor: PowerMonitor,
-    pub(super) last_otp: Option<(String, Instant)>,
+    pub(super) imap_watcher: Option<ImapOtpWatcher>,
+    pub(super) otp_diag: OtpDiagnostic,
+    pub(super) active_otp: Option<services_ctl::ActiveOtp>,
 }
 
 impl AppState {
@@ -254,7 +259,9 @@ impl AppState {
             notif_status: String::from("Desactivado"),
             download_monitor: None,
             power_monitor: PowerMonitor::new(),
-            last_otp: None,
+            imap_watcher: None,
+            otp_diag: OtpDiagnostic::default(),
+            active_otp: None,
         };
         app.force_stage_geometry(initial_mode);
         app.refresh_telemetry();

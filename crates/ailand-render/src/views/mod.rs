@@ -33,6 +33,7 @@ use windows_numerics::{Matrix3x2, Vector2};
 
 pub use gamebar::{hit_test_gamebar_in_pill, GameBarHit};
 pub use quick_ask::{hit_test_quick_ask_in_pill, QuickAskHitAction};
+pub use toast::toast_action_btn_rect;
 
 #[inline]
 pub(super) fn to_d2d_color(c: ColorRgba) -> D2D1_COLOR_F {

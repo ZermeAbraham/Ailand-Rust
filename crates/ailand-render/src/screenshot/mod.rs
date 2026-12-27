@@ -6,6 +6,14 @@ use ailand_core::{RectF, ShotEditorModel, ShotTool, SHOT_COLORS, SHOT_STROKES};
 
 pub use painter::{paint_pin_frame, paint_screenshot_frame};
 
+#[derive(Debug, Clone)]
+pub struct MagnifierPatch {
+    pub cursor_dip: (f32, f32),
+    pub hex: String,
+    pub center_rgb: u32,
+    pub grid_rgb: [u32; 121],
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShotAction {
     Tool(ShotTool),
@@ -22,6 +30,11 @@ pub enum ShotAction {
     OpenPaint,
     Save,
     Cancel,
+    // Pre-selection quick actions
+    CaptureFullScreen,
+    PickColor,
+    ToggleOcrMode,
+    NextMonitor,
 }
 
 pub struct ScreenshotViewState<'a> {
@@ -30,6 +43,67 @@ pub struct ScreenshotViewState<'a> {
     pub selection: Option<RectF>,
     pub editor: &'a ShotEditorModel,
     pub status: &'a str,
+    pub hovered_window: Option<RectF>,
+    pub ocr_mode: bool,
+    pub monitor_idx: usize,
+    pub monitor_count: usize,
+    pub magnifier: Option<&'a MagnifierPatch>,
+}
+
+pub(super) struct PreselectBar {
+    pub container: RectF,
+    pub buttons: Vec<(ShotAction, String, RectF)>,
+}
+
+pub(super) fn compute_preselect_bar(
+    screen_w: f32,
+    ocr_mode: bool,
+    monitor_idx: usize,
+    monitor_count: usize,
+) -> PreselectBar {
+    let mut defs: Vec<(ShotAction, String, f32)> = vec![
+        (ShotAction::CaptureFullScreen, "Pantalla (F)".into(), 92.0),
+        (ShotAction::PickColor, "Gotero #HEX (C)".into(), 116.0),
+        (
+            ShotAction::ToggleOcrMode,
+            if ocr_mode { "OCR activo (T)".into() } else { "Modo OCR (T)".into() },
+            106.0,
+        ),
+    ];
+    if monitor_count > 1 {
+        defs.push((
+            ShotAction::NextMonitor,
+            format!("Monitor {}/{} (Tab)", monitor_idx + 1, monitor_count),
+            128.0,
+        ));
+    }
+    defs.push((ShotAction::Cancel, "Esc".into(), 48.0));
+    let gap = 6.0;
+    let pad = 10.0;
+    let total_w: f32 = defs.iter().map(|d| d.2).sum::<f32>() + gap * (defs.len() - 1) as f32 + pad * 2.0;
+    let x0 = ((screen_w - total_w) * 0.5).max(8.0);
+    let y0 = 22.0;
+    let mut cx = x0 + pad;
+    let mut buttons = Vec::with_capacity(defs.len());
+    for (act, lbl, w) in defs {
+        buttons.push((act, lbl, RectF::new(cx, y0 + 6.0, w, 24.0)));
+        cx += w + gap;
+    }
+    PreselectBar {
+        container: RectF::new(x0, y0, total_w, 36.0),
+        buttons,
+    }
+}
+
+pub fn hit_test_screenshot_preselect(st: &ScreenshotViewState<'_>, px: f32, py: f32) -> Option<ShotAction> {
+    if st.selection.is_some() {
+        return None;
+    }
+    let bar = compute_preselect_bar(st.width_dip, st.ocr_mode, st.monitor_idx, st.monitor_count);
+    if !bar.container.contains(px, py) {
+        return None;
+    }
+    bar.buttons.iter().find(|(_, _, r)| r.contains(px, py)).map(|(a, _, _)| *a)
 }
 
 pub(super) struct ToolbarLayout {
@@ -137,30 +211,10 @@ pub fn hit_test_screenshot_toolbar(st: &ScreenshotViewState<'_>, px: f32, py: f3
     if !tb.container.contains(px, py) {
         return None;
     }
-    for (act, _, r) in &tb.row1_tools {
-        if r.contains(px, py) {
-            return Some(*act);
-        }
-    }
-    if let Some(ar) = tb.apply_crop {
-        if ar.contains(px, py) {
-            return Some(ShotAction::ApplyCrop);
-        }
-    }
-    for (act, _, r) in &tb.strokes {
-        if r.contains(px, py) {
-            return Some(*act);
-        }
-    }
-    for (act, _, r) in &tb.colors {
-        if r.contains(px, py) {
-            return Some(*act);
-        }
-    }
-    for (act, _, r, enabled) in &tb.row2 {
-        if *enabled && r.contains(px, py) {
-            return Some(*act);
-        }
-    }
+    for (act, _, r) in &tb.row1_tools { if r.contains(px, py) { return Some(*act); } }
+    if let Some(ar) = tb.apply_crop { if ar.contains(px, py) { return Some(ShotAction::ApplyCrop); } }
+    for (act, _, r) in &tb.strokes { if r.contains(px, py) { return Some(*act); } }
+    for (act, _, r) in &tb.colors { if r.contains(px, py) { return Some(*act); } }
+    for (act, _, r, en) in &tb.row2 { if *en && r.contains(px, py) { return Some(*act); } }
     None
 }

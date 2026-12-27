@@ -19,7 +19,7 @@ use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowLongPtrW, PostMessageW, SetForegroundWindow, SetWindowLongPtrW, ShowWindow,
-    GWL_EXSTYLE, SW_SHOWNOACTIVATE, WS_EX_NOACTIVATE,
+    GWL_EXSTYLE, SW_HIDE, SW_SHOWNOACTIVATE, WS_EX_NOACTIVATE,
 };
 
 use crate::screenshot::{PinImageWindow, ScreenshotEvent, ScreenshotWindow};
@@ -342,20 +342,35 @@ impl AppState {
         if self.screenshot_win.is_some() {
             return;
         }
+        let monitors = crate::monitor::enumerate_monitors();
+        let cur = crate::monitor::monitor_under_cursor();
+        let initial_idx = monitors
+            .iter()
+            .position(|m| m.screen.left == cur.screen.left && m.screen.top == cur.screen.top)
+            .unwrap_or(0);
+        if !demo_mode {
+            unsafe {
+                let _ = ShowWindow(self.hwnd, SW_HIDE);
+            }
+        }
         let (tx, rx) = mpsc::channel();
         if let Ok(sw) = ScreenshotWindow::open(
             self.hwnd,
             WM_APP_SCREENSHOT,
             tx,
-            self.screen,
-            self.dpi,
-            self.scale,
+            monitors,
+            initial_idx,
             self.backend,
             demo_mode,
         ) {
             self.screenshot_win = Some(sw);
             self.screenshot_rx = Some(rx);
         } else {
+            if !self.model.in_game_hidden {
+                unsafe {
+                    let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+                }
+            }
             self.trigger_toast("Captura", "No se pudo capturar la pantalla", 2.2);
         }
     }
@@ -370,7 +385,28 @@ impl AppState {
                 ScreenshotEvent::Closed => {
                     self.screenshot_win = None;
                     self.screenshot_rx = None;
+                    if !self.model.in_game_hidden {
+                        unsafe {
+                            let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+                        }
+                    }
                     self.trim_idle_resources();
+                }
+                ScreenshotEvent::ColorPicked { hex, rgb } => {
+                    let _ = copy_otp_excluded(self.hwnd, &hex);
+                    if !self.model.in_game_hidden {
+                        unsafe {
+                            let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+                        }
+                    }
+                    self.trigger_toast_kind(
+                        "Color copiado",
+                        &format!("{hex} · Copiado al portapapeles"),
+                        3.0,
+                        ToastKind::Info,
+                        Some(ailand_core::ColorRgba::from_hex(rgb, 1.0)),
+                        None,
+                    );
                 }
                 ScreenshotEvent::OcrReady(res) => match res {
                     Ok(text) if !text.is_empty() => {

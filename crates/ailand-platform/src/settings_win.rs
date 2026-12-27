@@ -52,6 +52,7 @@ pub struct SettingsInitData {
     pub discord_secret_configured: bool,
     pub otp_diag: OtpDiagnostic,
     pub gamepad_summary: String,
+    pub start_with_windows: bool,
     pub hotkey_statuses: Vec<(HotkeyAction, bool, String)>,
     pub initial_section: SettingsSection,
 }
@@ -73,6 +74,7 @@ struct SettingsWinState {
     discord_secret_configured: bool,
     otp_diag: OtpDiagnostic,
     gamepad_summary: String,
+    start_with_windows: bool,
     hotkey_scroll: usize,
     integrations_scroll: usize,
     editing_field: Option<SettingsTextField>,
@@ -100,6 +102,7 @@ impl SettingsWinState {
             discord_secret_configured: self.discord_secret_configured,
             otp_diag: &self.otp_diag,
             gamepad_summary: &self.gamepad_summary,
+            start_with_windows: self.start_with_windows,
             hotkey_scroll: self.hotkey_scroll,
             integrations_scroll: self.integrations_scroll,
             editing_field: self.editing_field,
@@ -258,6 +261,7 @@ impl SettingsWindow {
             discord_secret_configured: init.discord_secret_configured,
             otp_diag: init.otp_diag,
             gamepad_summary: init.gamepad_summary,
+            start_with_windows: init.start_with_windows,
             hotkey_scroll: 0,
             integrations_scroll: 0,
             editing_field: None,
@@ -291,6 +295,7 @@ impl SettingsWindow {
             st.discord_secret_configured = data.discord_secret_configured;
             st.otp_diag = data.otp_diag;
             st.gamepad_summary = data.gamepad_summary;
+            st.start_with_windows = data.start_with_windows;
             st.hotkey_statuses = data.hotkey_statuses;
             st.status_message = status_message;
             st.redraw();

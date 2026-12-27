@@ -51,6 +51,7 @@ pub struct SettingsViewState<'a> {
     pub discord_secret_configured: bool,
     pub otp_diag: &'a OtpDiagnostic,
     pub gamepad_summary: &'a str,
+    pub start_with_windows: bool,
     pub hotkey_scroll: usize,
     pub integrations_scroll: usize,
     pub editing_field: Option<SettingsTextField>,
@@ -109,6 +110,7 @@ pub enum SettingsAction {
     SetHotkey(HotkeyAction, HotkeyBinding),
     ResetHotkeys,
     // System
+    ToggleStartWithWindows,
     CheckUpdates,
 }
 
@@ -316,6 +318,9 @@ pub fn hit_test_settings(
             }
         }
         SettingsSection::System => {
+            if row_rect(0).contains(px, py) {
+                return Some(SettingsAction::ToggleStartWithWindows);
+            }
             let upd_btn = RectF::new(24.0, SETTINGS_WIN_H - 78.0, 174.0, 26.0);
             if upd_btn.contains(px, py) {
                 return Some(SettingsAction::CheckUpdates);

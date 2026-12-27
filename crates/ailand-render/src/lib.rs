@@ -18,7 +18,8 @@ use crate::compositor::CompositionHost;
 pub use crate::d2d::RenderBackend;
 use crate::d2d::D2dContext;
 pub use crate::screenshot::{
-    hit_test_screenshot_toolbar, ScreenshotViewState, ShotAction,
+    hit_test_screenshot_preselect, hit_test_screenshot_toolbar, MagnifierPatch,
+    ScreenshotViewState, ShotAction,
 };
 pub use crate::settings::{
     hit_test_settings, settings_close_rect, settings_min_rect, SettingsAction, SettingsTextField,

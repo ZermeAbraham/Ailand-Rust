@@ -200,10 +200,15 @@ pub(super) fn paint_active_section(
             text(dc, scratch, brush, prim, "Restaurar predeterminados", &f.tiny, rst, DWRITE_TEXT_ALIGNMENT_CENTER);
         }
         SettingsSection::System => {
+            let r0 = row_rect(0);
+            text(dc, scratch, brush, prim, "Iniciar con Windows", &f.label, RectF::new(r0.x, r0.y + 4.0, r0.w - 60.0, 20.0), DWRITE_TEXT_ALIGNMENT_LEADING);
+            text(dc, scratch, brush, muted, "Arranca Ailand automáticamente al iniciar sesión en Windows", &f.sub, RectF::new(r0.x, r0.y + 23.0, r0.w - 60.0, 18.0), DWRITE_TEXT_ALIGNMENT_LEADING);
+            draw_toggle(dc, brush, row_toggle_rect(0), st.start_with_windows, accent);
+            draw_sep(dc, brush, r0.x, r0.bottom(), r0.w);
+
             let items = [
                 ("Versión", format!("v{}", env!("CARGO_PKG_VERSION"))),
-                ("RAM Privada actual", format!("{:.2} MB", st.private_mb)),
-                ("Working Set", format!("{:.2} MB", st.ws_mb)),
+                ("Memoria (Privada / WS)", format!("{:.2} / {:.2} MB", st.private_mb, st.ws_mb)),
                 ("Motor gráfico", String::from("D3D11 WARP + DWM HostBackdrop")),
                 ("Mando detectado", st.gamepad_summary.to_string()),
                 ("Atajo Quick Ask / Captura", format!(
@@ -212,8 +217,8 @@ pub(super) fn paint_active_section(
                     st.settings.hotkeys.get(HotkeyAction::Screenshot).format_label(),
                 )),
             ];
-            for (i, (k, v)) in items.iter().enumerate() {
-                let r = row_rect(i);
+            for (idx, (k, v)) in items.iter().enumerate() {
+                let r = row_rect(idx + 1);
                 text(dc, scratch, brush, prim, k, &f.label, RectF::new(r.x, r.y, 240.0, r.h), DWRITE_TEXT_ALIGNMENT_LEADING);
                 text(dc, scratch, brush, sec, v, &f.chip, RectF::new(r.x + 240.0, r.y, r.w - 240.0, r.h), DWRITE_TEXT_ALIGNMENT_TRAILING);
                 draw_sep(dc, brush, r.x, r.bottom(), r.w);

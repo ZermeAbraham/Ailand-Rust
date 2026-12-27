@@ -38,6 +38,7 @@ impl AppState {
             discord_secret_configured: discord_ok,
             otp_diag: self.otp_diag.clone(),
             gamepad_summary: self.gamepad_summary(),
+            start_with_windows: crate::services::is_startup_enabled(),
             hotkey_statuses: self.hotkey_statuses.clone(),
             initial_section,
         }
@@ -499,6 +500,15 @@ impl AppState {
                 self.model.settings.hotkeys.reset_defaults();
                 self.register_hotkeys();
                 status = "Atajos restaurados a valores predeterminados".into();
+            }
+            SettingsAction::ToggleStartWithWindows => {
+                persist = false;
+                let next = !crate::services::is_startup_enabled();
+                status = match crate::services::set_startup_enabled(next) {
+                    Ok(()) if next => "Inicio con Windows activado".into(),
+                    Ok(()) => "Inicio con Windows desactivado".into(),
+                    Err(e) => e,
+                };
             }
             SettingsAction::CheckUpdates => {
                 persist = false;

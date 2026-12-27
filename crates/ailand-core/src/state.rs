@@ -1,9 +1,6 @@
 //! Pure state machine coordinating island modes, media, elastic springs, toasts, and telemetry.
 
-use crate::app_launch::{
-    AppLaunchData, AppLaunchKind, AppLaunchSpec, APP_LAUNCH_PULSE_H, APP_LAUNCH_PULSE_RADIUS,
-    APP_LAUNCH_PULSE_W,
-};
+use crate::app_launch::{AppLaunchData, AppLaunchSpec};
 use crate::gaming::GameBarModel;
 use crate::layout::{
     compute_target_pill_with_compact_w, stage_size_for_mode, ExpandedAction, HubTab, PillGeometry,
@@ -376,8 +373,17 @@ impl IslandModel {
         }
     }
 
-    /// Returns the rendered pill geometry with elastic hover pop-up applied.
+    /// Returns the rendered pill geometry with elastic hover pop-up or 4-phase AppLaunch curve.
     pub fn current_pill(&self) -> PillGeometry {
+        if self.state == IslandState::AppLaunch {
+            if let Some(ref launch) = self.app_launch {
+                let f = launch.frame();
+                return PillGeometry {
+                    rect: f.rect,
+                    radius: f.radius,
+                };
+            }
+        }
         let base = self.pill_spring.current();
         let pop = self.hover_pop_spring.value;
         if pop.abs() < 0.001 || !matches!(self.state, IslandState::Compact | IslandState::Peek) {
@@ -547,24 +553,14 @@ impl IslandModel {
         if next != IslandState::Expanded {
             self.hovered_action = None;
         }
-        let target = if next == IslandState::AppLaunch
-            && self.app_launch.as_ref().is_some_and(|a| a.kind == AppLaunchKind::Pulse)
-        {
-            let x = ((self.stage_w_dip - APP_LAUNCH_PULSE_W) * 0.5).max(0.0);
-            PillGeometry {
-                rect: RectF::new(x, TOP_PAD_NORMAL, APP_LAUNCH_PULSE_W, APP_LAUNCH_PULSE_H),
-                radius: APP_LAUNCH_PULSE_RADIUS,
-            }
-        } else {
-            compute_target_pill_with_compact_w(
-                next,
-                self.media.has_media,
-                self.compact_media_w_dip,
-                self.stage_w_dip,
-                TOP_PAD_NORMAL,
-                0.0,
-            )
-        };
+        let target = compute_target_pill_with_compact_w(
+            next,
+            self.media.has_media,
+            self.compact_media_w_dip,
+            self.stage_w_dip,
+            TOP_PAD_NORMAL,
+            0.0,
+        );
         self.pill_spring.set_target(target);
     }
 
@@ -620,12 +616,43 @@ impl IslandModel {
     }
 
     pub fn trigger_app_launch(&mut self, spec: AppLaunchSpec) {
-        if !matches!(self.state, IslandState::Toast | IslandState::AppLaunch) {
+        let prev_state = if !matches!(self.state, IslandState::Toast | IslandState::AppLaunch) {
             self.return_state = self.state;
-        }
+            self.state
+        } else {
+            self.return_state
+        };
+        let start_geom = self.current_pill();
         self.toast = None;
-        self.app_launch = Some(AppLaunchData::from_spec(spec));
-        self.transition_to(IslandState::AppLaunch);
+        self.state = IslandState::AppLaunch;
+        let (mw, mh) = stage_size_for_mode(StageMode::FullStage);
+        let old_w = self.stage_w_dip;
+        if (mw - old_w).abs() > 0.01 || (mh - self.stage_h_dip).abs() > 0.01 {
+            self.stage_w_dip = mw;
+            self.stage_h_dip = mh;
+            if let Some((cx, cy)) = self.cursor_dip {
+                self.cursor_dip = Some((cx + (mw - old_w) * 0.5, cy));
+            }
+        }
+        let delta_x = (mw - old_w) * 0.5;
+        let start_rect = RectF::new(
+            start_geom.rect.x + delta_x,
+            start_geom.rect.y,
+            start_geom.rect.w,
+            start_geom.rect.h,
+        );
+        let end_rect = compute_target_pill_with_compact_w(
+            prev_state,
+            self.media.has_media,
+            self.compact_media_w_dip,
+            self.stage_w_dip,
+            TOP_PAD_NORMAL,
+            0.0,
+        )
+        .rect;
+        self.hover_pop_spring.snap(0.0);
+        self.hovered_action = None;
+        self.app_launch = Some(AppLaunchData::from_spec(spec, start_rect, end_rect));
     }
 
     /// Handles UI-only expanded actions; platform-backed actions are dispatched by `ailand-platform`.
@@ -674,7 +701,13 @@ impl IslandModel {
                 launch.elapsed_sec += clamped_dt;
                 if launch.elapsed_sec >= launch.total_sec {
                     let back = self.return_state;
+                    let end_rect = launch.end_rect;
+                    self.app_launch = None;
                     self.transition_to(back);
+                    self.pill_spring.snap(PillGeometry {
+                        rect: end_rect,
+                        radius: end_rect.h * 0.5,
+                    });
                     return true;
                 }
                 toast_active = true;

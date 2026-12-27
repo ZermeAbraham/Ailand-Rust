@@ -302,4 +302,27 @@ impl GamepadInput {
         };
         self.haptics.stop_all(x_addr, x_slots, sony_targets);
     }
+
+    /// Runs a lightweight diagnostic probe printing connected controllers and 10 live polls.
+    pub fn probe_report(&mut self) -> String {
+        let mut lines = vec![format!("SUMMARY | {}", self.connected_summary())];
+        for i in 0..10 {
+            let inp = self.read_unified();
+            let sony_info = self
+                .sony
+                .as_ref()
+                .map(SonyHidBackend::debug_lines)
+                .unwrap_or_default()
+                .join(" ; ");
+            lines.push(format!(
+                "POLL {i} | active={} | dir={:?} guide={:?} bat={:?} | sony=[{sony_info}]",
+                inp.is_some(),
+                inp.and_then(|v| v.dir),
+                inp.map(|v| v.guide_pressed),
+                inp.and_then(|v| v.battery_percent),
+            ));
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        lines.join("\n")
+    }
 }

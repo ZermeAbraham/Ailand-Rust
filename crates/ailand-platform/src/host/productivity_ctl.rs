@@ -9,15 +9,17 @@ use ailand_core::{
     ClipboardItem, ClipboardItemKind, ExpandedAction, HubTab, IslandState, StageMode,
     CLIPBOARD_VISIBLE_ROWS, SHELF_VISIBLE_TILES,
 };
-use ailand_productivity::{ClipboardService, ShelfPasteData};
+use ailand_productivity::{compress_paths_to_zip, ClipboardService, ShelfPasteData};
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::System::DataExchange::{
     AddClipboardFormatListener, RemoveClipboardFormatListener,
 };
+use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 use crate::dnd::{register_drop_target, revoke_drop_target, DropEvent};
 use crate::telemetry::local_time_hhmm;
 
-use super::{AppState, WM_APP_DND, WM_APP_WEATHER};
+use super::{AppState, AsyncToast, WM_APP_ASYNC_TOAST, WM_APP_DND, WM_APP_WEATHER};
 
 impl AppState {
     pub(super) fn enable_productivity_hooks(&mut self) {
@@ -324,6 +326,54 @@ impl AppState {
                         self.clipboard.delete_item(&db, id);
                         self.reload_clipboard_list();
                     }
+                }
+            }
+            ExpandedAction::ShelfDragAll => {
+                if self.shelf.items.is_empty() {
+                    self.trigger_toast("Estante", "No hay elementos para arrastrar", 1.8);
+                } else {
+                    self.trigger_toast(
+                        "Arrastrar todo",
+                        "Mantén pulsado «Todo» y arrástralo hacia una carpeta o app",
+                        2.2,
+                    );
+                }
+            }
+            ExpandedAction::ShelfCompressZip => {
+                let paths = self.shelf.existing_paths();
+                if paths.is_empty() {
+                    self.trigger_toast("Estante", "Añade archivos primero para crear un ZIP", 2.0);
+                } else if let Some(out_zip) = self.shelf.next_zip_output_path(&local_time_hhmm().0) {
+                    let tx = self.async_tx.clone();
+                    let hwnd_raw = self.hwnd.0 as isize;
+                    self.trigger_toast("Estante", "Comprimiendo elementos en ZIP…", 2.0);
+                    let _ = std::thread::Builder::new()
+                        .name("ailand-shelf-zip".into())
+                        .stack_size(256 * 1024)
+                        .spawn(move || {
+                            let res = compress_paths_to_zip(&paths, &out_zip);
+                            let msg = match res {
+                                Ok(n) => AsyncToast::ShelfZipReady {
+                                    path: out_zip,
+                                    ok: true,
+                                    msg: format!("ZIP creado con {n} elemento(s)"),
+                                },
+                                Err(e) => AsyncToast::ShelfZipReady {
+                                    path: out_zip,
+                                    ok: false,
+                                    msg: e,
+                                },
+                            };
+                            let _ = tx.send(msg);
+                            unsafe {
+                                let _ = PostMessageW(
+                                    Some(HWND(hwnd_raw as *mut _)),
+                                    WM_APP_ASYNC_TOAST,
+                                    WPARAM(0),
+                                    LPARAM(0),
+                                );
+                            }
+                        });
                 }
             }
             ExpandedAction::ShelfPaste => {

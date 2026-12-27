@@ -219,112 +219,168 @@ pub(super) fn paint_tab_home_boxless(
         }
     }
 
-    // Right pane: Open weather + subtle translucent pill(s) (NO heavy boxes!)
-    if let Some(ref w) = model.weather {
-        paint_weather_icon(
-            dc,
-            brush,
-            btns.weather_box.x + 14.0,
-            btns.weather_box.center_y(),
-            9.5,
-            wmo_to_icon(w.code, w.is_day),
-            alpha,
-        );
-        draw_text(
-            dc,
-            scratch,
-            brush,
-            prim_col,
-            translucent,
-            &model.weather_unit.format_short(w.temp_c),
-            &formats.weather_hero,
-            RectF::new(btns.weather_box.x + 32.0, btns.weather_box.y, 56.0, btns.weather_box.h),
-            DWRITE_TEXT_ALIGNMENT_LEADING,
-        )?;
-        draw_text(
-            dc,
-            scratch,
-            brush,
-            sec_col,
-            translucent,
-            &w.city,
-            &formats.tiny,
-            RectF::new(
-                btns.weather_box.x + 78.0,
-                btns.weather_box.y,
-                btns.weather_box.w - 80.0,
-                btns.weather_box.h,
-            ),
-            DWRITE_TEXT_ALIGNMENT_TRAILING,
-        )?;
+    // Right pane: Open weather (only when mod_weather is enabled) + quick pills
+    if model.settings.mod_weather {
+        if let Some(ref w) = model.weather {
+            paint_weather_icon(
+                dc,
+                brush,
+                btns.weather_box.x + 14.0,
+                btns.weather_box.center_y(),
+                9.5,
+                wmo_to_icon(w.code, w.is_day),
+                alpha,
+            );
+            draw_text(
+                dc,
+                scratch,
+                brush,
+                prim_col,
+                translucent,
+                &model.weather_unit.format_short(w.temp_c),
+                &formats.weather_hero,
+                RectF::new(btns.weather_box.x + 32.0, btns.weather_box.y, 56.0, btns.weather_box.h),
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+            )?;
+            draw_text(
+                dc,
+                scratch,
+                brush,
+                sec_col,
+                translucent,
+                &w.city,
+                &formats.tiny,
+                RectF::new(
+                    btns.weather_box.x + 78.0,
+                    btns.weather_box.y,
+                    btns.weather_box.w - 80.0,
+                    btns.weather_box.h,
+                ),
+                DWRITE_TEXT_ALIGNMENT_TRAILING,
+            )?;
+        } else {
+            draw_text(
+                dc,
+                scratch,
+                brush,
+                sec_col,
+                translucent,
+                "Ver clima",
+                &formats.label,
+                btns.weather_box,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+            )?;
+        }
     } else {
         draw_text(
             dc,
             scratch,
             brush,
-            sec_col,
+            prim_col.with_alpha(0.92 * alpha),
             translucent,
-            "Ver clima",
-            &formats.label,
+            &model.clock_text,
+            &formats.title,
             btns.weather_box,
             DWRITE_TEXT_ALIGNMENT_LEADING,
         )?;
     }
 
-    let top_hov = model.hovered_action
-        == Some(if model.media.has_media {
-            ExpandedAction::HomeOpenShelf
+    let show_top_pill = !model.media.has_media || model.settings.mod_shelf;
+    if show_top_pill {
+        let top_hov = model.hovered_action
+            == Some(if model.media.has_media {
+                ExpandedAction::HomeOpenShelf
+            } else {
+                ExpandedAction::OpenGameBar
+            });
+        let top_label = if model.media.has_media {
+            if model.shelf_items.is_empty() {
+                "Estante".to_string()
+            } else {
+                format!("Estante · {}", model.shelf_items.len())
+            }
         } else {
-            ExpandedAction::OpenGameBar
-        });
-    let top_label = if model.media.has_media {
-        if model.shelf_items.is_empty() {
-            "Estante".to_string()
-        } else {
-            format!("Estante · {}", model.shelf_items.len())
-        }
-    } else {
-        "Game Bar".to_string()
-    };
-    unsafe {
-        dc.FillRoundedRectangle(
-            &rounded_rect(btns.right_pill_top, 14.0),
-            set_color(
-                brush,
-                ColorRgba::new(1.0, 1.0, 1.0, if top_hov { 0.13 * alpha } else { 0.068 * alpha }),
-            ),
-        );
-    }
-    draw_text(
-        dc,
-        scratch,
-        brush,
-        prim_col.with_alpha(0.90 * alpha),
-        false,
-        &top_label,
-        &formats.chip,
-        RectF::new(
-            btns.right_pill_top.x + 12.0,
-            btns.right_pill_top.y,
-            btns.right_pill_top.w - 24.0,
-            btns.right_pill_top.h,
-        ),
-        DWRITE_TEXT_ALIGNMENT_LEADING,
-    )?;
-
-    if model.media.has_media {
-        if let Some(ref clip) = model.recent_clip {
-            paint_recent_clip_pill(
-                dc,
-                brush,
-                scratch,
-                formats,
-                btns.right_pill_bottom,
-                &clip.preview_line(),
-                alpha,
-                prim_col,
-                sec_col,
+            "Game Bar".to_string()
+        };
+        unsafe {
+            dc.FillRoundedRectangle(
+                &rounded_rect(btns.right_pill_top, 14.0),
+                set_color(
+                    brush,
+                    ColorRgba::new(1.0, 1.0, 1.0, if top_hov { 0.13 * alpha } else { 0.068 * alpha }),
+                ),
             );
+        }
+        draw_text(
+            dc,
+            scratch,
+            brush,
+            prim_col.with_alpha(0.90 * alpha),
+            false,
+            &top_label,
+            &formats.chip,
+            RectF::new(
+                btns.right_pill_top.x + 12.0,
+                btns.right_pill_top.y,
+                btns.right_pill_top.w - 24.0,
+                btns.right_pill_top.h,
+            ),
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+        )?;
+    }
+
+    if model.settings.mod_clipboard {
+        if model.media.has_media {
+            if let Some(ref clip) = model.recent_clip {
+                paint_recent_clip_pill(
+                    dc,
+                    brush,
+                    scratch,
+                    formats,
+                    btns.right_pill_bottom,
+                    &clip.preview_line(),
+                    alpha,
+                    prim_col,
+                    sec_col,
+                );
+            } else {
+                let bot_hov = model.hovered_action == Some(ExpandedAction::HomeOpenClipboard);
+                unsafe {
+                    dc.FillRoundedRectangle(
+                        &rounded_rect(btns.right_pill_bottom, 13.0),
+                        set_color(
+                            brush,
+                            ColorRgba::new(
+                                1.0,
+                                1.0,
+                                1.0,
+                                if bot_hov { 0.13 * alpha } else { 0.068 * alpha },
+                            ),
+                        ),
+                    );
+                }
+                let clip_lbl = if model.clipboard_items.is_empty() {
+                    "Portapapeles".to_string()
+                } else {
+                    format!("Portapapeles · {}", model.clipboard_items.len())
+                };
+                draw_text(
+                    dc,
+                    scratch,
+                    brush,
+                    sec_col.with_alpha(0.82 * alpha),
+                    false,
+                    &clip_lbl,
+                    &formats.sub,
+                    RectF::new(
+                        btns.right_pill_bottom.x + 12.0,
+                        btns.right_pill_bottom.y,
+                        btns.right_pill_bottom.w - 24.0,
+                        btns.right_pill_bottom.h,
+                    ),
+                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                )?;
+            }
         } else {
             let bot_hov = model.hovered_action == Some(ExpandedAction::HomeOpenClipboard);
             unsafe {
@@ -341,19 +397,14 @@ pub(super) fn paint_tab_home_boxless(
                     ),
                 );
             }
-            let clip_lbl = if model.clipboard_items.is_empty() {
-                "Portapapeles".to_string()
-            } else {
-                format!("Portapapeles · {}", model.clipboard_items.len())
-            };
             draw_text(
                 dc,
                 scratch,
                 brush,
-                sec_col.with_alpha(0.82 * alpha),
+                prim_col.with_alpha(0.88 * alpha),
                 false,
-                &clip_lbl,
-                &formats.sub,
+                "Portapapeles",
+                &formats.chip,
                 RectF::new(
                     btns.right_pill_bottom.x + 12.0,
                     btns.right_pill_bottom.y,
@@ -363,38 +414,6 @@ pub(super) fn paint_tab_home_boxless(
                 DWRITE_TEXT_ALIGNMENT_LEADING,
             )?;
         }
-    } else {
-        let bot_hov = model.hovered_action == Some(ExpandedAction::HomeOpenClipboard);
-        unsafe {
-            dc.FillRoundedRectangle(
-                &rounded_rect(btns.right_pill_bottom, 13.0),
-                set_color(
-                    brush,
-                    ColorRgba::new(
-                        1.0,
-                        1.0,
-                        1.0,
-                        if bot_hov { 0.13 * alpha } else { 0.068 * alpha },
-                    ),
-                ),
-            );
-        }
-        draw_text(
-            dc,
-            scratch,
-            brush,
-            prim_col.with_alpha(0.88 * alpha),
-            false,
-            "Portapapeles",
-            &formats.chip,
-            RectF::new(
-                btns.right_pill_bottom.x + 12.0,
-                btns.right_pill_bottom.y,
-                btns.right_pill_bottom.w - 24.0,
-                btns.right_pill_bottom.h,
-            ),
-            DWRITE_TEXT_ALIGNMENT_LEADING,
-        )?;
     }
 
     Ok(())

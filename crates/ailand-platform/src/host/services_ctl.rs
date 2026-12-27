@@ -125,9 +125,25 @@ impl AppState {
         };
         for item in items {
             let size = format_file_size(item.size_bytes);
+            let added_to_shelf = if self.model.settings.mod_shelf {
+                let p = std::path::PathBuf::from(&item.full_path);
+                let ok = self.shelf.add_files(&[p], true) > 0;
+                if ok {
+                    self.demo_mode = false;
+                    self.sync_shelf_items();
+                }
+                ok
+            } else {
+                false
+            };
+            let sub = if added_to_shelf {
+                format!("{size} · Añadido al Estante · Clic para abrir")
+            } else {
+                format!("{size} · Clic para abrir")
+            };
             self.trigger_toast_kind(
                 &format!("Descarga · {}", item.file_name),
-                &format!("{size} · Clic para abrir"),
+                &sub,
                 4.2,
                 ToastKind::Download,
                 None,

@@ -5,6 +5,7 @@ use crate::app_launch::{
 };
 use crate::gaming::{GAMEBAR_H, GAMEBAR_RADIUS, GAMEBAR_W};
 use crate::productivity::{ClipboardFilter, CLIPBOARD_VISIBLE_ROWS, SHELF_VISIBLE_TILES};
+use crate::settings::AppSettings;
 use crate::state::IslandState;
 
 pub const COMPACT_W: f32 = 152.0;
@@ -381,6 +382,8 @@ pub enum ExpandedAction {
     ClipSendToShelf(usize),
     ClipDelete(usize),
     // Shelf
+    ShelfDragAll,
+    ShelfCompressZip,
     ShelfPaste,
     ShelfClearAll,
     ShelfRemove(usize),
@@ -390,26 +393,67 @@ pub enum ExpandedAction {
     WeatherRefresh,
 }
 
-/// Borderless header layout matching Python `MinimalHubWidget`: clean text tabs + 2 icon buttons.
+/// Returns the visible Minimal Hub tabs honoring enabled modules in `AppSettings`.
+pub fn visible_hub_tabs(settings: &AppSettings) -> Vec<HubTab> {
+    let mut tabs = Vec::with_capacity(4);
+    tabs.push(HubTab::Home);
+    if settings.mod_clipboard {
+        tabs.push(HubTab::Clipboard);
+    }
+    if settings.mod_shelf {
+        tabs.push(HubTab::Shelf);
+    }
+    if settings.mod_weather {
+        tabs.push(HubTab::Weather);
+    }
+    tabs
+}
+
+/// Borderless header layout matching Python `MinimalHubWidget`: dynamic text tabs + 2 icon buttons.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ExpandedHeaderLayout {
     pub header_band: RectF,
     pub tabs: [(HubTab, RectF); 4],
+    pub tab_count: usize,
     pub gamebar_btn: RectF,
     pub settings_btn: RectF,
 }
 
 impl ExpandedHeaderLayout {
+    pub fn active_tabs(&self) -> &[(HubTab, RectF)] {
+        &self.tabs[..self.tab_count]
+    }
+
     pub fn for_pill(pill: RectF) -> Self {
+        Self::for_pill_with_settings(pill, &AppSettings::default())
+    }
+
+    pub fn for_pill_with_settings(pill: RectF, settings: &AppSettings) -> Self {
         let pad_x = 18.0;
         let y = pill.y + 10.0;
         let h = 26.0;
-        let widths = [46.0, 88.0, 56.0, 44.0];
         let mut cx = pill.x + pad_x;
         let mut tabs = [(HubTab::Home, RectF::empty()); 4];
-        for (i, tab) in HubTab::ALL.into_iter().enumerate() {
-            tabs[i] = (tab, RectF::new(cx, y, widths[i], h));
-            cx += widths[i] + 10.0;
+        let mut count = 0usize;
+        for tab in HubTab::ALL {
+            let show = match tab {
+                HubTab::Home => true,
+                HubTab::Clipboard => settings.mod_clipboard,
+                HubTab::Shelf => settings.mod_shelf,
+                HubTab::Weather => settings.mod_weather,
+            };
+            if !show {
+                continue;
+            }
+            let w = match tab {
+                HubTab::Home => 46.0,
+                HubTab::Clipboard => 88.0,
+                HubTab::Shelf => 56.0,
+                HubTab::Weather => 44.0,
+            };
+            tabs[count] = (tab, RectF::new(cx, y, w, h));
+            cx += w + 10.0;
+            count += 1;
         }
         let icon_s = 26.0;
         let icon_gap = 6.0;
@@ -419,6 +463,7 @@ impl ExpandedHeaderLayout {
         Self {
             header_band,
             tabs,
+            tab_count: count,
             gamebar_btn,
             settings_btn,
         }
@@ -568,6 +613,8 @@ pub struct ShelfTileRects {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ShelfLayout {
     pub subtitle_rect: RectF,
+    pub drag_all_btn: RectF,
+    pub zip_btn: RectF,
     pub paste_btn: RectF,
     pub clear_btn: RectF,
     pub grid_rect: RectF,
@@ -580,13 +627,15 @@ impl ShelfLayout {
         let inner_w = pill.w - pad_x * 2.0;
         let bar_y = pill.y + 44.0;
         let bar_h = 22.0;
-        let btn_w = 56.0;
-        let clear_btn = RectF::new(pill.right() - pad_x - btn_w, bar_y, btn_w, bar_h);
-        let paste_btn = RectF::new(clear_btn.x - 6.0 - btn_w, bar_y, btn_w, bar_h);
+        let gap_btn = 5.0;
+        let clear_btn = RectF::new(pill.right() - pad_x - 50.0, bar_y, 50.0, bar_h);
+        let paste_btn = RectF::new(clear_btn.x - gap_btn - 48.0, bar_y, 48.0, bar_h);
+        let zip_btn = RectF::new(paste_btn.x - gap_btn - 40.0, bar_y, 40.0, bar_h);
+        let drag_all_btn = RectF::new(zip_btn.x - gap_btn - 54.0, bar_y, 54.0, bar_h);
         let subtitle_rect = RectF::new(
             pill.x + pad_x,
             bar_y,
-            (paste_btn.x - 10.0 - (pill.x + pad_x)).max(60.0),
+            (drag_all_btn.x - 8.0 - (pill.x + pad_x)).max(60.0),
             bar_h,
         );
 
@@ -611,6 +660,8 @@ impl ShelfLayout {
         }
         Self {
             subtitle_rect,
+            drag_all_btn,
+            zip_btn,
             paste_btn,
             clear_btn,
             grid_rect,
@@ -685,8 +736,33 @@ pub fn hit_test_expanded_hub(
     px: f32,
     py: f32,
 ) -> Option<ExpandedAction> {
-    let header = ExpandedHeaderLayout::for_pill(pill);
-    for (id, r) in header.tabs {
+    hit_test_expanded_hub_with_settings(
+        pill,
+        tab,
+        has_media,
+        has_recent_clip,
+        clip_visible_count,
+        shelf_visible_count,
+        &AppSettings::default(),
+        px,
+        py,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn hit_test_expanded_hub_with_settings(
+    pill: RectF,
+    tab: HubTab,
+    has_media: bool,
+    has_recent_clip: bool,
+    clip_visible_count: usize,
+    shelf_visible_count: usize,
+    settings: &AppSettings,
+    px: f32,
+    py: f32,
+) -> Option<ExpandedAction> {
+    let header = ExpandedHeaderLayout::for_pill_with_settings(pill, settings);
+    for &(id, r) in header.active_tabs() {
         if r.contains(px, py) {
             return Some(ExpandedAction::SelectTab(id));
         }
@@ -718,33 +794,37 @@ pub fn hit_test_expanded_hub(
                 if rounded_rect_contains(btns.media_next, 13.0, px, py) {
                     return Some(ExpandedAction::MediaNext);
                 }
-                if btns.weather_box.contains(px, py) {
+                if settings.mod_weather && btns.weather_box.contains(px, py) {
                     return Some(ExpandedAction::HomeWeatherClick);
                 }
-                if rounded_rect_contains(btns.right_pill_top, 14.0, px, py) {
+                if settings.mod_shelf && rounded_rect_contains(btns.right_pill_top, 14.0, px, py) {
                     return Some(ExpandedAction::HomeOpenShelf);
                 }
-                if has_recent_clip {
+                if has_recent_clip && settings.mod_clipboard {
                     if rounded_rect_contains(btns.clip_close_btn, 9.0, px, py) {
                         return Some(ExpandedAction::HomeDismissRecentClip);
                     }
-                    if rounded_rect_contains(btns.clip_shelf_btn, 7.0, px, py) {
+                    if settings.mod_shelf && rounded_rect_contains(btns.clip_shelf_btn, 7.0, px, py) {
                         return Some(ExpandedAction::HomeRecentClipToShelf);
                     }
                     if rounded_rect_contains(btns.right_pill_bottom, 13.0, px, py) {
                         return Some(ExpandedAction::HomeCopyRecentClip);
                     }
-                } else if rounded_rect_contains(btns.right_pill_bottom, 13.0, px, py) {
+                } else if settings.mod_clipboard
+                    && rounded_rect_contains(btns.right_pill_bottom, 13.0, px, py)
+                {
                     return Some(ExpandedAction::HomeOpenClipboard);
                 }
             } else {
-                if btns.weather_box.contains(px, py) {
+                if settings.mod_weather && btns.weather_box.contains(px, py) {
                     return Some(ExpandedAction::HomeWeatherClick);
                 }
                 if rounded_rect_contains(btns.right_pill_top, 14.0, px, py) {
                     return Some(ExpandedAction::OpenGameBar);
                 }
-                if rounded_rect_contains(btns.right_pill_bottom, 13.0, px, py) {
+                if settings.mod_clipboard
+                    && rounded_rect_contains(btns.right_pill_bottom, 13.0, px, py)
+                {
                     return Some(ExpandedAction::HomeOpenClipboard);
                 }
                 // Idle recent clip bar sits at left bottom under clock
@@ -802,6 +882,12 @@ pub fn hit_test_expanded_hub(
         }
         HubTab::Shelf => {
             let layout = ShelfLayout::for_pill(pill);
+            if rounded_rect_contains(layout.drag_all_btn, 10.0, px, py) {
+                return Some(ExpandedAction::ShelfDragAll);
+            }
+            if rounded_rect_contains(layout.zip_btn, 10.0, px, py) {
+                return Some(ExpandedAction::ShelfCompressZip);
+            }
             if rounded_rect_contains(layout.paste_btn, 10.0, px, py) {
                 return Some(ExpandedAction::ShelfPaste);
             }
@@ -833,4 +919,27 @@ pub fn hit_test_expanded_hub(
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn visible_tabs_and_header_hide_disabled_modules() {
+        let mut settings = AppSettings::default();
+        assert_eq!(
+            visible_hub_tabs(&settings),
+            vec![HubTab::Home, HubTab::Clipboard, HubTab::Shelf, HubTab::Weather]
+        );
+        settings.mod_weather = false;
+        settings.mod_clipboard = false;
+        assert_eq!(visible_hub_tabs(&settings), vec![HubTab::Home, HubTab::Shelf]);
+
+        let pill = RectF::new(0.0, 0.0, EXPANDED_W, EXPANDED_H);
+        let hdr = ExpandedHeaderLayout::for_pill_with_settings(pill, &settings);
+        assert_eq!(hdr.active_tabs().len(), 2);
+        assert_eq!(hdr.active_tabs()[0].0, HubTab::Home);
+        assert_eq!(hdr.active_tabs()[1].0, HubTab::Shelf);
+    }
 }

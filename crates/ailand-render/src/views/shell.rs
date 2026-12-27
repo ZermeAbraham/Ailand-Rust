@@ -340,8 +340,8 @@ pub(super) fn paint_expanded_header(
     prim_col: ColorRgba,
     sec_col: ColorRgba,
 ) -> Result<()> {
-    let header = ExpandedHeaderLayout::for_pill(pill);
-    for (tab, rect) in header.tabs {
+    let header = ExpandedHeaderLayout::for_pill_with_settings(pill, &model.settings);
+    for &(tab, rect) in header.active_tabs() {
         let active = model.active_tab == tab;
         let hovered = model.hovered_action == Some(ExpandedAction::SelectTab(tab));
         draw_text(

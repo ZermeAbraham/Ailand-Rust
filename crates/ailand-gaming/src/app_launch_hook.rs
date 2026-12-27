@@ -110,13 +110,13 @@ fn maybe_record_launch(hwnd: HWND) {
         return;
     };
     let exe_name = path.rsplit('\\').next().unwrap_or(&path);
-    let Some(spec) = classify_app_launch(exe_name, &path) else {
+    let Some(mut spec) = classify_app_launch(exe_name, &path) else {
         return;
     };
     let exe_low = exe_name.to_ascii_lowercase();
     let now = Instant::now();
 
-    let should_notify = if let Ok(mut guard) = STATE.lock() {
+    let passed = if let Ok(mut guard) = STATE.lock() {
         let st = guard.get_or_insert_with(LaunchState::new);
         if st.seen_pids.len() > 256 {
             st.seen_pids.retain(|_, t| now.duration_since(*t) < Duration::from_secs(600));
@@ -139,23 +139,32 @@ fn maybe_record_launch(hwnd: HWND) {
             st.seen_pids.insert(pid, now);
             st.exe_cooldowns.insert(exe_low, now);
             st.last_global = Some(now);
-            if st.queue.len() >= 4 {
-                st.queue.pop_front();
-            }
-            st.queue.push_back(spec);
             true
         }
     } else {
         false
     };
 
-    if should_notify {
-        let target = TARGET_HWND.load(Ordering::Relaxed);
-        let msg = NOTIFY_MSG.load(Ordering::Relaxed);
-        if target != 0 && msg != 0 {
-            unsafe {
-                let _ = PostMessageW(Some(HWND(target as *mut _)), msg, WPARAM(0), LPARAM(0));
+    if !passed {
+        return;
+    }
+
+    spec.icon = crate::app_icon::extract_exe_icon_pbgra(&path, 48);
+
+    if let Ok(mut guard) = STATE.lock() {
+        if let Some(ref mut st) = *guard {
+            if st.queue.len() >= 4 {
+                st.queue.pop_front();
             }
+            st.queue.push_back(spec);
+        }
+    }
+
+    let target = TARGET_HWND.load(Ordering::Relaxed);
+    let msg = NOTIFY_MSG.load(Ordering::Relaxed);
+    if target != 0 && msg != 0 {
+        unsafe {
+            let _ = PostMessageW(Some(HWND(target as *mut _)), msg, WPARAM(0), LPARAM(0));
         }
     }
 }

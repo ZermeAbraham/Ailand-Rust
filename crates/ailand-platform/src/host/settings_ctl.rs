@@ -149,12 +149,27 @@ impl AppState {
             }
             SettingsAction::ToggleModClipboard => {
                 self.model.settings.mod_clipboard = !self.model.settings.mod_clipboard;
+                if !self.model.settings.mod_clipboard
+                    && self.model.active_tab == ailand_core::HubTab::Clipboard
+                {
+                    self.model.active_tab = ailand_core::HubTab::Home;
+                }
             }
             SettingsAction::ToggleModShelf => {
                 self.model.settings.mod_shelf = !self.model.settings.mod_shelf;
+                if !self.model.settings.mod_shelf
+                    && self.model.active_tab == ailand_core::HubTab::Shelf
+                {
+                    self.model.active_tab = ailand_core::HubTab::Home;
+                }
             }
             SettingsAction::ToggleModWeather => {
                 self.model.settings.mod_weather = !self.model.settings.mod_weather;
+                if !self.model.settings.mod_weather
+                    && self.model.active_tab == ailand_core::HubTab::Weather
+                {
+                    self.model.active_tab = ailand_core::HubTab::Home;
+                }
             }
             SettingsAction::ToggleModGaming => {
                 self.model.settings.mod_gaming = !self.model.settings.mod_gaming;

@@ -74,6 +74,11 @@ pub(super) enum AsyncToast {
         body: String,
         tv_state: Option<bool>,
     },
+    ShelfZipReady {
+        path: std::path::PathBuf,
+        ok: bool,
+        msg: String,
+    },
 }
 
 pub(super) struct AppState {
@@ -89,7 +94,9 @@ pub(super) struct AppState {
     pub(super) dnd_rx: Option<Receiver<DropEvent>>,
     pub(super) outgoing_drag: Arc<AtomicBool>,
     pub(super) drag_candidate: Option<(usize, f32, f32)>,
+    pub(super) drag_all_candidate: Option<(f32, f32)>,
     pub(super) drag_started: bool,
+    pub(super) peek_wake_until: Option<Instant>,
     pub(super) demo_mode: bool,
     pub(super) demo_games: bool,
     pub(super) clip_listener_added: bool,
@@ -195,7 +202,9 @@ impl AppState {
             dnd_rx: None,
             outgoing_drag: Arc::new(AtomicBool::new(false)),
             drag_candidate: None,
+            drag_all_candidate: None,
             drag_started: false,
+            peek_wake_until: None,
             demo_mode: false,
             demo_games: false,
             clip_listener_added: false,
@@ -399,23 +408,36 @@ impl AppState {
     pub(super) fn on_async_toast(&mut self) {
         let items: Vec<AsyncToast> = self.async_rx.try_iter().collect();
         for item in items {
-            let AsyncToast::Show {
-                title,
-                body,
-                tv_state,
-            } = item;
-            if let Some(tv_on) = tv_state {
-                self.tv_mode_active = tv_on;
-                self.model.gamebar.tv_mode_active = tv_on;
-                self.model.gamebar.status_text = body.clone();
-            }
-            if self.settings_win.is_some() {
-                self.push_settings_update(body.clone());
-            }
-            if self.model.state == IslandState::GameBar {
-                let _ = self.render.render(&self.model, true);
-            } else {
-                self.trigger_toast(&title, &body, 2.8);
+            match item {
+                AsyncToast::Show {
+                    title,
+                    body,
+                    tv_state,
+                } => {
+                    if let Some(tv_on) = tv_state {
+                        self.tv_mode_active = tv_on;
+                        self.model.gamebar.tv_mode_active = tv_on;
+                        self.model.gamebar.status_text = body.clone();
+                    }
+                    if self.settings_win.is_some() {
+                        self.push_settings_update(body.clone());
+                    }
+                    if self.model.state == IslandState::GameBar {
+                        let _ = self.render.render(&self.model, true);
+                    } else {
+                        self.trigger_toast(&title, &body, 2.8);
+                    }
+                }
+                AsyncToast::ShelfZipReady { path, ok, msg } => {
+                    if ok {
+                        self.shelf.add_files(&[path], true);
+                        self.sync_shelf_items();
+                        self.model.active_tab = HubTab::Shelf;
+                        self.trigger_toast("ZIP creado", &msg, 3.0);
+                    } else {
+                        self.trigger_toast("Error ZIP", &msg, 3.0);
+                    }
+                }
             }
         }
     }
@@ -608,7 +630,9 @@ pub struct RunOptions {
     pub demo_games: bool,
     pub start_peek: bool,
     pub demo_app_launch: bool,
+    pub demo_app_launch_spin: bool,
     pub demo_toast: bool,
+    pub hide_weather: bool,
 }
 
 impl Default for RunOptions {
@@ -626,7 +650,9 @@ impl Default for RunOptions {
             demo_games: false,
             start_peek: false,
             demo_app_launch: false,
+            demo_app_launch_spin: false,
             demo_toast: false,
+            hide_weather: false,
         }
     }
 }
@@ -672,6 +698,12 @@ impl IslandApp {
         } else {
             state.load_persisted_state(opts.start_theme);
         }
+        if opts.hide_weather {
+            state.model.settings.mod_weather = false;
+            if state.model.active_tab == HubTab::Weather {
+                state.model.active_tab = HubTab::Home;
+            }
+        }
         if opts.demo_media {
             let snap = smoke::synthetic_media_snapshot();
             if state.model.state == IslandState::Compact {
@@ -716,21 +748,38 @@ impl IslandApp {
         if opts.open_gamebar {
             state.open_gamebar(opts.gamebar_tab);
         }
-        if opts.demo_app_launch {
+        if opts.demo_app_launch || opts.demo_app_launch_spin {
             state.ensure_stage_mode(StageMode::FullStage);
+            let demo_exe = [
+                r"C:\Windows\System32\notepad.exe",
+                r"C:\Windows\explorer.exe",
+            ]
+            .into_iter()
+            .find(|p| std::path::Path::new(p).exists())
+            .unwrap_or(r"C:\Windows\explorer.exe");
+            let icon = ailand_gaming::extract_exe_icon_pbgra(demo_exe, 48);
             let spec = AppLaunchSpec {
                 display_name: "VS Code".into(),
                 subtitle: "Abriendo editor…".into(),
                 accent: ColorRgba::from_hex(0x3B82F6, 1.0),
                 kind: AppLaunchKind::Full,
-                duration_sec: 4.5,
+                duration_sec: if opts.demo_app_launch_spin { 999.0 } else { 4.8 },
+                icon,
             };
             state.model.trigger_app_launch(spec);
-            for _ in 0..32 {
-                state.model.step(1.0 / 60.0);
+            if opts.demo_app_launch_spin {
+                if let Some(ref mut l) = state.model.app_launch {
+                    l.elapsed_sec = l.total_sec * 0.16; // Mid-spin circle!
+                }
+            } else {
+                for _ in 0..175 {
+                    state.model.step(1.0 / 60.0);
+                }
             }
             let _ = state.render.render(&state.model, true);
-            state.sync_anim_timer();
+            if !opts.demo_app_launch_spin {
+                state.sync_anim_timer();
+            }
         }
         if opts.demo_toast {
             state.trigger_toast_kind(
@@ -761,5 +810,12 @@ impl IslandApp {
 
     pub fn run_smoke_test(backend: RenderBackend) -> Result<String> {
         smoke::run_smoke_test(backend)
+    }
+
+    pub fn run_gamepad_probe() -> String {
+        match GamepadInput::try_load() {
+            Some(mut gp) => gp.probe_report(),
+            None => String::from("PROBE_FAIL | No gamepad backends available"),
+        }
     }
 }

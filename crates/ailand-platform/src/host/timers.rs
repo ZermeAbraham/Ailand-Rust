@@ -297,6 +297,10 @@ impl AppState {
             TIMER_LEAVE_CLOSE => {
                 self.leave_close_armed = false;
                 let _ = unsafe { KillTimer(Some(self.hwnd), TIMER_LEAVE_CLOSE) };
+                if self.peek_wake_until.is_some_and(|t| Instant::now() < t) && self.tracking_leave {
+                    self.arm_leave_close();
+                    return;
+                }
                 if !self.model.hovered
                     && !self.model.drag_active
                     && !self.outgoing_drag.load(Ordering::Relaxed)

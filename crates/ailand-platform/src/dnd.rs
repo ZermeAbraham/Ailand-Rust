@@ -304,10 +304,13 @@ fn alloc_hglobal(bytes: &[u8]) -> Result<HGLOBAL> {
     }
 }
 
-fn build_hdrop_bytes(path: &Path) -> Vec<u8> {
+fn build_hdrop_bytes_multi(paths: &[PathBuf]) -> Vec<u8> {
     let header_sz = std::mem::size_of::<DROPFILES>();
-    let mut wide: Vec<u16> = path.to_string_lossy().encode_utf16().collect();
-    wide.push(0);
+    let mut wide: Vec<u16> = Vec::new();
+    for p in paths {
+        wide.extend(p.to_string_lossy().encode_utf16());
+        wide.push(0);
+    }
     wide.push(0); // double-NUL terminator
 
     let mut buf = vec![0u8; header_sz + wide.len() * 2];
@@ -459,7 +462,7 @@ pub fn start_shelf_drag_out(path: &Path, text_snippet: Option<&str>) -> bool {
     if !path.exists() {
         return false;
     }
-    let hdrop_bytes = build_hdrop_bytes(path);
+    let hdrop_bytes = build_hdrop_bytes_multi(&[path.to_path_buf()]);
     let text_bytes = text_snippet.map(|s| {
         let mut w: Vec<u16> = s.encode_utf16().collect();
         w.push(0);
@@ -481,4 +484,53 @@ pub fn start_shelf_drag_out(path: &Path, text_snippet: Option<&str>) -> bool {
         );
     }
     out_effect != DROPEFFECT_NONE
+}
+
+/// Starts a synchronous OLE drag-out operation packaging ALL existing Shelf items together.
+pub fn start_shelf_drag_out_all(paths: &[PathBuf]) -> bool {
+    let valid: Vec<PathBuf> = paths.iter().filter(|p| p.exists()).cloned().collect();
+    if valid.is_empty() {
+        return false;
+    }
+    let hdrop_bytes = build_hdrop_bytes_multi(&valid);
+    let data_obj: IDataObject = ShelfDataObject {
+        hdrop_bytes,
+        text_bytes: None,
+    }
+    .into();
+    let drop_src: IDropSource = ShelfDropSource.into();
+    let mut out_effect = DROPEFFECT_NONE;
+    unsafe {
+        let _ = DoDragDrop(
+            &data_obj,
+            &drop_src,
+            DROPEFFECT_COPY | DROPEFFECT_LINK,
+            &mut out_effect,
+        );
+    }
+    out_effect != DROPEFFECT_NONE
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hdrop_multi_encodes_all_paths_with_double_nul() {
+        let bytes = build_hdrop_bytes_multi(&[
+            PathBuf::from(r"C:\a.txt"),
+            PathBuf::from(r"C:\b.txt"),
+        ]);
+        let hdr = std::mem::size_of::<DROPFILES>();
+        let units: Vec<u16> = bytes[hdr..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        assert!(units.ends_with(&[0, 0]));
+        let text = String::from_utf16_lossy(&units);
+        assert!(text.contains(r"C:\a.txt"));
+        assert!(text.contains(r"C:\b.txt"));
+    }
 }

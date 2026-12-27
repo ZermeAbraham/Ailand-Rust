@@ -120,7 +120,19 @@ fn main() {
     let demo_games = args.iter().any(|a| a == "--demo-games");
     let start_peek = args.iter().any(|a| a == "--start-peek");
     let demo_app_launch = args.iter().any(|a| a == "--demo-app-launch");
+    let demo_app_launch_spin = args.iter().any(|a| a == "--demo-app-launch-spin");
     let demo_toast = args.iter().any(|a| a == "--demo-toast");
+    let hide_weather = args.iter().any(|a| a == "--hide-weather");
+
+    if args.iter().any(|a| a == "--probe-gamepad") {
+        let report_path = parse_report_path(&args);
+        let out = IslandApp::run_gamepad_probe();
+        if let Some(path) = report_path {
+            let _ = fs::write(&path, format!("{out}\n"));
+        }
+        println!("{out}");
+        return;
+    }
 
     if args.iter().any(|a| a == "--smoke-test") {
         let report_path = parse_report_path(&args);
@@ -157,7 +169,9 @@ fn main() {
         demo_games,
         start_peek,
         demo_app_launch,
+        demo_app_launch_spin,
         demo_toast,
+        hide_weather,
     };
     if let Err(err) = IslandApp::run(opts) {
         eprintln!("Ailand Native failed to start: {err}");

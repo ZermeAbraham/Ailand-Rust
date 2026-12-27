@@ -3,34 +3,40 @@
 
 use std::path::Path;
 use std::sync::atomic::Ordering;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use ailand_core::{
-    hit_test_expanded_hub, rounded_rect_contains, ExpandedAction, ExpandedHeaderLayout,
-    GameBarTab, HubTab, IslandState, RectF, ShelfKind, ShelfLayout, StageMode,
-    CLIPBOARD_VISIBLE_ROWS, SHELF_VISIBLE_TILES,
+    hit_test_expanded_hub_with_settings, rounded_rect_contains, visible_hub_tabs, ExpandedAction,
+    ExpandedHeaderLayout, GameBarTab, HubTab, IslandState, RectF, ShelfKind, ShelfLayout,
+    StageMode, CLIPBOARD_VISIBLE_ROWS, SHELF_VISIBLE_TILES,
 };
 use ailand_productivity::ShelfService;
 use ailand_render::{hit_test_gamebar_in_pill, GameBarHit};
 use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
 use windows::Win32::UI::WindowsAndMessaging::{LoadCursorW, SetCursor, IDC_ARROW, IDC_HAND};
 
-use crate::dnd::start_shelf_drag_out;
+use crate::dnd::{start_shelf_drag_out, start_shelf_drag_out_all};
 
 use super::AppState;
 
 const WHEEL_TAB_DEBOUNCE_MS: u128 = 85;
 
+/// Keeps hover alive while the island descends from `Peek (y=2)` down to `Compact/Expanded (y=24)`.
+fn in_top_hover_corridor(pill: RectF, px: f32, py: f32) -> bool {
+    px >= pill.x - 16.0 && px <= pill.right() + 16.0 && py >= 0.0 && py <= pill.bottom() + 8.0
+}
+
 impl AppState {
     pub(super) fn hit_test_current_hub(&self, px: f32, py: f32) -> Option<ExpandedAction> {
         let pill = self.model.current_pill();
-        hit_test_expanded_hub(
+        hit_test_expanded_hub_with_settings(
             pill.rect,
             self.model.active_tab,
             self.model.media.has_media,
             self.model.recent_clip.is_some(),
             self.model.visible_clipboard_count(),
             self.model.visible_shelf_count(),
+            &self.model.settings,
             px,
             py,
         )
@@ -67,15 +73,22 @@ impl AppState {
 
     pub(super) fn on_mouse_down(&mut self, px_phys: f32, py_phys: f32) {
         self.drag_candidate = None;
+        self.drag_all_candidate = None;
         self.drag_started = false;
         if self.model.state == IslandState::Expanded && self.model.active_tab == HubTab::Shelf {
             let px = px_phys / self.scale;
             let py = py_phys / self.scale;
-            if let Some(ExpandedAction::ShelfTile(vis_idx)) = self.hit_test_current_hub(px, py) {
-                let abs_idx = self.model.shelf_scroll + vis_idx;
-                if abs_idx < self.model.shelf_items.len() {
-                    self.drag_candidate = Some((abs_idx, px, py));
+            match self.hit_test_current_hub(px, py) {
+                Some(ExpandedAction::ShelfTile(vis_idx)) => {
+                    let abs_idx = self.model.shelf_scroll + vis_idx;
+                    if abs_idx < self.model.shelf_items.len() {
+                        self.drag_candidate = Some((abs_idx, px, py));
+                    }
                 }
+                Some(ExpandedAction::ShelfDragAll) if !self.shelf.items.is_empty() => {
+                    self.drag_all_candidate = Some((px, py));
+                }
+                _ => {}
             }
         }
     }
@@ -124,9 +137,17 @@ impl AppState {
         if in_header || matches!(self.model.active_tab, HubTab::Home | HubTab::Weather) {
             if self.last_wheel.elapsed().as_millis() >= WHEEL_TAB_DEBOUNCE_MS {
                 self.last_wheel = Instant::now();
-                let next = self.model.active_tab.step(if step_up { -1 } else { 1 });
-                self.activate_tab(next);
-                let _ = self.render.render(&self.model, false);
+                let tabs = visible_hub_tabs(&self.model.settings);
+                if tabs.len() > 1 {
+                    let cur_i = tabs
+                        .iter()
+                        .position(|&t| t == self.model.active_tab)
+                        .unwrap_or(0) as i32;
+                    let delta = if step_up { -1 } else { 1 };
+                    let next_i = (cur_i + delta).rem_euclid(tabs.len() as i32) as usize;
+                    self.activate_tab(tabs[next_i]);
+                    let _ = self.render.render(&self.model, false);
+                }
             }
             return;
         }
@@ -186,11 +207,28 @@ impl AppState {
             }
         }
 
+        if let Some((sx, sy)) = self.drag_all_candidate {
+            if (px - sx).abs() + (py - sy).abs() > 6.0 {
+                self.drag_all_candidate = None;
+                self.drag_started = true;
+                let paths = self.shelf.existing_paths();
+                if !paths.is_empty() {
+                    self.cancel_hover_timers();
+                    self.outgoing_drag.store(true, Ordering::Relaxed);
+                    let _ = start_shelf_drag_out_all(&paths);
+                    self.outgoing_drag.store(false, Ordering::Relaxed);
+                    self.tracking_leave = false;
+                }
+                return;
+            }
+        }
+
         let pill = self.model.current_pill();
         if self.model.state == IslandState::Peek {
-            // Generous invisible edge hit-strip so waking from browser tabs is effortless.
-            let wake_zone = RectF::new(pill.rect.x - 10.0, 0.0, pill.rect.w + 20.0, 14.0);
+            // Generous invisible edge hit-strip + wake grace prevents Peek <-> Compact bounce loops.
+            let wake_zone = RectF::new(pill.rect.x - 14.0, 0.0, pill.rect.w + 28.0, 16.0);
             if wake_zone.contains(px, py) {
+                self.peek_wake_until = Some(Instant::now() + Duration::from_millis(600));
                 self.model.peek_hover_wake = true;
                 self.model.set_hovered(true);
                 self.transition_to(IslandState::Compact);
@@ -217,7 +255,12 @@ impl AppState {
             return;
         }
 
-        let inside = rounded_rect_contains(pill.rect, pill.radius, px, py);
+        let in_corridor = (self.model.hovered
+            || self.model.peek_hover_wake
+            || self.peek_wake_until.is_some_and(|t| Instant::now() < t)
+            || !self.model.pill_spring.is_settled())
+            && in_top_hover_corridor(pill.rect, px, py);
+        let inside = rounded_rect_contains(pill.rect, pill.radius, px, py) || in_corridor;
         if inside {
             let prev_hand = self.desired_cursor_is_hand();
             self.model.cursor_dip = Some((px, py));
@@ -260,6 +303,8 @@ impl AppState {
     pub(super) fn on_mouse_leave(&mut self) {
         self.tracking_leave = false;
         self.drag_candidate = None;
+        self.drag_all_candidate = None;
+        self.peek_wake_until = None;
         if self.model.hovered {
             self.on_cursor_exited_pill();
         }
@@ -267,6 +312,7 @@ impl AppState {
 
     pub(super) fn on_left_click(&mut self, px_phys: f32, py_phys: f32) {
         self.drag_candidate = None;
+        self.drag_all_candidate = None;
         if self.drag_started {
             self.drag_started = false;
             return;

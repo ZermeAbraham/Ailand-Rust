@@ -184,6 +184,32 @@ impl ShelfService {
         self.add_png_image(&png, "Recorte")
     }
 
+    pub fn existing_paths(&self) -> Vec<PathBuf> {
+        self.items
+            .iter()
+            .map(|it| PathBuf::from(&it.path))
+            .filter(|p| p.exists())
+            .collect()
+    }
+
+    pub fn next_zip_output_path(&self, stamp: &str) -> Option<PathBuf> {
+        if !self.ensure_dir() {
+            return None;
+        }
+        let clean_stamp = stamp.replace(':', "").replace(' ', "_");
+        let base = self.shelf_dir.join(format!("Estante_{clean_stamp}.zip"));
+        if !base.exists() {
+            return Some(base);
+        }
+        for k in 2..999 {
+            let cand = self.shelf_dir.join(format!("Estante_{clean_stamp}_{k}.zip"));
+            if !cand.exists() {
+                return Some(cand);
+            }
+        }
+        Some(base)
+    }
+
     pub fn remove_at(&mut self, idx: usize) -> bool {
         if idx >= self.items.len() {
             return false;

@@ -170,6 +170,8 @@ use crate::d2d::D2dContext;
 pub fn paint_frame(d2d: &mut D2dContext, model: &IslandModel) -> Result<()> {
     d2d.sync_artwork(model.media.artwork.as_ref());
     d2d.sync_aura_wash(model.media.aura_wash.as_ref());
+    let launch_icon_ref = model.app_launch.as_ref().and_then(|l| l.icon.as_ref());
+    d2d.sync_launch_icon(launch_icon_ref);
     if model.state == IslandState::GameBar {
         d2d.sync_game_covers(&model.gamebar.games);
     }
@@ -178,6 +180,7 @@ pub fn paint_frame(d2d: &mut D2dContext, model: &IslandModel) -> Result<()> {
     let brush = &d2d.solid_brush;
     let art_bmp = d2d.artwork_cache.as_ref().map(|(_, b)| b);
     let wash_bmp = d2d.wash_cache.as_ref().map(|(_, b)| b);
+    let launch_icon_bmp = d2d.launch_icon_cache.as_ref().map(|(_, b)| b);
     let game_covers = &d2d.game_cover_cache;
     let theme = theme_spec(model.theme);
     let translucent = model.theme.uses_backdrop_blur();
@@ -315,21 +318,18 @@ pub fn paint_frame(d2d: &mut D2dContext, model: &IslandModel) -> Result<()> {
             }
         }
         IslandState::AppLaunch => {
-            let alpha = ((pill.w - 170.0) / 80.0).clamp(0.0, 1.0);
-            if alpha > 0.05 {
-                app_launch::paint_app_launch(
-                    dc,
-                    brush,
-                    &mut d2d.utf16_scratch,
-                    &d2d.formats,
-                    pill,
-                    r,
-                    model,
-                    theme,
-                    translucent,
-                    alpha,
-                )?;
-            }
+            app_launch::paint_app_launch(
+                dc,
+                brush,
+                &mut d2d.utf16_scratch,
+                &d2d.formats,
+                pill,
+                r,
+                model,
+                theme,
+                translucent,
+                launch_icon_bmp,
+            )?;
         }
     }
 

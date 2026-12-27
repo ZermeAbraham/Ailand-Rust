@@ -2,6 +2,7 @@
 //! passive GameTracker & AppLaunchHook (`SetWinEventHook`), XInput + Sony HID gamepad,
 //! OTP clipboard helper, and Discord IPC.
 
+pub mod app_icon;
 pub mod app_launch_hook;
 pub mod discord;
 pub mod display;
@@ -10,6 +11,7 @@ pub mod game_tracker;
 pub mod gamepad;
 pub mod otp;
 
+pub use app_icon::extract_exe_icon_pbgra;
 pub use app_launch_hook::AppLaunchHook;
 pub use discord::is_discord_ipc_available;
 pub use display::{

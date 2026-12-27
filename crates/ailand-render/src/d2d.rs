@@ -116,6 +116,7 @@ pub struct D2dContext {
     pub utf16_scratch: Vec<u16>,
     pub artwork_cache: Option<(u64, ID2D1Bitmap1)>,
     pub wash_cache: Option<(u64, ID2D1Bitmap1)>,
+    pub launch_icon_cache: Option<(u64, ID2D1Bitmap1)>,
     pub game_cover_cache: Vec<(u64, ID2D1Bitmap1)>,
     target_bitmap: Option<ID2D1Bitmap1>,
     dwrite: IDWriteFactory,
@@ -190,6 +191,7 @@ impl D2dContext {
             utf16_scratch: Vec::with_capacity(64),
             artwork_cache: None,
             wash_cache: None,
+            launch_icon_cache: None,
             game_cover_cache: Vec::new(),
             target_bitmap: None,
             dwrite,
@@ -220,6 +222,11 @@ impl D2dContext {
     /// Uploads the tiny 16x12 blurred Album Aura wash texture only when `wash.id` changes.
     pub fn sync_aura_wash(&mut self, wash: Option<&MediaArtwork>) {
         sync_cached_pbgra(&self.dc, &mut self.wash_cache, wash);
+    }
+
+    /// Uploads the native app launch icon temporarily (cleared automatically when `art` is `None`).
+    pub fn sync_launch_icon(&mut self, art: Option<&MediaArtwork>) {
+        sync_cached_pbgra(&self.dc, &mut self.launch_icon_cache, art);
     }
 
     /// Lazily uploads game carousel covers (capped to 12 bitmaps, freed when Game Bar closes).

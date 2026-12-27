@@ -39,7 +39,7 @@ struct HapticCommand {
     pattern: HapticPattern,
     xinput_set_addr: Option<usize>,
     xinput_slots: Vec<u32>,
-    sony_targets: Vec<(isize, bool, bool)>,
+    sony_targets: Vec<(isize, bool, bool, usize)>,
 }
 
 enum WorkerMsg {
@@ -47,7 +47,7 @@ enum WorkerMsg {
     StopAll {
         xinput_set_addr: Option<usize>,
         xinput_slots: Vec<u32>,
-        sony_targets: Vec<(isize, bool, bool)>,
+        sony_targets: Vec<(isize, bool, bool, usize)>,
     },
     Shutdown,
 }
@@ -55,7 +55,7 @@ enum WorkerMsg {
 fn apply_rumble(
     xinput_set_addr: Option<usize>,
     xinput_slots: &[u32],
-    sony_targets: &[(isize, bool, bool)],
+    sony_targets: &[(isize, bool, bool, usize)],
     left: f32,
     right: f32,
 ) {
@@ -71,8 +71,8 @@ fn apply_rumble(
             }
         }
     }
-    for &(h, is_ds, is_bt) in sony_targets {
-        write_sony_rumble(h, is_ds, is_bt, left, right);
+    for &(h, is_ds, is_bt, out_len) in sony_targets {
+        write_sony_rumble(h, is_ds, is_bt, out_len, left, right);
     }
 }
 
@@ -160,7 +160,7 @@ impl HapticEngine {
         pattern: HapticPattern,
         xinput_set_addr: Option<usize>,
         xinput_slots: Vec<u32>,
-        sony_targets: Vec<(isize, bool, bool)>,
+        sony_targets: Vec<(isize, bool, bool, usize)>,
     ) {
         if xinput_slots.is_empty() && sony_targets.is_empty() {
             return;
@@ -181,7 +181,7 @@ impl HapticEngine {
         &self,
         xinput_set_addr: Option<usize>,
         xinput_slots: Vec<u32>,
-        sony_targets: Vec<(isize, bool, bool)>,
+        sony_targets: Vec<(isize, bool, bool, usize)>,
     ) {
         self.seq.fetch_add(1, Ordering::Relaxed);
         if let Some(ref tx) = self.tx {

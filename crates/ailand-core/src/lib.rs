@@ -13,7 +13,8 @@ pub mod state;
 pub mod theme;
 
 pub use app_launch::{
-    classify_app_launch, AppLaunchData, AppLaunchKind, AppLaunchSpec, APP_LAUNCH_FULL_H,
+    classify_app_launch, compute_app_launch_frame, AppLaunchData, AppLaunchFrame, AppLaunchKind,
+    AppLaunchSpec, AppLaunchStage, APP_LAUNCH_BADGE_SIZE, APP_LAUNCH_FULL_H,
     APP_LAUNCH_FULL_RADIUS, APP_LAUNCH_FULL_W, APP_LAUNCH_PULSE_H, APP_LAUNCH_PULSE_RADIUS,
     APP_LAUNCH_PULSE_W,
 };
@@ -32,8 +33,8 @@ pub use json::{json_escape, parse_json, JsonValue};
 pub use layout::{
     compute_compact_media_width, compute_stage_bounds, compute_stage_bounds_for_mode,
     compute_target_pill, compute_target_pill_in_mode, compute_target_pill_with_compact_w,
-    hit_test_expanded, hit_test_expanded_hub, rounded_rect_contains, stage_size_dip,
-    stage_size_for_mode, ClipboardLayout, ClipboardRowRects, ExpandedAction, ExpandedButtons,
+    hit_test_expanded, hit_test_expanded_hub, hit_test_expanded_hub_with_settings,
+    rounded_rect_contains, stage_size_dip, stage_size_for_mode, visible_hub_tabs, ClipboardLayout, ClipboardRowRects, ExpandedAction, ExpandedButtons,
     ExpandedHeaderLayout, HubTab, PillGeometry, RectF, ScreenRect, ShelfLayout, ShelfTileRects,
     StageMode, WeatherLayout, COMPACT_H, COMPACT_MEDIA_H, COMPACT_MEDIA_MAX_W, COMPACT_MEDIA_MIN_W,
     COMPACT_MEDIA_RADIUS, COMPACT_MEDIA_W, COMPACT_RADIUS, COMPACT_W, EXPANDED_H, EXPANDED_RADIUS,

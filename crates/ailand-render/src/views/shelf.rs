@@ -51,11 +51,14 @@ pub(super) fn paint_tab_shelf_boxless(
         DWRITE_TEXT_ALIGNMENT_LEADING,
     )?;
 
-    for (rect, label, action, danger) in [
-        (layout.paste_btn, "Pegar", ExpandedAction::ShelfPaste, false),
-        (layout.clear_btn, "Vaciar", ExpandedAction::ShelfClearAll, true),
+    let has_items = total > 0;
+    for (rect, label, action, danger, enabled) in [
+        (layout.drag_all_btn, "Todo", ExpandedAction::ShelfDragAll, false, has_items),
+        (layout.zip_btn, "ZIP", ExpandedAction::ShelfCompressZip, false, has_items),
+        (layout.paste_btn, "Pegar", ExpandedAction::ShelfPaste, false, true),
+        (layout.clear_btn, "Vaciar", ExpandedAction::ShelfClearAll, true, has_items),
     ] {
-        let hov = model.hovered_action == Some(action);
+        let hov = enabled && model.hovered_action == Some(action);
         unsafe {
             dc.FillRoundedRectangle(
                 &rounded_rect(rect, 10.0),
@@ -66,7 +69,7 @@ pub(super) fn paint_tab_shelf_boxless(
                     } else if hov {
                         accent_col.with_alpha(0.28 * alpha)
                     } else {
-                        ColorRgba::new(1.0, 1.0, 1.0, 0.065 * alpha)
+                        ColorRgba::new(1.0, 1.0, 1.0, (if enabled { 0.065 } else { 0.03 }) * alpha)
                     },
                 ),
             );
@@ -75,7 +78,13 @@ pub(super) fn paint_tab_shelf_boxless(
             dc,
             scratch,
             brush,
-            if hov { prim_col } else { sec_col },
+            if hov {
+                prim_col
+            } else if enabled {
+                sec_col
+            } else {
+                sec_col.with_alpha(0.38 * alpha)
+            },
             false,
             label,
             &formats.tiny,

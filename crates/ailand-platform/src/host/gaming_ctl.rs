@@ -162,8 +162,21 @@ impl AppState {
 
         if let ForegroundKind::Game(name) = kind {
             self.cancel_fg_debounce();
-            self.model.gamebar.game_name = name;
+            let discord_hit = self.model.settings.mod_discord
+                && ailand_gaming::matches_discord_trigger_game(
+                    &name,
+                    &self.model.settings.discord_trigger_games,
+                )
+                && self.model.gamebar.game_name != name;
+            self.model.gamebar.game_name = name.clone();
             self.model.smart_peek_active = false;
+            if discord_hit {
+                self.trigger_toast(
+                    &format!("Discord · {name}"),
+                    "Pulsa Ctrl+Alt+D para voz o abrir canal",
+                    4.0,
+                );
+            }
             if self.model.settings.game_mode_hide_island && self.model.state != IslandState::GameBar {
                 if !self.model.in_game_hidden {
                     self.model.in_game_hidden = true;
@@ -236,6 +249,43 @@ impl AppState {
         self.suspend_otp_services(false);
         unsafe { let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE); }
         let _ = self.render.render(&self.model, true);
+    }
+
+    pub(super) fn trigger_discord_voice_action(&mut self) {
+        if !self.model.settings.mod_discord {
+            self.trigger_toast(
+                "Discord",
+                "Activa Discord Local RPC en Configuración → Integraciones",
+                2.8,
+            );
+            return;
+        }
+        let cid = self.model.settings.discord_client_id.trim();
+        let url = self.model.settings.discord_channel_url.trim();
+        if !cid.is_empty() && ailand_gaming::is_discord_ipc_available() {
+            if let Ok(mut client) = ailand_gaming::DiscordIpcClient::connect(cid) {
+                if let Ok((mute, _deaf)) = client.get_voice_mute_deaf() {
+                    let next = !mute;
+                    if client.set_voice_mute(next).is_ok() {
+                        self.trigger_toast(
+                            "Discord Voz",
+                            if next { "Micrófono silenciado" } else { "Micrófono activado" },
+                            2.2,
+                        );
+                        return;
+                    }
+                }
+            }
+        }
+        if !url.is_empty() && ailand_gaming::open_discord_channel_url(url) {
+            self.trigger_toast("Discord", "Abriendo canal configurado…", 2.2);
+            return;
+        }
+        self.trigger_toast(
+            "Discord",
+            "Configura Client ID o enlace de canal en Integraciones",
+            2.8,
+        );
     }
 
     pub(super) fn on_gamepad_combo_tick(&mut self) {

@@ -368,7 +368,10 @@ impl AppState {
         match next {
             IslandState::GameBar => self.ensure_stage_mode(StageMode::GameBarStage),
             IslandState::QuickAsk => self.ensure_stage_mode(StageMode::QuickAskStage),
-            IslandState::Expanded | IslandState::Toast | IslandState::AppLaunch => {
+            IslandState::Expanded
+            | IslandState::Onboarding
+            | IslandState::Toast
+            | IslandState::AppLaunch => {
                 self.ensure_stage_mode(StageMode::FullStage);
             }
             IslandState::Compact => {

@@ -21,10 +21,11 @@ pub enum HotkeyAction {
     QuickAsk,
     Screenshot,
     PasteOtp,
+    DiscordVoice,
 }
 
 impl HotkeyAction {
-    pub const ALL: [HotkeyAction; 11] = [
+    pub const ALL: [HotkeyAction; 12] = [
         HotkeyAction::GameBar,
         HotkeyAction::TogglePeek,
         HotkeyAction::ToggleHdr,
@@ -36,6 +37,7 @@ impl HotkeyAction {
         HotkeyAction::QuickAsk,
         HotkeyAction::Screenshot,
         HotkeyAction::PasteOtp,
+        HotkeyAction::DiscordVoice,
     ];
 
     pub const fn index(self) -> usize {
@@ -51,6 +53,7 @@ impl HotkeyAction {
             HotkeyAction::QuickAsk => 8,
             HotkeyAction::Screenshot => 9,
             HotkeyAction::PasteOtp => 10,
+            HotkeyAction::DiscordVoice => 11,
         }
     }
 
@@ -79,6 +82,7 @@ impl HotkeyAction {
             HotkeyAction::QuickAsk => "quick_ask",
             HotkeyAction::Screenshot => "screenshot",
             HotkeyAction::PasteOtp => "paste_otp",
+            HotkeyAction::DiscordVoice => "discord_voice",
         }
     }
 
@@ -92,9 +96,10 @@ impl HotkeyAction {
             HotkeyAction::Profile3 => "Perfil pantalla 3",
             HotkeyAction::Profile4 => "Perfil pantalla 4",
             HotkeyAction::Profile5 => "Perfil pantalla 5",
-            HotkeyAction::QuickAsk => "Quick Ask (Fase D)",
-            HotkeyAction::Screenshot => "Captura (Fase D)",
-            HotkeyAction::PasteOtp => "Pegar OTP (Fase C)",
+            HotkeyAction::QuickAsk => "Quick Ask (Gemini / Apps)",
+            HotkeyAction::Screenshot => "Captura y Editor OCR",
+            HotkeyAction::PasteOtp => "Pegar último OTP",
+            HotkeyAction::DiscordVoice => "Discord Voz (Mute / Canal)",
         }
     }
 
@@ -112,6 +117,7 @@ impl HotkeyAction {
             HotkeyAction::QuickAsk => HotkeyBinding::new(ca, 0x20), // Space
             HotkeyAction::Screenshot => HotkeyBinding::new(ca, b'P' as u32),
             HotkeyAction::PasteOtp => HotkeyBinding::new(ca, b'O' as u32),
+            HotkeyAction::DiscordVoice => HotkeyBinding::new(ca, b'D' as u32),
         }
     }
 }
@@ -344,12 +350,12 @@ fn name_to_vk(s: &str) -> Option<u32> {
 /// Complete map of customizable global hotkeys.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HotkeyConfig {
-    bindings: [HotkeyBinding; 11],
+    bindings: [HotkeyBinding; 12],
 }
 
 impl Default for HotkeyConfig {
     fn default() -> Self {
-        let mut bindings = [HotkeyBinding::empty(); 11];
+        let mut bindings = [HotkeyBinding::empty(); 12];
         for act in HotkeyAction::ALL {
             bindings[act.index()] = act.default_binding();
         }

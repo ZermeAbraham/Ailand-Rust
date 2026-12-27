@@ -41,6 +41,7 @@ pub struct RunOptions {
     pub hide_weather: bool,
     pub open_quick_ask: bool,
     pub demo_screenshot_editor: bool,
+    pub demo_onboarding: bool,
 }
 
 impl Default for RunOptions {
@@ -64,6 +65,7 @@ impl Default for RunOptions {
             hide_weather: false,
             open_quick_ask: false,
             demo_screenshot_editor: false,
+            demo_onboarding: false,
         }
     }
 }
@@ -170,6 +172,12 @@ impl IslandApp {
         }
         if opts.demo_screenshot_editor {
             state.open_screenshot_overlay_mode(true);
+        }
+        if opts.demo_onboarding {
+            state.model.onboarding_step = 0;
+            state.ensure_stage_mode(StageMode::FullStage);
+            state.model.snap_to_state(IslandState::Onboarding);
+            let _ = state.render.render(&state.model, true);
         }
         if opts.demo_app_launch || opts.demo_app_launch_spin {
             state.ensure_stage_mode(StageMode::FullStage);

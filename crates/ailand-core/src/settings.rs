@@ -75,6 +75,7 @@ pub struct AppSettings {
     pub discord_client_id: String,
     pub discord_channel_url: String,
     pub discord_trigger_games: String,
+    pub onboarding_completed: bool,
     pub hotkeys: HotkeyConfig,
 }
 
@@ -112,6 +113,7 @@ impl Default for AppSettings {
             discord_client_id: String::new(),
             discord_channel_url: String::new(),
             discord_trigger_games: String::new(),
+            onboarding_completed: false,
             hotkeys: HotkeyConfig::default(),
         }
     }
@@ -136,7 +138,7 @@ impl AppSettings {
 
     pub fn to_json(&self) -> String {
         format!(
-            r#"{{"theme":"{}","show_lyrics":{},"audio_reactive_waves":{},"aura_intensity":{},"hover_to_open":{},"auto_close_on_leave":{},"oled_care":{},"game_mode_hide_island":{},"gamepad_haptics":{},"clipboard_max_texts":{},"clipboard_max_images":{},"tv_profile_id":"{}","desktop_profile_id":"{}","playnite_path":"{}","mod_clipboard":{},"mod_shelf":{},"mod_weather":{},"mod_gaming":{},"mod_otp":{},"mod_discord":{},"mod_notifications":{},"smart_browser_peek":{},"otp_allow_any_app":{},"imap_enabled":{},"imap_provider":"{}","imap_host":"{}","imap_port":{},"imap_email":"{}","discord_client_id":"{}","discord_channel_url":"{}","discord_trigger_games":"{}","hotkeys":{}}}"#,
+            r#"{{"theme":"{}","show_lyrics":{},"audio_reactive_waves":{},"aura_intensity":{},"hover_to_open":{},"auto_close_on_leave":{},"oled_care":{},"game_mode_hide_island":{},"gamepad_haptics":{},"clipboard_max_texts":{},"clipboard_max_images":{},"tv_profile_id":"{}","desktop_profile_id":"{}","playnite_path":"{}","mod_clipboard":{},"mod_shelf":{},"mod_weather":{},"mod_gaming":{},"mod_otp":{},"mod_discord":{},"mod_notifications":{},"smart_browser_peek":{},"otp_allow_any_app":{},"imap_enabled":{},"imap_provider":"{}","imap_host":"{}","imap_port":{},"imap_email":"{}","discord_client_id":"{}","discord_channel_url":"{}","discord_trigger_games":"{}","onboarding_completed":{},"hotkeys":{}}}"#,
             Self::theme_key(self.theme),
             self.show_lyrics,
             self.audio_reactive_waves,
@@ -168,6 +170,7 @@ impl AppSettings {
             json_escape(&self.discord_client_id),
             json_escape(&self.discord_channel_url),
             json_escape(&self.discord_trigger_games),
+            self.onboarding_completed,
             self.hotkeys.to_json(),
         )
     }
@@ -270,6 +273,11 @@ impl AppSettings {
         if let Some(st) = v.get("discord_trigger_games").and_then(|x| x.as_str()) {
             s.discord_trigger_games = st.to_string();
         }
+        // Existing v0/v4 configs without the field are assumed already onboarded.
+        s.onboarding_completed = v
+            .get("onboarding_completed")
+            .and_then(|x| x.as_bool())
+            .unwrap_or(true);
         if let Some(hk) = v.get("hotkeys") {
             s.hotkeys = HotkeyConfig::from_json_value(hk);
         }

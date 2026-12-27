@@ -35,6 +35,7 @@ impl IslandModel {
             IslandState::Compact => (16.0 * pop, 5.0 * pop, 1.5 * pop),
             IslandState::Peek => (8.0 * pop, 1.5 * pop, 0.0),
             IslandState::Expanded
+            | IslandState::Onboarding
             | IslandState::QuickAsk
             | IslandState::GameBar
             | IslandState::Toast
@@ -89,7 +90,7 @@ impl IslandModel {
             IslandState::Peek => StageMode::TightPeek,
             IslandState::Compact if self.media.has_media => StageMode::TightCompactMedia,
             IslandState::Compact => StageMode::TightCompact,
-            IslandState::Expanded | IslandState::Toast | IslandState::AppLaunch => {
+            IslandState::Expanded | IslandState::Onboarding | IslandState::Toast | IslandState::AppLaunch => {
                 StageMode::FullStage
             }
             IslandState::QuickAsk => StageMode::QuickAskStage,
@@ -152,7 +153,7 @@ impl IslandModel {
         let mode = match next {
             IslandState::GameBar => StageMode::GameBarStage,
             IslandState::QuickAsk => StageMode::QuickAskStage,
-            IslandState::Expanded | IslandState::Toast | IslandState::AppLaunch => {
+            IslandState::Expanded | IslandState::Onboarding | IslandState::Toast | IslandState::AppLaunch => {
                 StageMode::FullStage
             }
             IslandState::Peek => StageMode::TightPeek,
@@ -182,7 +183,7 @@ impl IslandModel {
             self.app_launch = None;
         }
         let params = match next {
-            IslandState::Expanded | IslandState::QuickAsk => SPRING_EXPAND,
+            IslandState::Expanded | IslandState::Onboarding | IslandState::QuickAsk => SPRING_EXPAND,
             IslandState::GameBar => SPRING_GAMEBAR,
             IslandState::Peek => SPRING_PEEK,
             IslandState::Toast | IslandState::AppLaunch => SPRING_TOAST,
@@ -201,7 +202,7 @@ impl IslandModel {
             self.hover_pop_spring.set_target(0.0);
         } else if matches!(
             next,
-            IslandState::Expanded | IslandState::Toast | IslandState::AppLaunch
+            IslandState::Expanded | IslandState::Onboarding | IslandState::Toast | IslandState::AppLaunch
         ) {
             let (mw, mh) = stage_size_for_mode(StageMode::FullStage);
             self.sync_stage_size(mw, mh);

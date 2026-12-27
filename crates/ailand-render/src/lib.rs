@@ -25,8 +25,8 @@ pub use crate::settings::{
     SettingsViewState, HOTKEY_VISIBLE_ROWS, INTEGRATIONS_TOTAL_ROWS, INTEGRATIONS_VISIBLE_ROWS,
 };
 pub use crate::views::{
-    hit_test_gamebar_in_pill, hit_test_quick_ask_in_pill, toast_action_btn_rect, GameBarHit,
-    QuickAskHitAction,
+    hit_test_gamebar_in_pill, hit_test_onboarding_in_pill, hit_test_quick_ask_in_pill,
+    toast_action_btn_rect, GameBarHit, OnboardingHit, QuickAskHitAction,
 };
 
 /// Owns the Direct3D/Direct2D swapchain and Windows.UI.Composition visual tree for one HWND.

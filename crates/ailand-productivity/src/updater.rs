@@ -15,7 +15,10 @@ use windows::Win32::Networking::WinHttp::{
 
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 const GITHUB_API_HOST: &str = "api.github.com";
-const GITHUB_LATEST_PATH: &str = "/repos/ZermeAbraham/Ailand/releases/latest";
+const GITHUB_REPO: &str = match option_env!("AILAND_GITHUB_REPO") {
+    Some(v) => v,
+    None => "ZermeAbraham/Ailand",
+};
 const MAX_JSON_BYTES: usize = 512 * 1024;
 const MAX_UPDATE_BYTES: usize = 80 * 1024 * 1024;
 
@@ -143,7 +146,8 @@ fn split_https_url(url: &str) -> Option<(&str, &str)> {
 
 /// Checks GitHub Releases for a newer version of Ailand (called strictly on demand).
 pub fn check_github_release() -> Result<UpdateInfo, String> {
-    let raw = winhttp_get_bytes(GITHUB_API_HOST, GITHUB_LATEST_PATH, MAX_JSON_BYTES)?;
+    let path = format!("/repos/{GITHUB_REPO}/releases/latest");
+    let raw = winhttp_get_bytes(GITHUB_API_HOST, &path, MAX_JSON_BYTES)?;
     let text = std::str::from_utf8(&raw).map_err(|_| "Respuesta JSON inválida")?;
     let v = parse_json(text).ok_or_else(|| "No se pudo parsear release de GitHub".to_string())?;
     let latest_version = v
@@ -229,6 +233,32 @@ pub fn download_and_verify_update(info: &UpdateInfo, dest_dir: &Path) -> Result<
     Ok(out_path)
 }
 
+/// Generates a safe helper script in `%TEMP%` that waits for this process to exit,
+/// backs up the current executable to `.bak`, swaps in `downloaded_exe`, and relaunches.
+pub fn stage_self_replace_update(downloaded_exe: &Path) -> Result<PathBuf, String> {
+    let current_exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let pid = std::process::id();
+    let script_path = std::env::temp_dir().join("ailand_apply_update.cmd");
+    let script = format!(
+        "@echo off\r\n\
+         :waitloop\r\n\
+         tasklist /FI \"PID eq {pid}\" 2>NUL | find /I \"{pid}\" >NUL\r\n\
+         if not errorlevel 1 (\r\n\
+           timeout /t 1 /nobreak >NUL\r\n\
+           goto waitloop\r\n\
+         )\r\n\
+         copy /Y \"{cur}\" \"{cur}.bak\" >NUL\r\n\
+         move /Y \"{new}\" \"{cur}\" >NUL\r\n\
+         start \"\" \"{cur}\"\r\n\
+         del \"%~f0\" >NUL 2>&1\r\n",
+        pid = pid,
+        cur = current_exe.display(),
+        new = downloaded_exe.display(),
+    );
+    fs::write(&script_path, script).map_err(|e| e.to_string())?;
+    Ok(script_path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -240,7 +270,7 @@ mod tests {
         assert!(!is_newer_version("4.9.1", "v4.9.1"));
         assert!(!is_newer_version("5.0.0", "v4.9.9"));
 
-        assert!(is_allowed_update_url("https://github.com/ZermeAbraham/Ailand/releases/download/v5/a.zip"));
+        assert!(is_allowed_update_url("https://github.com/owner/repo/releases/download/v5/a.zip"));
         assert!(!is_allowed_update_url("http://github.com/a.zip"));
         assert!(!is_allowed_update_url("https://evil.example/a.zip"));
     }

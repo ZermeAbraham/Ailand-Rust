@@ -172,9 +172,11 @@ impl AppState {
             IslandState::Expanded => {
                 if waves { MEDIA_UI_FAST_MS } else { MEDIA_UI_LYRIC_MS }
             }
-            IslandState::Toast | IslandState::AppLaunch | IslandState::QuickAsk | IslandState::GameBar => {
-                MEDIA_UI_LYRIC_MS
-            }
+            IslandState::Toast
+            | IslandState::AppLaunch
+            | IslandState::Onboarding
+            | IslandState::QuickAsk
+            | IslandState::GameBar => MEDIA_UI_LYRIC_MS,
         }
     }
 

@@ -126,6 +126,7 @@ pub const fn state_pill_size_with_media(state: IslandState, has_media: bool) -> 
         }
         IslandState::Compact => (COMPACT_W, COMPACT_H, COMPACT_RADIUS),
         IslandState::Expanded => (EXPANDED_W, EXPANDED_H, EXPANDED_RADIUS),
+        IslandState::Onboarding => (EXPANDED_W, 216.0, EXPANDED_RADIUS),
         IslandState::QuickAsk => (QUICK_ASK_W, QUICK_ASK_H, QUICK_ASK_RADIUS),
         IslandState::GameBar => (GAMEBAR_W, GAMEBAR_H, GAMEBAR_RADIUS),
         IslandState::Toast => (TOAST_W, TOAST_H, TOAST_RADIUS),
@@ -170,13 +171,18 @@ pub const fn stage_size_dip(state: IslandState, settled: bool) -> (f32, f32) {
     if matches!(state, IslandState::QuickAsk) {
         return stage_size_for_mode(StageMode::QuickAskStage);
     }
-    if !settled || matches!(state, IslandState::Expanded | IslandState::Toast | IslandState::AppLaunch) {
+    if !settled
+        || matches!(
+            state,
+            IslandState::Expanded | IslandState::Onboarding | IslandState::Toast | IslandState::AppLaunch
+        )
+    {
         return stage_size_for_mode(StageMode::FullStage);
     }
     match state {
         IslandState::Peek => stage_size_for_mode(StageMode::TightPeek),
         IslandState::Compact => stage_size_for_mode(StageMode::TightCompact),
-        IslandState::Expanded | IslandState::Toast | IslandState::AppLaunch => {
+        IslandState::Expanded | IslandState::Onboarding | IslandState::Toast | IslandState::AppLaunch => {
             stage_size_for_mode(StageMode::FullStage)
         }
         IslandState::QuickAsk => stage_size_for_mode(StageMode::QuickAskStage),
@@ -220,6 +226,7 @@ pub fn compute_target_pill_with_compact_w(
         IslandState::Compact => (14.0 * hover_pop, 4.0 * hover_pop, 1.5 * hover_pop),
         IslandState::Peek
         | IslandState::Expanded
+        | IslandState::Onboarding
         | IslandState::QuickAsk
         | IslandState::GameBar
         | IslandState::Toast

@@ -12,7 +12,8 @@ use ailand_core::{
 };
 use ailand_productivity::ShelfService;
 use ailand_render::{
-    hit_test_gamebar_in_pill, hit_test_quick_ask_in_pill, GameBarHit,
+    hit_test_gamebar_in_pill, hit_test_onboarding_in_pill, hit_test_quick_ask_in_pill,
+    GameBarHit, OnboardingHit,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
 use windows::Win32::UI::WindowsAndMessaging::{LoadCursorW, SetCursor, IDC_ARROW, IDC_HAND};
@@ -73,6 +74,18 @@ impl AppState {
 
     pub(super) fn desired_cursor_is_hand(&self) -> bool {
         match self.model.state {
+            IslandState::Onboarding => self
+                .model
+                .cursor_dip
+                .is_some_and(|(cx, cy)| {
+                    hit_test_onboarding_in_pill(
+                        self.model.current_pill().rect,
+                        self.model.onboarding_step,
+                        cx,
+                        cy,
+                    )
+                    .is_some()
+                }),
             IslandState::QuickAsk => self
                 .model
                 .cursor_dip
@@ -426,6 +439,49 @@ impl AppState {
                 } else {
                     let back = self.idle_return_state();
                     self.transition_to(back);
+                }
+            }
+            IslandState::Onboarding => {
+                if let Some(hit) = hit_test_onboarding_in_pill(
+                    pill.rect,
+                    self.model.onboarding_step,
+                    px,
+                    py,
+                ) {
+                    match hit {
+                        OnboardingHit::Theme(t) => {
+                            self.model.settings.theme = t;
+                            self.model.theme = t;
+                            self.sync_oled_timer();
+                        }
+                        OnboardingHit::ToggleNotif => {
+                            self.model.settings.mod_notifications = !self.model.settings.mod_notifications;
+                            self.sync_notification_service();
+                        }
+                        OnboardingHit::ToggleOtp => {
+                            self.model.settings.mod_otp = !self.model.settings.mod_otp;
+                        }
+                        OnboardingHit::ToggleSmartPeek => {
+                            self.model.settings.smart_browser_peek = !self.model.settings.smart_browser_peek;
+                        }
+                        OnboardingHit::Skip => {
+                            self.model.settings.onboarding_completed = true;
+                            self.persist_settings();
+                            self.transition_to(IslandState::Compact);
+                            return;
+                        }
+                        OnboardingHit::NextOrFinish => {
+                            if self.model.onboarding_step >= 2 {
+                                self.model.settings.onboarding_completed = true;
+                                self.persist_settings();
+                                self.transition_to(IslandState::Compact);
+                                return;
+                            } else {
+                                self.model.onboarding_step += 1;
+                            }
+                        }
+                    }
+                    let _ = self.render.render(&self.model, false);
                 }
             }
             IslandState::QuickAsk | IslandState::GameBar => {}

@@ -6,6 +6,7 @@ mod clipboard;
 mod compact;
 mod gamebar;
 mod home;
+mod onboarding;
 mod peek;
 mod quick_ask;
 mod shelf;
@@ -32,6 +33,7 @@ use windows::Win32::Graphics::DirectWrite::{
 use windows_numerics::{Matrix3x2, Vector2};
 
 pub use gamebar::{hit_test_gamebar_in_pill, GameBarHit};
+pub use onboarding::{hit_test_onboarding_in_pill, OnboardingHit};
 pub use quick_ask::{hit_test_quick_ask_in_pill, QuickAskHitAction};
 pub use toast::toast_action_btn_rect;
 
@@ -280,6 +282,24 @@ pub fn paint_frame(d2d: &mut D2dContext, model: &IslandModel) -> Result<()> {
                     translucent,
                     alpha,
                     art_bmp,
+                )?;
+            }
+        }
+        IslandState::Onboarding => {
+            let w_alpha = ((pill.w - 320.0) / (EXPANDED_W - 320.0)).clamp(0.0, 1.0);
+            let h_alpha = ((pill.h - 110.0) / (216.0 - 110.0)).clamp(0.0, 1.0);
+            let alpha = w_alpha.min(h_alpha);
+            if alpha > 0.05 {
+                onboarding::paint_onboarding(
+                    dc,
+                    brush,
+                    &mut d2d.utf16_scratch,
+                    &d2d.formats,
+                    pill,
+                    model,
+                    theme,
+                    translucent,
+                    alpha,
                 )?;
             }
         }

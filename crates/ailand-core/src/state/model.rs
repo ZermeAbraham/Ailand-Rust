@@ -69,6 +69,7 @@ pub struct IslandModel {
     // Integrated Quick Ask & Game Bar + Smart Edge Peek
     pub quick_ask: QuickAskModel,
     pub gamebar: GameBarModel,
+    pub onboarding_step: u8,
     pub smart_peek_active: bool,
     pub manual_peek: bool,
     pub peek_hover_wake: bool,
@@ -140,6 +141,7 @@ impl IslandModel {
             in_game_hidden: false,
             quick_ask: QuickAskModel::new(),
             gamebar: GameBarModel::new(),
+            onboarding_step: 0,
             smart_peek_active: false,
             manual_peek: false,
             peek_hover_wake: false,

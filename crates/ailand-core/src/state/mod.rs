@@ -18,6 +18,7 @@ pub enum IslandState {
     Peek,
     Compact,
     Expanded,
+    Onboarding,
     QuickAsk,
     GameBar,
     Toast,

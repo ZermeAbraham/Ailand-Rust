@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "ailand-app"
-version = "0.1.0"
+version = "5.0.0"
 dependencies = [
  "ailand-core",
  "ailand-platform",
@@ -12,11 +12,11 @@ dependencies = [
 
 [[package]]
 name = "ailand-core"
-version = "0.1.0"
+version = "5.0.0"
 
 [[package]]
 name = "ailand-gaming"
-version = "0.1.0"
+version = "5.0.0"
 dependencies = [
  "ailand-core",
  "ailand-storage",
@@ -26,7 +26,7 @@ dependencies = [
 
 [[package]]
 name = "ailand-media"
-version = "0.1.0"
+version = "5.0.0"
 dependencies = [
  "ailand-core",
  "ailand-storage",
@@ -36,7 +36,7 @@ dependencies = [
 
 [[package]]
 name = "ailand-platform"
-version = "0.1.0"
+version = "5.0.0"
 dependencies = [
  "ailand-core",
  "ailand-gaming",
@@ -50,7 +50,7 @@ dependencies = [
 
 [[package]]
 name = "ailand-productivity"
-version = "0.1.0"
+version = "5.0.0"
 dependencies = [
  "ailand-core",
  "ailand-storage",
@@ -60,7 +60,7 @@ dependencies = [
 
 [[package]]
 name = "ailand-render"
-version = "0.1.0"
+version = "5.0.0"
 dependencies = [
  "ailand-core",
  "windows",
@@ -70,7 +70,7 @@ dependencies = [
 
 [[package]]
 name = "ailand-storage"
-version = "0.1.0"
+version = "5.0.0"
 dependencies = [
  "ailand-core",
  "windows",

@@ -21,7 +21,7 @@ pub use local_search::{search_local_shortcuts, LocalSearchHit};
 pub use shelf::ShelfService;
 pub use updater::{
     check_github_release, download_and_verify_update, is_allowed_update_url, is_newer_version,
-    UpdateInfo, APP_VERSION,
+    stage_self_replace_update, UpdateInfo, APP_VERSION,
 };
 pub use weather::WeatherService;
 pub use zip_writer::{compress_paths_to_zip, is_drive_root, MAX_ZIP_FILES, MAX_ZIP_TOTAL_BYTES};

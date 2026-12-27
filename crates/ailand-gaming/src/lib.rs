@@ -13,7 +13,10 @@ pub mod otp;
 
 pub use app_icon::extract_exe_icon_pbgra;
 pub use app_launch_hook::AppLaunchHook;
-pub use discord::is_discord_ipc_available;
+pub use discord::{
+    is_discord_ipc_available, matches_discord_trigger_game, open_discord_channel_url,
+    parse_discord_channel_url, DiscordIpcClient,
+};
 pub use display::{
     apply_profile, capture_current_profile, list_audio_devices, list_displays, load_profiles,
     save_profiles, set_default_audio_device, set_monitor_hdr, toggle_monitor_hdr,

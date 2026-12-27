@@ -70,8 +70,8 @@ pub(super) fn paint_shell_chrome(
     }
     paint_glass_sheen(dc, pill, r, theme.sheen_top, theme.sheen_bottom)?;
 
-    // 3. Reactive Album Aura wash (or subtle static ambient tint in Album Aura theme)
-    if model.theme == ThemeId::AlbumAura && model.media.has_media {
+    // 3. Reactive Album Aura wash (supported in both Album Aura and OLED themes)
+    if model.theme.supports_album_aura() && model.media.has_media {
         paint_reactive_album_aura(dc, pill, r, model, theme, wash_bmp)?;
     } else if theme.aura_glow.a > 0.01 {
         paint_soft_spot(
@@ -142,6 +142,7 @@ fn paint_reactive_album_aura(
     wash_bmp: Option<&ID2D1Bitmap1>,
 ) -> Result<()> {
     let intensity = (model.settings.aura_intensity as f32 / 100.0).clamp(0.15, 1.0);
+    let oled_scale = if model.theme == ThemeId::OledPure { 0.85 } else { 1.0 };
     let fallback = model.media.aura_color.unwrap_or(theme.accent);
     let [c_main, c_left, c_mid] = model
         .media
@@ -157,9 +158,9 @@ fn paint_reactive_album_aura(
 
     if let Some(wb) = wash_bmp {
         let wash_opacity = if is_compact {
-            (0.28 + b * 0.14) * (0.65 + 0.55 * intensity)
+            (0.28 + b * 0.14) * (0.65 + 0.55 * intensity) * oled_scale
         } else {
-            (0.14 + b * 0.06) * (0.60 + 0.55 * intensity)
+            (0.14 + b * 0.06) * (0.60 + 0.55 * intensity) * oled_scale
         };
         let _ = paint_rounded_bitmap(dc, wb, pill, radius, wash_opacity.min(0.55));
     }
@@ -170,7 +171,7 @@ fn paint_reactive_album_aura(
         } else {
             0.0
         };
-        let glow = (0.52 + 0.48 * drive) * (0.60 + 0.65 * intensity);
+        let glow = (0.52 + 0.48 * drive) * (0.60 + 0.65 * intensity) * oled_scale;
         paint_soft_spot(
             dc,
             pill,
@@ -219,7 +220,7 @@ fn paint_reactive_album_aura(
             pill.w * (0.42 + 0.06 * b),
             pill.h * 0.78,
             c_main,
-            (0.28 + 0.16 * b) * (0.60 + 0.60 * intensity),
+            (0.28 + 0.16 * b) * (0.60 + 0.60 * intensity) * oled_scale,
         )?;
         paint_soft_spot(
             dc,
@@ -230,7 +231,7 @@ fn paint_reactive_album_aura(
             pill.w * 0.44,
             pill.h * 0.62,
             c_left,
-            (0.18 + 0.12 * m) * (0.60 + 0.55 * intensity),
+            (0.18 + 0.12 * m) * (0.60 + 0.55 * intensity) * oled_scale,
         )?;
     }
     Ok(())

@@ -1,0 +1,129 @@
+//! Pure state machine coordinating island modes, media, elastic springs, toasts,
+//! integrated Quick Ask, integrated Game Bar, and telemetry.
+
+mod model;
+mod transitions;
+
+#[cfg(test)]
+mod tests;
+
+use crate::converter::QuickCalcResult;
+use crate::theme::ColorRgba;
+
+pub use model::IslandModel;
+
+/// Visual state of the Dynamic Island.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum IslandState {
+    Peek,
+    Compact,
+    Expanded,
+    QuickAsk,
+    GameBar,
+    Toast,
+    AppLaunch,
+}
+
+/// Visual category for enriched island toast notifications.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ToastKind {
+    #[default]
+    Info,
+    Otp,
+    Gamepad,
+    Power,
+    Download,
+    Notification,
+}
+
+/// Payload shown in `IslandState::Toast`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToastData {
+    pub title: String,
+    pub subtitle: String,
+    pub total_sec: f32,
+    pub remaining_sec: f32,
+    pub kind: ToastKind,
+    pub accent: Option<ColorRgba>,
+    pub action_path: Option<String>,
+}
+
+impl ToastData {
+    pub fn new(title: impl Into<String>, subtitle: impl Into<String>, duration_sec: f32) -> Self {
+        Self::with_kind(title, subtitle, duration_sec, ToastKind::Info, None, None)
+    }
+
+    pub fn with_kind(
+        title: impl Into<String>,
+        subtitle: impl Into<String>,
+        duration_sec: f32,
+        kind: ToastKind,
+        accent: Option<ColorRgba>,
+        action_path: Option<String>,
+    ) -> Self {
+        let dur = duration_sec.max(0.5);
+        Self {
+            title: title.into(),
+            subtitle: subtitle.into(),
+            total_sec: dur,
+            remaining_sec: dur,
+            kind,
+            accent,
+            action_path,
+        }
+    }
+
+    pub fn progress(&self) -> f32 {
+        (self.remaining_sec / self.total_sec).clamp(0.0, 1.0)
+    }
+}
+
+/// Local search entry displayed inside `IslandState::QuickAsk`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuickAskHit {
+    pub name: String,
+    pub subtitle: String,
+    pub path: String,
+}
+
+/// State of the integrated Quick Ask mode (zero allocated memory when closed).
+#[derive(Debug, Clone, Default)]
+pub struct QuickAskModel {
+    pub query: String,
+    pub calc: Option<QuickCalcResult>,
+    pub local_hits: Vec<QuickAskHit>,
+    pub selected_hit: usize,
+    pub ai_text: String,
+    pub ai_loading: bool,
+    pub ai_error: String,
+    pub status: String,
+    pub gemini_configured: bool,
+}
+
+impl QuickAskModel {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Clears all strings and vectors and shrinks allocations back to 0 bytes.
+    pub fn reset(&mut self) {
+        self.query.clear();
+        self.query.shrink_to_fit();
+        self.calc = None;
+        self.local_hits.clear();
+        self.local_hits.shrink_to_fit();
+        self.selected_hit = 0;
+        self.ai_text.clear();
+        self.ai_text.shrink_to_fit();
+        self.ai_loading = false;
+        self.ai_error.clear();
+        self.ai_error.shrink_to_fit();
+        self.status.clear();
+        self.status.shrink_to_fit();
+        self.gemini_configured = false;
+    }
+
+    pub fn has_copyable_result(&self) -> bool {
+        !self.ai_text.is_empty() || self.calc.is_some()
+    }
+}

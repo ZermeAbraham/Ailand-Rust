@@ -39,6 +39,10 @@ pub const TOAST_W: f32 = 396.0;
 pub const TOAST_H: f32 = 52.0;
 pub const TOAST_RADIUS: f32 = 26.0;
 
+pub const QUICK_ASK_W: f32 = 540.0;
+pub const QUICK_ASK_H: f32 = 316.0;
+pub const QUICK_ASK_RADIUS: f32 = 24.0;
+
 pub const SHADOW_MARGIN: f32 = 16.0;
 pub const HOVER_POP_W: f32 = 18.0;
 pub const HOVER_POP_H: f32 = 6.0;
@@ -54,6 +58,7 @@ pub enum StageMode {
     TightCompact,
     TightCompactMedia,
     FullStage,
+    QuickAskStage,
     GameBarStage,
 }
 
@@ -121,6 +126,7 @@ pub const fn state_pill_size_with_media(state: IslandState, has_media: bool) -> 
         }
         IslandState::Compact => (COMPACT_W, COMPACT_H, COMPACT_RADIUS),
         IslandState::Expanded => (EXPANDED_W, EXPANDED_H, EXPANDED_RADIUS),
+        IslandState::QuickAsk => (QUICK_ASK_W, QUICK_ASK_H, QUICK_ASK_RADIUS),
         IslandState::GameBar => (GAMEBAR_W, GAMEBAR_H, GAMEBAR_RADIUS),
         IslandState::Toast => (TOAST_W, TOAST_H, TOAST_RADIUS),
         IslandState::AppLaunch => (APP_LAUNCH_FULL_W, APP_LAUNCH_FULL_H, APP_LAUNCH_FULL_RADIUS),
@@ -146,6 +152,10 @@ pub const fn stage_size_for_mode(mode: StageMode) -> (f32, f32) {
             EXPANDED_W + OVERSHOOT_PAD * 2.0 + SHADOW_MARGIN * 2.0,
             EXPANDED_H + OVERSHOOT_PAD * 2.0 + SHADOW_MARGIN * 2.0 + TOP_MARGIN,
         ),
+        StageMode::QuickAskStage => (
+            QUICK_ASK_W + OVERSHOOT_PAD * 2.0 + SHADOW_MARGIN * 2.0,
+            QUICK_ASK_H + OVERSHOOT_PAD * 2.0 + SHADOW_MARGIN * 2.0 + TOP_MARGIN,
+        ),
         StageMode::GameBarStage => (
             GAMEBAR_W + OVERSHOOT_PAD * 2.0 + SHADOW_MARGIN * 2.0,
             GAMEBAR_H + OVERSHOOT_PAD * 2.0 + SHADOW_MARGIN * 2.0 + TOP_MARGIN,
@@ -157,6 +167,9 @@ pub const fn stage_size_dip(state: IslandState, settled: bool) -> (f32, f32) {
     if matches!(state, IslandState::GameBar) {
         return stage_size_for_mode(StageMode::GameBarStage);
     }
+    if matches!(state, IslandState::QuickAsk) {
+        return stage_size_for_mode(StageMode::QuickAskStage);
+    }
     if !settled || matches!(state, IslandState::Expanded | IslandState::Toast | IslandState::AppLaunch) {
         return stage_size_for_mode(StageMode::FullStage);
     }
@@ -166,6 +179,7 @@ pub const fn stage_size_dip(state: IslandState, settled: bool) -> (f32, f32) {
         IslandState::Expanded | IslandState::Toast | IslandState::AppLaunch => {
             stage_size_for_mode(StageMode::FullStage)
         }
+        IslandState::QuickAsk => stage_size_for_mode(StageMode::QuickAskStage),
         IslandState::GameBar => stage_size_for_mode(StageMode::GameBarStage),
     }
 }
@@ -206,6 +220,7 @@ pub fn compute_target_pill_with_compact_w(
         IslandState::Compact => (14.0 * hover_pop, 4.0 * hover_pop, 1.5 * hover_pop),
         IslandState::Peek
         | IslandState::Expanded
+        | IslandState::QuickAsk
         | IslandState::GameBar
         | IslandState::Toast
         | IslandState::AppLaunch => (0.0, 0.0, 0.0),

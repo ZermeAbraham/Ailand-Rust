@@ -49,7 +49,10 @@ impl AppState {
         if self.model.in_game_hidden
             || matches!(
                 self.model.state,
-                IslandState::Expanded | IslandState::GameBar | IslandState::Toast
+                IslandState::Expanded
+                    | IslandState::QuickAsk
+                    | IslandState::GameBar
+                    | IslandState::Toast
             )
         {
             return;
@@ -93,7 +96,9 @@ impl AppState {
                             continue;
                         }
                     }
-                    if !self.model.in_game_hidden && self.model.state != IslandState::GameBar {
+                    if !self.model.in_game_hidden
+                        && !matches!(self.model.state, IslandState::GameBar | IslandState::QuickAsk)
+                    {
                         let title = if inc.title.trim().is_empty() {
                             inc.app_name.clone()
                         } else {

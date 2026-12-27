@@ -17,7 +17,8 @@ use crate::dnd::OleGuard;
 use crate::monitor::{enable_per_monitor_dpi, primary_monitor_metrics};
 use crate::telemetry::sample_memory;
 
-use super::{create_island_hwnd, AppState};
+use super::wndproc::create_island_hwnd;
+use super::AppState;
 
 pub(super) fn synthetic_media_snapshot() -> MediaSnapshot {
     let dim = 64u32;
@@ -67,7 +68,7 @@ pub(super) fn populate_synthetic_productivity(model: &mut IslandModel) {
     let recent = ClipboardItem {
         id: 1,
         kind: ClipboardItemKind::Text,
-        content_text: "https://github.com/ZermeAbraham/Ailand".into(),
+        content_text: "https://example.com/ailand".into(),
         image_path: String::new(),
         content_hash: "demo1".into(),
         width: 0,

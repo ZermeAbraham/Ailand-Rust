@@ -75,7 +75,7 @@ impl AppState {
             HotkeyAction::Profile3 => self.apply_profile_slot(2),
             HotkeyAction::Profile4 => self.apply_profile_slot(3),
             HotkeyAction::Profile5 => self.apply_profile_slot(4),
-            HotkeyAction::QuickAsk => self.open_quick_ask(""),
+            HotkeyAction::QuickAsk => self.toggle_quick_ask(""),
             HotkeyAction::Screenshot => self.open_screenshot_overlay(),
             HotkeyAction::PasteOtp => self.paste_last_otp(),
         }

@@ -3,7 +3,7 @@
 use std::time::Instant;
 
 use ailand_core::{
-    compute_compact_media_width, ExpandedAction, IslandState, MediaCommand, StageMode, ThemeId,
+    compute_compact_media_width, ExpandedAction, IslandState, MediaCommand, StageMode,
 };
 use ailand_media::MediaService;
 
@@ -82,7 +82,7 @@ impl AppState {
             && (self.model.state == IslandState::Expanded
                 || self.model.state == IslandState::Peek
                 || (self.model.state == IslandState::Compact
-                    && self.model.theme == ThemeId::AlbumAura));
+                    && self.model.theme.supports_album_aura()));
 
         if visual_wave_visible {
             if let Some(svc) = &self.media_service {

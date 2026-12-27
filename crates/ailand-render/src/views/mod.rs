@@ -7,6 +7,7 @@ mod compact;
 mod gamebar;
 mod home;
 mod peek;
+mod quick_ask;
 mod shelf;
 mod shell;
 mod toast;
@@ -14,7 +15,7 @@ mod weather;
 
 use ailand_core::{
     theme_spec, ColorRgba, HubTab, IslandModel, IslandState, RectF, ThemeId, EXPANDED_H,
-    EXPANDED_W, GAMEBAR_H, GAMEBAR_W, TOAST_W,
+    EXPANDED_W, GAMEBAR_H, GAMEBAR_W, QUICK_ASK_H, QUICK_ASK_W, TOAST_W,
 };
 use windows::core::{Interface, Result};
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D1_GRADIENT_STOP, D2D_RECT_F};
@@ -31,6 +32,7 @@ use windows::Win32::Graphics::DirectWrite::{
 use windows_numerics::{Matrix3x2, Vector2};
 
 pub use gamebar::{hit_test_gamebar_in_pill, GameBarHit};
+pub use quick_ask::{hit_test_quick_ask_in_pill, QuickAskHitAction};
 
 #[inline]
 pub(super) fn to_d2d_color(c: ColorRgba) -> D2D1_COLOR_F {
@@ -194,7 +196,7 @@ pub fn paint_frame(d2d: &mut D2dContext, model: &IslandModel) -> Result<()> {
     let r = geom.radius;
     let hover = model.hover_spring.value.clamp(0.0, 1.0);
     let accent_col = model.effective_accent();
-    let aura_override = if model.theme == ThemeId::AlbumAura && model.media.has_media {
+    let aura_override = if model.theme.supports_album_aura() && model.media.has_media {
         model.media.aura_color
     } else {
         None
@@ -277,6 +279,24 @@ pub fn paint_frame(d2d: &mut D2dContext, model: &IslandModel) -> Result<()> {
                     translucent,
                     alpha,
                     art_bmp,
+                )?;
+            }
+        }
+        IslandState::QuickAsk => {
+            let w_alpha = ((pill.w - 340.0) / (QUICK_ASK_W - 340.0)).clamp(0.0, 1.0);
+            let h_alpha = ((pill.h - 140.0) / (QUICK_ASK_H - 140.0)).clamp(0.0, 1.0);
+            let alpha = w_alpha.min(h_alpha);
+            if alpha > 0.05 {
+                quick_ask::paint_quick_ask(
+                    dc,
+                    brush,
+                    &mut d2d.utf16_scratch,
+                    &d2d.formats,
+                    pill,
+                    &model.quick_ask,
+                    theme,
+                    translucent,
+                    alpha,
                 )?;
             }
         }

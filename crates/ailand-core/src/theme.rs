@@ -57,6 +57,11 @@ impl ThemeId {
     pub const fn uses_backdrop_blur(self) -> bool {
         !matches!(self, ThemeId::OledPure)
     }
+
+    /// True for themes that display the reactive album-color aura wash (`Album Aura` and `OLED`).
+    pub const fn supports_album_aura(self) -> bool {
+        matches!(self, ThemeId::AlbumAura | ThemeId::OledPure)
+    }
 }
 
 /// Resolved visual tokens consumed by the GPU renderer.

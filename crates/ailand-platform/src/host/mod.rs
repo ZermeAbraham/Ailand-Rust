@@ -1,7 +1,8 @@
-//! Win32 island host window, explicit StageMode management, message dispatch,
-//! and modular controllers for media, productivity, gaming (integrated Game Bar),
-//! Smart Edge Peek, settings, timers, and customizable hotkeys.
+//! Win32 island host state, explicit StageMode management, and modular controllers for
+//! media, productivity, gaming (integrated Game Bar), Quick Ask, Smart Edge Peek, settings,
+//! timers, and customizable hotkeys.
 
+mod bootstrap;
 mod gaming_ctl;
 mod hotkeys;
 mod input;
@@ -12,6 +13,7 @@ mod settings_ctl;
 mod smoke;
 mod timers;
 mod tools_ctl;
+mod wndproc;
 
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{self, Receiver};
@@ -19,40 +21,29 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use ailand_core::{
-    compute_stage_bounds_for_mode, stage_size_for_mode, AppLaunchKind, AppLaunchSpec,
-    AppSettings, ColorRgba, DisplayAudioProfile, GameBarTab, HotkeyAction, HubTab, IslandModel,
-    IslandState, ScreenRect, StageMode, ThemeId, ToastKind,
+    compute_stage_bounds_for_mode, stage_size_for_mode, AppSettings, ColorRgba,
+    DisplayAudioProfile, HotkeyAction, HubTab, IslandModel, IslandState, ScreenRect, StageMode,
+    ThemeId, ToastKind,
 };
 use ailand_gaming::{load_profiles, AppLaunchHook, ForegroundKind, GameTracker, GamepadInput};
 use ailand_media::MediaService;
-use ailand_productivity::{ClipboardService, ShelfService, WeatherService};
+use ailand_productivity::{ClipboardService, GeminiStreamEvent, ShelfService, WeatherService};
 use ailand_render::{RenderBackend, RenderEngine};
 use ailand_storage::Storage;
-use windows::core::{w, BOOL, Result};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_HOSTBACKDROPBRUSH};
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::core::Result;
+use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, GetWindowLongPtrW, LoadCursorW,
-    PostQuitMessage, RegisterClassExW, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    TranslateMessage, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HMENU, HTCLIENT,
-    HWND_TOPMOST, IDC_ARROW, MSG, SWP_NOACTIVATE, SWP_NOZORDER, SW_SHOWNOACTIVATE, WM_APP,
-    WM_COMMAND, WM_DESTROY, WM_DPICHANGED, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSEXW,
-    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOZORDER, WM_APP,
 };
 
-use crate::dnd::{DropEvent, OleGuard};
-use crate::monitor::{enable_per_monitor_dpi, primary_monitor_metrics};
-use crate::services::{
-    register_device_notifications, unregister_device_notifications, DownloadMonitor,
-    NotificationService, PowerMonitor,
-};
-use crate::quick_ask_win::{QuickAskEvent, QuickAskWindow};
+use crate::dnd::DropEvent;
+use crate::monitor::primary_monitor_metrics;
 use crate::screenshot_win::{ScreenshotEvent, ScreenshotWindow};
+use crate::services::{DownloadMonitor, NotificationService, PowerMonitor};
 use crate::settings_win::{SettingsEvent, SettingsWindow};
 use crate::telemetry::{local_time_hhmm, sample_memory};
-use crate::tray::{show_context_menu, TrayIcon, CMD_TOGGLE_EXPAND, WM_APP_TRAY};
+
+pub use bootstrap::{IslandApp, RunOptions};
 
 pub(super) const WM_APP_MEDIA: u32 = WM_APP + 2;
 pub(super) const WM_APP_WEATHER: u32 = WM_APP + 3;
@@ -65,13 +56,6 @@ pub(super) const WM_APP_NOTIFICATION: u32 = WM_APP + 10;
 pub(super) const WM_APP_DOWNLOAD: u32 = WM_APP + 11;
 pub(super) const WM_APP_QUICK_ASK: u32 = WM_APP + 12;
 pub(super) const WM_APP_SCREENSHOT: u32 = WM_APP + 13;
-pub(super) const WM_INPUT_MSG: u32 = 0x00FF;
-pub(super) const WM_POWERBROADCAST_MSG: u32 = 0x0218;
-pub(super) const PBT_APMPOWERSTATUSCHANGE: usize = 0x000A;
-pub(super) const WM_DEVICECHANGE_MSG: u32 = 0x0219;
-pub(super) const WM_HOTKEY_MSG: u32 = 0x0312;
-pub(super) const WM_CLIPBOARDUPDATE_MSG: u32 = 0x031D;
-pub(super) const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
 
 pub(super) enum AsyncToast {
     Show {
@@ -129,11 +113,13 @@ pub(super) struct AppState {
     pub(super) last_media_tick: Instant,
     pub(super) last_wheel: Instant,
     pub(super) x_offset_dip: f32,
-    // Lazy Settings, Quick Ask & Screenshot windows (0 MB when closed)
+    // Lazy Settings & Screenshot windows (0 MB closed) + in-island Quick Ask streaming state
     pub(super) settings_win: Option<SettingsWindow>,
     pub(super) settings_rx: Option<Receiver<SettingsEvent>>,
-    pub(super) quick_ask_win: Option<QuickAskWindow>,
-    pub(super) quick_ask_rx: Option<Receiver<QuickAskEvent>>,
+    pub(super) quick_ask_ai_rx: Option<Receiver<GeminiStreamEvent>>,
+    pub(super) quick_ask_cancel: Option<Arc<AtomicBool>>,
+    pub(super) quick_ask_api_key: Option<String>,
+    pub(super) quick_ask_was_active: bool,
     pub(super) screenshot_win: Option<ScreenshotWindow>,
     pub(super) screenshot_rx: Option<Receiver<ScreenshotEvent>>,
     pub(super) zip_cancel: Arc<AtomicBool>,
@@ -244,8 +230,10 @@ impl AppState {
             x_offset_dip: 0.0,
             settings_win: None,
             settings_rx: None,
-            quick_ask_win: None,
-            quick_ask_rx: None,
+            quick_ask_ai_rx: None,
+            quick_ask_cancel: None,
+            quick_ask_api_key: None,
+            quick_ask_was_active: false,
             screenshot_win: None,
             screenshot_rx: None,
             zip_cancel: Arc::new(AtomicBool::new(false)),
@@ -328,7 +316,10 @@ impl AppState {
             compute_stage_bounds_for_mode(mode, self.screen, self.scale, self.x_offset_dip);
         let (dip_w, dip_h) = stage_size_for_mode(mode);
         self.model.sync_stage_size(dip_w, dip_h);
-        let flags = if matches!(mode, StageMode::TightPeek | StageMode::GameBarStage) {
+        let flags = if matches!(
+            mode,
+            StageMode::TightPeek | StageMode::QuickAskStage | StageMode::GameBarStage
+        ) {
             SWP_NOACTIVATE
         } else {
             SWP_NOACTIVATE | SWP_NOZORDER
@@ -355,16 +346,19 @@ impl AppState {
     }
 
     pub(super) fn transition_to(&mut self, next: IslandState) {
-        if self.model.in_game_hidden && next != IslandState::GameBar {
+        if self.model.in_game_hidden && !matches!(next, IslandState::GameBar | IslandState::QuickAsk) {
             return;
         }
         if self.model.state == IslandState::GameBar && next != IslandState::GameBar {
             self.on_exiting_gamebar();
         }
+        if self.model.state == IslandState::QuickAsk && next != IslandState::QuickAsk {
+            self.on_exiting_quick_ask();
+        }
         self.cancel_hover_timers();
-        // Avoid upsizing to FullStage on Compact <-> Peek so transitions stay silky smooth!
         match next {
             IslandState::GameBar => self.ensure_stage_mode(StageMode::GameBarStage),
+            IslandState::QuickAsk => self.ensure_stage_mode(StageMode::QuickAskStage),
             IslandState::Expanded | IslandState::Toast | IslandState::AppLaunch => {
                 self.ensure_stage_mode(StageMode::FullStage);
             }
@@ -463,388 +457,5 @@ impl AppState {
         self.screen = primary_monitor_metrics().screen;
         self.force_stage_geometry(self.stage_mode);
         let _ = self.render.render(&self.model, true);
-    }
-}
-
-pub(super) fn create_island_hwnd(x: i32, y: i32, w: i32, h: i32) -> Result<HWND> {
-    let hinstance = unsafe { GetModuleHandleW(None)? };
-    let class_name = w!("AilandNativeWindow");
-    let wc = WNDCLASSEXW {
-        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-        style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
-        lpfnWndProc: Some(wnd_proc),
-        hInstance: hinstance.into(),
-        hCursor: unsafe { LoadCursorW(None, IDC_ARROW).unwrap_or_default() },
-        lpszClassName: class_name,
-        ..Default::default()
-    };
-    unsafe {
-        RegisterClassExW(&wc);
-    }
-    let ex_style =
-        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP;
-    let hwnd = unsafe {
-        CreateWindowExW(
-            ex_style,
-            class_name,
-            w!("Ailand Native"),
-            WS_POPUP,
-            x,
-            y,
-            w,
-            h,
-            None,
-            Some(HMENU::default()),
-            Some(hinstance.into()),
-            None,
-        )?
-    };
-    let use_host_backdrop = BOOL::from(true);
-    unsafe {
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_USE_HOSTBACKDROPBRUSH,
-            (&use_host_backdrop as *const BOOL).cast(),
-            std::mem::size_of::<BOOL>() as u32,
-        );
-    }
-    Ok(hwnd)
-}
-
-unsafe extern "system" fn wnd_proc(
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut AppState;
-    if !ptr.is_null() {
-        let app = unsafe { &mut *ptr };
-        match msg {
-            WM_APP_MEDIA => { app.on_media_update(); return LRESULT(0); }
-            WM_APP_WEATHER => { app.on_weather_update(); return LRESULT(0); }
-            WM_APP_DND => { app.on_dnd_events(); return LRESULT(0); }
-            WM_APP_SETTINGS => { app.on_settings_events(); return LRESULT(0); }
-            WM_APP_GAME_STATE => { app.on_game_state_changed(); return LRESULT(0); }
-            WM_APP_ASYNC_TOAST => { app.on_async_toast(); return LRESULT(0); }
-            WM_APP_LAUNCH => { app.on_app_launch_events(); return LRESULT(0); }
-            WM_APP_NOTIFICATION => { app.on_notification_events(); return LRESULT(0); }
-            WM_APP_DOWNLOAD => { app.on_download_events(); return LRESULT(0); }
-            WM_APP_QUICK_ASK => { app.on_quick_ask_events(); return LRESULT(0); }
-            WM_APP_SCREENSHOT => { app.on_screenshot_events(); return LRESULT(0); }
-            WM_INPUT_MSG => { app.on_raw_input(lparam); return LRESULT(0); }
-            WM_POWERBROADCAST_MSG => {
-                if wparam.0 == PBT_APMPOWERSTATUSCHANGE {
-                    app.on_power_broadcast();
-                }
-                return LRESULT(0);
-            }
-            WM_DEVICECHANGE_MSG => { app.refresh_gamepad_presence(); return LRESULT(0); }
-            WM_HOTKEY_MSG => { app.on_hotkey(wparam.0 as i32); return LRESULT(0); }
-            WM_CLIPBOARDUPDATE_MSG => { app.on_clipboard_update_msg(); return LRESULT(0); }
-            WM_TIMER => { app.on_timer(wparam.0); return LRESULT(0); }
-            WM_KEYDOWN => {
-                if app.model.state == IslandState::GameBar {
-                    app.on_gamebar_key_down(wparam.0);
-                    return LRESULT(0);
-                }
-            }
-            WM_SETCURSOR => {
-                let hit_test = (lparam.0 & 0xFFFF) as u32;
-                if hit_test == HTCLIENT {
-                    app.apply_cursor();
-                    return LRESULT(1);
-                }
-            }
-            WM_MOUSEMOVE => {
-                let x = (lparam.0 & 0xFFFF) as i16 as f32;
-                let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
-                app.on_mouse_move(x, y);
-                return LRESULT(0);
-            }
-            WM_MOUSELEAVE_MSG => { app.on_mouse_leave(); return LRESULT(0); }
-            WM_LBUTTONDOWN => {
-                let x = (lparam.0 & 0xFFFF) as i16 as f32;
-                let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
-                app.on_mouse_down(x, y);
-                return LRESULT(0);
-            }
-            WM_LBUTTONDBLCLK => {
-                let x = (lparam.0 & 0xFFFF) as i16 as f32;
-                let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
-                app.on_mouse_dblclk(x, y);
-                return LRESULT(0);
-            }
-            WM_LBUTTONUP => {
-                let x = (lparam.0 & 0xFFFF) as i16 as f32;
-                let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
-                app.on_left_click(x, y);
-                return LRESULT(0);
-            }
-            WM_MOUSEWHEEL => {
-                let delta = ((wparam.0 >> 16) & 0xFFFF) as u16 as i16;
-                app.on_mouse_wheel(delta);
-                return LRESULT(0);
-            }
-            WM_RBUTTONUP => {
-                show_context_menu(hwnd, app.model.state, app.model.theme);
-                return LRESULT(0);
-            }
-            WM_APP_TRAY => {
-                let event = (lparam.0 & 0xFFFF) as u32;
-                if event == WM_LBUTTONUP {
-                    app.on_command(CMD_TOGGLE_EXPAND);
-                } else if event == WM_RBUTTONUP {
-                    show_context_menu(hwnd, app.model.state, app.model.theme);
-                }
-                return LRESULT(0);
-            }
-            WM_COMMAND => { app.on_command(wparam.0 & 0xFFFF); return LRESULT(0); }
-            WM_DPICHANGED => {
-                let new_dpi = (wparam.0 & 0xFFFF) as f32;
-                app.on_dpi_changed(new_dpi);
-                return LRESULT(0);
-            }
-            WM_DESTROY => {
-                app.kill_all_timers();
-                app.zip_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
-                if let Some(qa) = app.quick_ask_win.take() {
-                    qa.close();
-                }
-                if let Some(sc) = app.screenshot_win.take() {
-                    sc.close();
-                }
-                if let Some(sw) = app.settings_win.take() {
-                    sw.close();
-                }
-                app.stop_phase_c_services();
-                app.stop_gaming_monitors();
-                if let Some(h) = app.dev_notify_handle.take() {
-                    unregister_device_notifications(h);
-                }
-                app.unregister_hotkeys();
-                app.disable_productivity_hooks();
-                app.media_service = None;
-                app.storage = None;
-                unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) };
-                unsafe { PostQuitMessage(0) };
-                return LRESULT(0);
-            }
-            _ => {}
-        }
-    } else if msg == WM_DESTROY {
-        unsafe { PostQuitMessage(0) };
-        return LRESULT(0);
-    }
-    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
-}
-
-/// Optional launch configuration for `IslandApp::run`.
-#[derive(Debug, Clone, Copy)]
-pub struct RunOptions {
-    pub backend: RenderBackend,
-    pub start_expanded: bool,
-    pub start_theme: Option<ThemeId>,
-    pub start_tab: HubTab,
-    pub demo_media: bool,
-    pub demo_productivity: bool,
-    pub open_settings: bool,
-    pub open_gamebar: bool,
-    pub gamebar_tab: GameBarTab,
-    pub demo_games: bool,
-    pub start_peek: bool,
-    pub demo_app_launch: bool,
-    pub demo_app_launch_spin: bool,
-    pub demo_toast: bool,
-    pub hide_weather: bool,
-    pub open_quick_ask: bool,
-}
-
-impl Default for RunOptions {
-    fn default() -> Self {
-        Self {
-            backend: RenderBackend::Warp,
-            start_expanded: false,
-            start_theme: None,
-            start_tab: HubTab::Home,
-            demo_media: false,
-            demo_productivity: false,
-            open_settings: false,
-            open_gamebar: false,
-            gamebar_tab: GameBarTab::Utilities,
-            demo_games: false,
-            start_peek: false,
-            demo_app_launch: false,
-            demo_app_launch_spin: false,
-            demo_toast: false,
-            hide_weather: false,
-            open_quick_ask: false,
-        }
-    }
-}
-
-/// Top-level native Ailand host runner.
-pub struct IslandApp;
-
-impl IslandApp {
-    pub fn run(opts: RunOptions) -> Result<()> {
-        enable_per_monitor_dpi();
-        let _ole = OleGuard::init()?;
-        let metrics = primary_monitor_metrics();
-        let mode = if opts.start_expanded {
-            StageMode::FullStage
-        } else if opts.start_peek {
-            StageMode::TightPeek
-        } else if opts.demo_media {
-            StageMode::TightCompactMedia
-        } else {
-            StageMode::TightCompact
-        };
-        let (x, y, w, h) = compute_stage_bounds_for_mode(mode, metrics.screen, metrics.scale, 0.0);
-        let hwnd = create_island_hwnd(x, y, w, h)?;
-
-        let mut state = Box::new(AppState::new(
-            hwnd,
-            metrics.screen,
-            metrics.dpi,
-            metrics.scale,
-            opts.backend,
-            opts.start_expanded,
-            opts.start_theme.unwrap_or(ThemeId::LiquidGlass),
-            opts.start_tab,
-        )?);
-        state.demo_games = opts.demo_games;
-        let state_ptr: *mut AppState = &mut *state;
-        unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize) };
-
-        let _tray = TrayIcon::add(hwnd);
-        if opts.demo_productivity {
-            state.demo_mode = true;
-            smoke::populate_synthetic_productivity(&mut state.model);
-        } else {
-            state.load_persisted_state(opts.start_theme);
-        }
-        if opts.hide_weather {
-            state.model.settings.mod_weather = false;
-            if state.model.active_tab == HubTab::Weather {
-                state.model.active_tab = HubTab::Home;
-            }
-        }
-        if opts.demo_media {
-            let snap = smoke::synthetic_media_snapshot();
-            if state.model.state == IslandState::Compact {
-                state.ensure_stage_mode(StageMode::TightCompactMedia);
-            }
-            state.model.apply_media_snapshot(snap);
-            state.sync_compact_media_width();
-            for _ in 0..90 {
-                if !state.model.step(1.0 / 60.0) {
-                    break;
-                }
-            }
-            for _ in 0..20 {
-                state.model.update_audio_aura(0.033);
-            }
-        } else {
-            state.start_media_service();
-        }
-        if !opts.demo_productivity {
-            state.enable_productivity_hooks();
-            state.dev_notify_handle = register_device_notifications(hwnd);
-            state.start_gaming_monitors();
-            state.start_phase_c_services();
-        }
-        state.register_hotkeys();
-        if opts.start_peek {
-            state.model.manual_peek = true;
-            state.model.snap_to_state(IslandState::Peek);
-            state.force_stage_geometry(StageMode::TightPeek);
-        }
-        state.trim_idle_resources();
-        state.refresh_telemetry();
-        let _ = state.render.render(&state.model, true);
-        state.render.trim_idle();
-        state.schedule_minute_timer();
-        unsafe {
-            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        }
-        if opts.open_settings {
-            state.open_settings_window();
-        }
-        if opts.open_quick_ask {
-            state.open_quick_ask("100 usd a mxn");
-        }
-        if opts.open_gamebar {
-            state.open_gamebar(opts.gamebar_tab);
-        }
-        if opts.demo_app_launch || opts.demo_app_launch_spin {
-            state.ensure_stage_mode(StageMode::FullStage);
-            let demo_exe = [
-                r"C:\Windows\System32\notepad.exe",
-                r"C:\Windows\explorer.exe",
-            ]
-            .into_iter()
-            .find(|p| std::path::Path::new(p).exists())
-            .unwrap_or(r"C:\Windows\explorer.exe");
-            let icon = ailand_gaming::extract_exe_icon_pbgra(demo_exe, 48);
-            let spec = AppLaunchSpec {
-                display_name: "VS Code".into(),
-                subtitle: "Abriendo editor…".into(),
-                accent: ColorRgba::from_hex(0x3B82F6, 1.0),
-                kind: AppLaunchKind::Full,
-                duration_sec: if opts.demo_app_launch_spin { 999.0 } else { 4.8 },
-                icon,
-            };
-            state.model.trigger_app_launch(spec);
-            if opts.demo_app_launch_spin {
-                if let Some(ref mut l) = state.model.app_launch {
-                    l.elapsed_sec = l.total_sec * 0.16; // Mid-spin circle!
-                }
-            } else {
-                for _ in 0..175 {
-                    state.model.step(1.0 / 60.0);
-                }
-            }
-            let _ = state.render.render(&state.model, true);
-            if !opts.demo_app_launch_spin {
-                state.sync_anim_timer();
-            }
-        }
-        if opts.demo_toast {
-            state.trigger_toast_kind(
-                "OTP copiado · 482910",
-                "Banco Digital (excluido de Win+V)",
-                6.0,
-                ToastKind::Otp,
-                None,
-                None,
-            );
-            for _ in 0..35 {
-                state.model.step(1.0 / 60.0);
-            }
-            let _ = state.render.render(&state.model, true);
-        }
-
-        let mut msg = MSG::default();
-        unsafe {
-            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-                let _ = TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-            }
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-        }
-        drop(state);
-        Ok(())
-    }
-
-    pub fn run_smoke_test(backend: RenderBackend) -> Result<String> {
-        smoke::run_smoke_test(backend)
-    }
-
-    pub fn run_gamepad_probe() -> String {
-        match GamepadInput::try_load() {
-            Some(mut gp) => gp.probe_report(),
-            None => String::from("PROBE_FAIL | No gamepad backends available"),
-        }
     }
 }

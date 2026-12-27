@@ -1,0 +1,314 @@
+//! `IslandModel` struct definition, construction, resource release, and media/aura helpers.
+
+use crate::app_launch::AppLaunchData;
+use crate::gaming::GameBarModel;
+use crate::layout::{
+    compute_target_pill_with_compact_w, stage_size_for_mode, ExpandedAction, HubTab, StageMode,
+    COMPACT_MEDIA_H, COMPACT_MEDIA_MAX_W, COMPACT_MEDIA_MIN_W, COMPACT_MEDIA_W, TOP_PAD_NORMAL,
+};
+use crate::media::{resolve_compact_lyric_text, MediaSnapshot};
+use crate::motion::{Spring1D, SpringParams, SpringRect, SPRING_COLLAPSE, SPRING_EXPAND, SPRING_LYRIC_GLIDE};
+use crate::productivity::{
+    ClipboardFilter, ClipboardItem, ShelfItem, TempUnit, WeatherSnapshot, CLIPBOARD_VISIBLE_ROWS,
+    SHELF_VISIBLE_TILES,
+};
+use crate::settings::AppSettings;
+use crate::theme::{theme_spec, ColorRgba, ThemeId};
+
+use super::{IslandState, QuickAskModel, ToastData};
+
+/// Pure application model shared between renderer and platform loop.
+#[derive(Debug, Clone)]
+pub struct IslandModel {
+    pub state: IslandState,
+    pub return_state: IslandState,
+    pub theme: ThemeId,
+    pub hovered: bool,
+    pub hovered_action: Option<ExpandedAction>,
+    pub hover_spring: Spring1D,
+    pub hover_pop_spring: Spring1D,
+    pub cursor_dip: Option<(f32, f32)>,
+    pub pill_spring: SpringRect,
+    pub toast: Option<ToastData>,
+    pub app_launch: Option<AppLaunchData>,
+    pub media: MediaSnapshot,
+    pub compact_media_w_dip: f32,
+    pub last_compact_text: String,
+    pub aura_phase: f32,
+    pub aura_bass: f32,
+    pub aura_mid: f32,
+    pub aura_high: f32,
+    pub playback_anchor_ms: u64,
+    pub playback_elapsed_sec: f32,
+    pub stage_w_dip: f32,
+    pub stage_h_dip: f32,
+    pub clock_text: String,
+    pub private_mb: f32,
+    pub ws_mb: f32,
+    pub backdrop_mode: &'static str,
+    // Productivity Core (Hito 1C)
+    pub active_tab: HubTab,
+    pub clipboard_items: Vec<ClipboardItem>,
+    pub clipboard_filter: ClipboardFilter,
+    pub clipboard_incognito: bool,
+    pub clipboard_scroll: usize,
+    pub shelf_items: Vec<ShelfItem>,
+    pub shelf_scroll: usize,
+    pub weather: Option<WeatherSnapshot>,
+    pub weather_unit: TempUnit,
+    pub weather_loading: bool,
+    pub weather_error: Option<String>,
+    pub drag_active: bool,
+    pub drag_pos_dip: Option<(f32, f32)>,
+    pub drop_burst_progress: f32,
+    pub drop_burst_origin_dip: Option<(f32, f32)>,
+    pub settings: AppSettings,
+    pub recent_clip: Option<ClipboardItem>,
+    pub oled_shift_dip: (f32, f32),
+    pub in_game_hidden: bool,
+    // Integrated Quick Ask & Game Bar + Smart Edge Peek
+    pub quick_ask: QuickAskModel,
+    pub gamebar: GameBarModel,
+    pub smart_peek_active: bool,
+    pub manual_peek: bool,
+    pub peek_hover_wake: bool,
+    pub(super) active_spring: SpringParams,
+}
+
+impl Default for IslandModel {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl IslandModel {
+    pub fn new() -> Self {
+        let (stage_w_dip, stage_h_dip) = stage_size_for_mode(StageMode::TightCompact);
+        let initial_pill = compute_target_pill_with_compact_w(
+            IslandState::Compact,
+            false,
+            COMPACT_MEDIA_W,
+            stage_w_dip,
+            TOP_PAD_NORMAL,
+            0.0,
+        );
+        Self {
+            state: IslandState::Compact,
+            return_state: IslandState::Compact,
+            theme: ThemeId::LiquidGlass,
+            hovered: false,
+            hovered_action: None,
+            hover_spring: Spring1D::new(0.0),
+            hover_pop_spring: Spring1D::new(0.0),
+            cursor_dip: None,
+            pill_spring: SpringRect::from_geometry(initial_pill),
+            toast: None,
+            app_launch: None,
+            media: MediaSnapshot::default(),
+            compact_media_w_dip: COMPACT_MEDIA_W,
+            last_compact_text: String::new(),
+            aura_phase: 0.0,
+            aura_bass: 0.0,
+            aura_mid: 0.0,
+            aura_high: 0.0,
+            playback_anchor_ms: 0,
+            playback_elapsed_sec: 0.0,
+            stage_w_dip,
+            stage_h_dip,
+            clock_text: String::from("00:00"),
+            private_mb: 0.0,
+            ws_mb: 0.0,
+            backdrop_mode: "Initializing",
+            active_tab: HubTab::Home,
+            clipboard_items: Vec::new(),
+            clipboard_filter: ClipboardFilter::All,
+            clipboard_incognito: false,
+            clipboard_scroll: 0,
+            shelf_items: Vec::new(),
+            shelf_scroll: 0,
+            weather: None,
+            weather_unit: TempUnit::Celsius,
+            weather_loading: false,
+            weather_error: None,
+            drag_active: false,
+            drag_pos_dip: None,
+            drop_burst_progress: 0.0,
+            drop_burst_origin_dip: None,
+            settings: AppSettings::default(),
+            recent_clip: None,
+            oled_shift_dip: (0.0, 0.0),
+            in_game_hidden: false,
+            quick_ask: QuickAskModel::new(),
+            gamebar: GameBarModel::new(),
+            smart_peek_active: false,
+            manual_peek: false,
+            peek_hover_wake: false,
+            active_spring: SPRING_COLLAPSE,
+        }
+    }
+
+    /// Frees Game Bar covers and game list memory immediately when closing `IslandState::GameBar`.
+    pub fn release_gamebar_resources(&mut self) {
+        self.gamebar.games.clear();
+        self.gamebar.games.shrink_to_fit();
+        self.gamebar.selected_game = 0;
+        self.gamebar.carousel_spring.snap(0.0);
+        self.gamebar.status_text.clear();
+        self.gamebar.hover_close = false;
+        self.gamebar.hover_tab = None;
+    }
+
+    /// Frees Quick Ask query, search hits, and AI response buffers immediately on close.
+    pub fn release_quick_ask_resources(&mut self) {
+        self.quick_ask.reset();
+    }
+
+    pub fn visible_clipboard_count(&self) -> usize {
+        self.clipboard_items
+            .len()
+            .saturating_sub(self.clipboard_scroll)
+            .min(CLIPBOARD_VISIBLE_ROWS)
+    }
+
+    pub fn visible_shelf_count(&self) -> usize {
+        self.shelf_items
+            .len()
+            .saturating_sub(self.shelf_scroll)
+            .min(SHELF_VISIBLE_TILES)
+    }
+
+    pub fn trigger_drop_burst(&mut self, origin_dip: Option<(f32, f32)>) {
+        self.drag_active = false;
+        self.drag_pos_dip = None;
+        self.drop_burst_origin_dip = origin_dip;
+        self.drop_burst_progress = 0.001;
+    }
+
+    pub fn effective_position_ms(&self) -> u64 {
+        if !self.media.has_media {
+            return 0;
+        }
+        let extra = if self.media.is_playing {
+            (self.playback_elapsed_sec.max(0.0) * 1000.0) as u64
+        } else {
+            0
+        };
+        let pos = self.playback_anchor_ms.saturating_add(extra);
+        if self.media.duration_ms > 0 {
+            pos.min(self.media.duration_ms)
+        } else {
+            pos
+        }
+    }
+
+    pub fn effective_accent(&self) -> ColorRgba {
+        if self.media.has_media {
+            if let Some(aura) = self.media.aura_color {
+                return aura;
+            }
+        }
+        theme_spec(self.theme).accent
+    }
+
+    /// Single-line compact media label (lyric ONLY when playing with synced lyrics).
+    pub fn active_compact_lyric_line(&self) -> Option<String> {
+        if !self.media.has_media {
+            return None;
+        }
+        let pos_ms = self.effective_position_ms();
+        Some(resolve_compact_lyric_text(
+            &self.media,
+            pos_ms,
+            self.settings.show_lyrics,
+        ))
+    }
+
+    /// Smoothly updates the compact media pill width to fit the current lyric verse.
+    pub fn set_compact_media_width(&mut self, width_dip: f32) {
+        let clamped = width_dip.clamp(COMPACT_MEDIA_MIN_W, COMPACT_MEDIA_MAX_W);
+        if (clamped - self.compact_media_w_dip).abs() < 1.0 {
+            return;
+        }
+        self.compact_media_w_dip = clamped;
+        if self.state == IslandState::Compact && self.media.has_media {
+            if (self.pill_spring.h.value - COMPACT_MEDIA_H).abs() < 8.0 {
+                self.active_spring = SPRING_LYRIC_GLIDE;
+            }
+            let target = compute_target_pill_with_compact_w(
+                IslandState::Compact,
+                true,
+                self.compact_media_w_dip,
+                self.stage_w_dip,
+                TOP_PAD_NORMAL,
+                0.0,
+            );
+            self.pill_spring.set_target(target);
+        }
+    }
+
+    /// Advances smoothed bass/mid/high audio-reactive aura envelopes and drift phase.
+    pub fn update_audio_aura(&mut self, dt_sec: f32) {
+        let dt = dt_sec.clamp(0.0, 0.1);
+        let (raw_b, raw_m, raw_h) = if self.media.has_media && self.media.is_playing {
+            let bars = self.media.audio_bars;
+            (
+                (bars[0] * 0.60 + bars[1] * 0.40).clamp(0.0, 1.0),
+                (bars[2] * 0.65 + bars[3] * 0.35).clamp(0.0, 1.0),
+                bars[4].clamp(0.0, 1.0),
+            )
+        } else {
+            (0.0, 0.0, 0.0)
+        };
+        let smooth = |cur: &mut f32, raw: f32| {
+            let alpha = if raw > *cur { 0.38 } else { 0.14 };
+            *cur += (raw - *cur) * alpha;
+        };
+        smooth(&mut self.aura_bass, raw_b);
+        smooth(&mut self.aura_mid, raw_m);
+        smooth(&mut self.aura_high, raw_h);
+        if self.media.has_media && self.media.is_playing {
+            self.aura_phase = (self.aura_phase
+                + dt * (0.95 + self.aura_bass * 1.45 + self.aura_mid * 0.75))
+                % std::f32::consts::TAU;
+        }
+    }
+
+    /// Updates media state and widens/shrinks the compact pill smoothly on `has_media` changes.
+    pub fn apply_media_snapshot(&mut self, snap: MediaSnapshot) {
+        let had_media = self.media.has_media;
+        let has_media = snap.has_media;
+        self.playback_anchor_ms = snap.position_ms;
+        self.playback_elapsed_sec = 0.0;
+        self.media = snap;
+
+        if !has_media {
+            self.compact_media_w_dip = COMPACT_MEDIA_W;
+            self.last_compact_text.clear();
+            self.aura_bass = 0.0;
+            self.aura_mid = 0.0;
+            self.aura_high = 0.0;
+        }
+
+        if had_media != has_media && self.state == IslandState::Compact {
+            let needed = if has_media {
+                StageMode::TightCompactMedia
+            } else {
+                StageMode::TightCompact
+            };
+            let (sw, sh) = stage_size_for_mode(needed);
+            if sw > self.stage_w_dip {
+                self.sync_stage_size(sw, sh);
+            }
+            self.active_spring = SPRING_EXPAND;
+            let target = compute_target_pill_with_compact_w(
+                IslandState::Compact,
+                has_media,
+                self.compact_media_w_dip,
+                self.stage_w_dip,
+                TOP_PAD_NORMAL,
+                0.0,
+            );
+            self.pill_spring.set_target(target);
+        }
+    }
+}

@@ -1,0 +1,252 @@
+//! Unit tests for the IslandModel state machine, morphs, Quick Ask, Game Bar, and OLED aura.
+
+use super::*;
+use crate::gaming::{GameEntry, GAMEBAR_H, GAMEBAR_W};
+use crate::layout::{
+    compute_compact_media_width, compute_stage_bounds, compute_stage_bounds_for_mode,
+    compute_target_pill, hit_test_expanded, rounded_rect_contains, stage_size_for_mode,
+    ExpandedAction, ExpandedButtons, RectF, ScreenRect, StageMode, COMPACT_H, COMPACT_MEDIA_MAX_W,
+    COMPACT_MEDIA_MIN_W, COMPACT_MEDIA_W, COMPACT_W, EXPANDED_H, EXPANDED_W, HOVER_POP_H,
+    HOVER_POP_W, OVERSHOOT_PAD, PEEK_H, PEEK_W, QUICK_ASK_H, QUICK_ASK_W, SHADOW_MARGIN,
+    TOP_MARGIN,
+};
+use crate::media::MediaSnapshot;
+use crate::motion::{Spring1D, SPRING_COLLAPSE, SPRING_EXPAND, SPRING_LYRIC_GLIDE};
+use crate::theme::ThemeId;
+
+#[test]
+fn spring_converges_and_settles() {
+    let mut s = Spring1D::new(0.0);
+    s.set_target(100.0);
+    for _ in 0..240 {
+        s.step(1.0 / 60.0, SPRING_EXPAND);
+    }
+    assert!(s.is_settled(0.2, 0.5), "spring did not settle: {s:?}");
+    assert!((s.value - 100.0).abs() < 0.2);
+}
+
+#[test]
+fn rounded_rect_hit_test_rejects_corners() {
+    let r = RectF::new(10.0, 10.0, 100.0, 40.0);
+    assert!(rounded_rect_contains(r, 20.0, 60.0, 30.0));
+    assert!(!rounded_rect_contains(r, 20.0, 11.0, 11.0));
+    assert!(!rounded_rect_contains(r, 20.0, 5.0, 30.0));
+}
+
+#[test]
+fn stage_shrinks_when_settled_compact_and_expands_for_hub() {
+    let screen = ScreenRect {
+        left: 0,
+        top: 0,
+        width: 2560,
+        height: 1440,
+    };
+    let (cx, _cy, cw, ch) = compute_stage_bounds(IslandState::Compact, true, screen, 1.0, 0.0);
+    let (ex, _ey, ew, eh) = compute_stage_bounds(IslandState::Expanded, true, screen, 1.0, 0.0);
+    assert!(cw < ew);
+    assert!(ch < eh);
+    assert_eq!(cw as f32, COMPACT_W + 76.0 + HOVER_POP_W + SHADOW_MARGIN * 2.0);
+    assert_eq!(ch as f32, COMPACT_H + HOVER_POP_H + SHADOW_MARGIN * 2.0 + TOP_MARGIN);
+    assert_eq!(ew as f32, EXPANDED_W + OVERSHOOT_PAD * 2.0 + SHADOW_MARGIN * 2.0);
+    assert_eq!(eh as f32, EXPANDED_H + OVERSHOOT_PAD * 2.0 + SHADOW_MARGIN * 2.0 + TOP_MARGIN);
+    assert_eq!(cx + cw / 2, 1280);
+    assert_eq!(ex + ew / 2, 1280);
+}
+
+#[test]
+fn hovering_compact_then_expanding_always_requests_full_stage() {
+    let mut model = IslandModel::new();
+    assert_eq!(model.required_stage_mode(), StageMode::TightCompact);
+    model.set_hovered(true);
+    model.step(1.0 / 60.0);
+    assert!(model.hover_pop_spring.value > 0.0);
+    assert_eq!(model.required_stage_mode(), StageMode::TightCompact);
+
+    model.transition_to(IslandState::Expanded);
+    assert_eq!(model.required_stage_mode(), StageMode::FullStage);
+    assert!(model.wants_max_stage());
+}
+
+#[test]
+fn expand_overshoot_fits_inside_full_stage() {
+    let mut model = IslandModel::new();
+    model.transition_to(IslandState::Expanded);
+    let (sw, sh) = stage_size_for_mode(StageMode::FullStage);
+    let mut max_w = 0.0f32;
+    let mut max_h = 0.0f32;
+    while model.step(1.0 / 60.0) {
+        let r = model.current_pill().rect;
+        max_w = max_w.max(r.w);
+        max_h = max_h.max(r.h);
+        assert!(r.x >= 0.0 && r.right() <= sw, "horizontal clip: {r:?} in {sw}");
+        assert!(r.y >= 0.0 && r.bottom() <= sh, "vertical clip: {r:?} in {sh}");
+    }
+    assert!(max_w > EXPANDED_W);
+    assert!(max_h > EXPANDED_H);
+}
+
+#[test]
+fn media_widens_compact_pill_and_enables_media_buttons() {
+    let mut model = IslandModel::new();
+    let snap = MediaSnapshot {
+        has_media: true,
+        is_playing: true,
+        title: "15 Step".into(),
+        artist: "Radiohead".into(),
+        ..Default::default()
+    };
+    model.apply_media_snapshot(snap);
+    while model.step(1.0 / 60.0) {}
+    assert!((model.current_pill().rect.w - COMPACT_MEDIA_W).abs() < 0.5);
+    assert_eq!(model.required_stage_mode(), StageMode::TightCompactMedia);
+
+    let (sw, _) = stage_size_for_mode(StageMode::FullStage);
+    let pill = compute_target_pill(IslandState::Expanded, sw, SHADOW_MARGIN).rect;
+    let btns = ExpandedButtons::for_pill(pill);
+    assert_eq!(
+        hit_test_expanded(pill, true, btns.media_play.center_x(), btns.media_play.center_y()),
+        Some(ExpandedAction::MediaPlayPause)
+    );
+    assert_eq!(
+        hit_test_expanded(pill, false, btns.media_play.center_x(), btns.media_play.center_y()),
+        None
+    );
+}
+
+#[test]
+fn full_state_cycle_and_toast_expiry() {
+    let mut model = IslandModel::new();
+    model.transition_to(IslandState::Expanded);
+    while model.step(1.0 / 60.0) {}
+    assert!((model.current_pill().rect.w - EXPANDED_W).abs() < 0.5);
+
+    model.transition_to(IslandState::Peek);
+    while model.step(1.0 / 60.0) {}
+    assert!((model.current_pill().rect.w - PEEK_W).abs() < 0.5);
+    assert!((model.current_pill().rect.h - PEEK_H).abs() < 0.5);
+    assert_eq!(model.required_stage_mode(), StageMode::TightPeek);
+
+    let screen = ScreenRect { left: 0, top: 0, width: 2560, height: 1440 };
+    let (_px, py, _pw, _ph) = compute_stage_bounds_for_mode(StageMode::TightPeek, screen, 1.0, 0.0);
+    let (_cx, cy, _cw, _ch) = compute_stage_bounds_for_mode(StageMode::TightCompact, screen, 1.0, 0.0);
+    assert_eq!(py, screen.top);
+    assert_eq!(cy, screen.top);
+
+    model.trigger_toast("Hi", "Test", 1.0);
+    for _ in 0..200 {
+        if !model.step(1.0 / 60.0) {
+            break;
+        }
+    }
+    assert_eq!(model.state, IslandState::Peek);
+    assert!(model.toast.is_none());
+}
+
+#[test]
+fn gamebar_morph_fits_stage_and_releases_resources() {
+    let mut model = IslandModel::new();
+    model.gamebar.set_games(vec![GameEntry {
+        appid: "1".into(),
+        title: "Test Game".into(),
+        playtime_minutes: 60,
+        last_played: 10,
+        cover_path: String::new(),
+        launch_uri: String::new(),
+        store: "steam".into(),
+        cover: None,
+        accent: None,
+    }]);
+    model.transition_to(IslandState::GameBar);
+    assert_eq!(model.required_stage_mode(), StageMode::GameBarStage);
+    let (sw, sh) = stage_size_for_mode(StageMode::GameBarStage);
+    while model.step(1.0 / 60.0) {
+        let r = model.current_pill().rect;
+        assert!(r.x >= 0.0 && r.right() <= sw, "gamebar horiz clip: {r:?} in {sw}");
+        assert!(r.y >= 0.0 && r.bottom() <= sh, "gamebar vert clip: {r:?} in {sh}");
+    }
+    assert!((model.current_pill().rect.w - GAMEBAR_W).abs() < 0.5);
+    assert!((model.current_pill().rect.h - GAMEBAR_H).abs() < 0.5);
+
+    model.release_gamebar_resources();
+    assert!(model.gamebar.games.is_empty());
+    model.transition_to(IslandState::Compact);
+    while model.step(1.0 / 60.0) {}
+    assert_eq!(model.required_stage_mode(), StageMode::TightCompact);
+}
+
+#[test]
+fn quick_ask_morph_fits_stage_and_releases_resources() {
+    let mut model = IslandModel::new();
+    model.quick_ask.query = "100 usd a mxn".into();
+    model.quick_ask.ai_text = "Respuesta temporal".into();
+    model.quick_ask.local_hits.push(QuickAskHit {
+        name: "Notepad".into(),
+        subtitle: "App".into(),
+        path: "notepad.exe".into(),
+    });
+    model.transition_to(IslandState::QuickAsk);
+    assert_eq!(model.required_stage_mode(), StageMode::QuickAskStage);
+    let (sw, sh) = stage_size_for_mode(StageMode::QuickAskStage);
+    while model.step(1.0 / 60.0) {
+        let r = model.current_pill().rect;
+        assert!(r.x >= 0.0 && r.right() <= sw, "quick_ask horiz clip: {r:?} in {sw}");
+        assert!(r.y >= 0.0 && r.bottom() <= sh, "quick_ask vert clip: {r:?} in {sh}");
+    }
+    assert!((model.current_pill().rect.w - QUICK_ASK_W).abs() < 0.5);
+    assert!((model.current_pill().rect.h - QUICK_ASK_H).abs() < 0.5);
+
+    model.release_quick_ask_resources();
+    assert!(model.quick_ask.query.is_empty());
+    assert!(model.quick_ask.ai_text.is_empty());
+    assert!(model.quick_ask.local_hits.is_empty());
+    assert_eq!(model.quick_ask.query.capacity(), 0);
+    assert_eq!(model.quick_ask.local_hits.capacity(), 0);
+    model.transition_to(IslandState::Compact);
+    while model.step(1.0 / 60.0) {}
+    assert_eq!(model.required_stage_mode(), StageMode::TightCompact);
+}
+
+#[test]
+fn oled_theme_supports_album_aura_without_backdrop_blur() {
+    assert!(!ThemeId::OledPure.uses_backdrop_blur());
+    assert!(ThemeId::OledPure.supports_album_aura());
+    assert!(ThemeId::AlbumAura.supports_album_aura());
+    assert!(!ThemeId::LiquidGlass.supports_album_aura());
+}
+
+#[test]
+fn compact_media_width_clamps_and_buckets() {
+    assert_eq!(compute_compact_media_width(0.0), COMPACT_MEDIA_MIN_W);
+    assert_eq!(compute_compact_media_width(40.0), COMPACT_MEDIA_MIN_W);
+    let mid = compute_compact_media_width(221.0);
+    assert_eq!(mid, 284.0);
+    assert_eq!(compute_compact_media_width(900.0), COMPACT_MEDIA_MAX_W);
+}
+
+#[test]
+fn lyric_glide_and_collapse_preserve_dynamic_width() {
+    let mut model = IslandModel::new();
+    model.apply_media_snapshot(MediaSnapshot {
+        has_media: true,
+        is_playing: true,
+        title: "All I Need".into(),
+        artist: "Radiohead".into(),
+        ..Default::default()
+    });
+    while model.step(1.0 / 60.0) {}
+
+    model.set_compact_media_width(412.0);
+    assert_eq!(model.active_spring, SPRING_LYRIC_GLIDE);
+    while model.step(1.0 / 60.0) {}
+    assert!((model.current_pill().rect.w - 412.0).abs() < 0.5);
+
+    model.transition_to(IslandState::Expanded);
+    while model.step(1.0 / 60.0) {}
+    model.transition_to(IslandState::Compact);
+    model.step(1.0 / 60.0);
+    assert_eq!(model.active_spring, SPRING_COLLAPSE);
+    model.set_compact_media_width(380.0);
+    assert_eq!(model.active_spring, SPRING_COLLAPSE);
+    while model.step(1.0 / 60.0) {}
+    assert!((model.current_pill().rect.w - 380.0).abs() < 0.5);
+}

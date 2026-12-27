@@ -1,0 +1,391 @@
+//! State transitions, StageMode requirements, hover/pop geometry, toasts, and spring stepping.
+
+use crate::app_launch::{AppLaunchData, AppLaunchSpec};
+use crate::layout::{
+    compute_target_pill_with_compact_w, stage_size_for_mode, ExpandedAction, PillGeometry, RectF,
+    StageMode, COMPACT_MEDIA_H, COMPACT_MEDIA_MAX_W, COMPACT_W, EXPANDED_H, EXPANDED_W,
+    QUICK_ASK_H, QUICK_ASK_W, TOP_PAD_NORMAL,
+};
+use crate::motion::{
+    SPRING_COLLAPSE, SPRING_EXPAND, SPRING_GAMEBAR, SPRING_HOVER, SPRING_HOVER_POP, SPRING_PEEK,
+    SPRING_TOAST,
+};
+use crate::theme::ColorRgba;
+
+use super::{IslandModel, IslandState, ToastData, ToastKind};
+
+impl IslandModel {
+    /// Returns the rendered pill geometry with elastic hover pop-up or 4-phase AppLaunch curve.
+    pub fn current_pill(&self) -> PillGeometry {
+        if self.state == IslandState::AppLaunch {
+            if let Some(ref launch) = self.app_launch {
+                let f = launch.frame();
+                return PillGeometry {
+                    rect: f.rect,
+                    radius: f.radius,
+                };
+            }
+        }
+        let base = self.pill_spring.current();
+        let pop = self.hover_pop_spring.value;
+        if pop.abs() < 0.001 || !matches!(self.state, IslandState::Compact | IslandState::Peek) {
+            return base;
+        }
+        let (dw, dh, dy) = match self.state {
+            IslandState::Compact => (16.0 * pop, 5.0 * pop, 1.5 * pop),
+            IslandState::Peek => (8.0 * pop, 1.5 * pop, 0.0),
+            IslandState::Expanded
+            | IslandState::QuickAsk
+            | IslandState::GameBar
+            | IslandState::Toast
+            | IslandState::AppLaunch => (0.0, 0.0, 0.0),
+        };
+        let w = (base.rect.w + dw).max(12.0);
+        let h = (base.rect.h + dh).max(4.0);
+        let r = (base.radius + dh * 0.5).clamp(0.0, w.min(h) * 0.5);
+        PillGeometry {
+            rect: RectF::new(
+                base.rect.center_x() - w * 0.5,
+                base.rect.center_y() - h * 0.5 + dy,
+                w,
+                h,
+            ),
+            radius: r,
+        }
+    }
+
+    /// Exact `StageMode` required for the current state and pill spring.
+    pub fn required_stage_mode(&self) -> StageMode {
+        if self.state == IslandState::GameBar {
+            return StageMode::GameBarStage;
+        }
+        if self.state == IslandState::QuickAsk {
+            return StageMode::QuickAskStage;
+        }
+        if !self.pill_spring.is_settled() {
+            if self.pill_spring.w.value > QUICK_ASK_W + 40.0
+                || self.pill_spring.h.value > QUICK_ASK_H + 30.0
+            {
+                return StageMode::GameBarStage;
+            }
+            if self.pill_spring.w.value > EXPANDED_W + 40.0
+                || self.pill_spring.h.value > EXPANDED_H + 30.0
+            {
+                return StageMode::QuickAskStage;
+            }
+            if matches!(self.state, IslandState::Compact | IslandState::Peek)
+                && self.pill_spring.h.value <= COMPACT_MEDIA_H + 14.0
+                && self.pill_spring.w.value <= COMPACT_MEDIA_MAX_W
+            {
+                return if self.media.has_media || self.pill_spring.w.value > COMPACT_W + 60.0 {
+                    StageMode::TightCompactMedia
+                } else {
+                    StageMode::TightCompact
+                };
+            }
+            return StageMode::FullStage;
+        }
+        match self.state {
+            IslandState::Peek => StageMode::TightPeek,
+            IslandState::Compact if self.media.has_media => StageMode::TightCompactMedia,
+            IslandState::Compact => StageMode::TightCompact,
+            IslandState::Expanded | IslandState::Toast | IslandState::AppLaunch => {
+                StageMode::FullStage
+            }
+            IslandState::QuickAsk => StageMode::QuickAskStage,
+            IslandState::GameBar => StageMode::GameBarStage,
+        }
+    }
+
+    pub fn is_settled(&self) -> bool {
+        self.pill_spring.is_settled()
+            && self.hover_spring.is_settled(0.004, 0.02)
+            && self.hover_pop_spring.is_settled(0.004, 0.02)
+            && !matches!(self.state, IslandState::Toast | IslandState::AppLaunch)
+            && self.drop_burst_progress <= 0.0
+            && (self.state != IslandState::GameBar
+                || (self.gamebar.carousel_spring.is_settled(0.002, 0.008)
+                    && self.gamebar.focus_pop_spring.is_settled(0.003, 0.01)))
+    }
+
+    pub fn needs_animation_timer(&self) -> bool {
+        !self.is_settled()
+    }
+
+    pub fn wants_max_stage(&self) -> bool {
+        matches!(
+            self.required_stage_mode(),
+            StageMode::FullStage | StageMode::QuickAskStage | StageMode::GameBarStage
+        )
+    }
+
+    pub fn sync_stage_size(&mut self, new_w: f32, new_h: f32) {
+        if (new_w - self.stage_w_dip).abs() < 0.01 && (new_h - self.stage_h_dip).abs() < 0.01 {
+            return;
+        }
+        let old_w = self.stage_w_dip;
+        self.stage_w_dip = new_w;
+        self.stage_h_dip = new_h;
+        self.pill_spring.rebase_center_x(old_w, new_w);
+        if let Some((cx, cy)) = self.cursor_dip {
+            self.cursor_dip = Some((cx + (new_w - old_w) * 0.5, cy));
+        }
+        let target = compute_target_pill_with_compact_w(
+            self.state,
+            self.media.has_media,
+            self.compact_media_w_dip,
+            new_w,
+            TOP_PAD_NORMAL,
+            0.0,
+        );
+        self.pill_spring.set_target(target);
+    }
+
+    pub fn snap_to_state(&mut self, next: IslandState) {
+        self.state = next;
+        if next != IslandState::Toast {
+            self.toast = None;
+        }
+        if next != IslandState::AppLaunch {
+            self.app_launch = None;
+        }
+        let mode = match next {
+            IslandState::GameBar => StageMode::GameBarStage,
+            IslandState::QuickAsk => StageMode::QuickAskStage,
+            IslandState::Expanded | IslandState::Toast | IslandState::AppLaunch => {
+                StageMode::FullStage
+            }
+            IslandState::Peek => StageMode::TightPeek,
+            IslandState::Compact if self.media.has_media => StageMode::TightCompactMedia,
+            IslandState::Compact => StageMode::TightCompact,
+        };
+        let (sw, sh) = stage_size_for_mode(mode);
+        self.stage_w_dip = sw;
+        self.stage_h_dip = sh;
+        let target = compute_target_pill_with_compact_w(
+            next,
+            self.media.has_media,
+            self.compact_media_w_dip,
+            sw,
+            TOP_PAD_NORMAL,
+            0.0,
+        );
+        self.pill_spring.snap(target);
+        self.hover_pop_spring.snap(0.0);
+    }
+
+    pub fn transition_to(&mut self, next: IslandState) {
+        if next != IslandState::Toast {
+            self.toast = None;
+        }
+        if next != IslandState::AppLaunch {
+            self.app_launch = None;
+        }
+        let params = match next {
+            IslandState::Expanded | IslandState::QuickAsk => SPRING_EXPAND,
+            IslandState::GameBar => SPRING_GAMEBAR,
+            IslandState::Peek => SPRING_PEEK,
+            IslandState::Toast | IslandState::AppLaunch => SPRING_TOAST,
+            IslandState::Compact => SPRING_COLLAPSE,
+        };
+        self.active_spring = params;
+        self.state = next;
+
+        if next == IslandState::GameBar {
+            let (gw, gh) = stage_size_for_mode(StageMode::GameBarStage);
+            self.sync_stage_size(gw, gh);
+            self.hover_pop_spring.set_target(0.0);
+        } else if next == IslandState::QuickAsk {
+            let (qw, qh) = stage_size_for_mode(StageMode::QuickAskStage);
+            self.sync_stage_size(qw, qh);
+            self.hover_pop_spring.set_target(0.0);
+        } else if matches!(
+            next,
+            IslandState::Expanded | IslandState::Toast | IslandState::AppLaunch
+        ) {
+            let (mw, mh) = stage_size_for_mode(StageMode::FullStage);
+            self.sync_stage_size(mw, mh);
+            self.hover_pop_spring.set_target(0.0);
+        }
+        if next != IslandState::Expanded {
+            self.hovered_action = None;
+        }
+        let target = compute_target_pill_with_compact_w(
+            next,
+            self.media.has_media,
+            self.compact_media_w_dip,
+            self.stage_w_dip,
+            TOP_PAD_NORMAL,
+            0.0,
+        );
+        self.pill_spring.set_target(target);
+    }
+
+    pub fn set_hovered(&mut self, hovered: bool) {
+        if self.hovered == hovered {
+            return;
+        }
+        self.hovered = hovered;
+        let target = if hovered { 1.0 } else { 0.0 };
+        self.hover_spring.set_target(target);
+        if matches!(self.state, IslandState::Compact | IslandState::Peek) {
+            self.hover_pop_spring.set_target(target);
+        } else {
+            self.hover_pop_spring.set_target(0.0);
+        }
+        if !hovered {
+            self.cursor_dip = None;
+            self.hovered_action = None;
+        }
+    }
+
+    pub fn trigger_toast(
+        &mut self,
+        title: impl Into<String>,
+        subtitle: impl Into<String>,
+        duration_sec: f32,
+    ) {
+        self.trigger_toast_kind(title, subtitle, duration_sec, ToastKind::Info, None, None);
+    }
+
+    pub fn trigger_toast_kind(
+        &mut self,
+        title: impl Into<String>,
+        subtitle: impl Into<String>,
+        duration_sec: f32,
+        kind: ToastKind,
+        accent: Option<ColorRgba>,
+        action_path: Option<String>,
+    ) {
+        if !matches!(self.state, IslandState::Toast | IslandState::AppLaunch) {
+            self.return_state = self.state;
+        }
+        self.app_launch = None;
+        self.toast = Some(ToastData::with_kind(
+            title,
+            subtitle,
+            duration_sec,
+            kind,
+            accent,
+            action_path,
+        ));
+        self.transition_to(IslandState::Toast);
+    }
+
+    pub fn trigger_app_launch(&mut self, spec: AppLaunchSpec) {
+        let prev_state = if !matches!(self.state, IslandState::Toast | IslandState::AppLaunch) {
+            self.return_state = self.state;
+            self.state
+        } else {
+            self.return_state
+        };
+        let start_geom = self.current_pill();
+        self.toast = None;
+        self.state = IslandState::AppLaunch;
+        let (mw, mh) = stage_size_for_mode(StageMode::FullStage);
+        let old_w = self.stage_w_dip;
+        if (mw - old_w).abs() > 0.01 || (mh - self.stage_h_dip).abs() > 0.01 {
+            self.stage_w_dip = mw;
+            self.stage_h_dip = mh;
+            if let Some((cx, cy)) = self.cursor_dip {
+                self.cursor_dip = Some((cx + (mw - old_w) * 0.5, cy));
+            }
+        }
+        let delta_x = (mw - old_w) * 0.5;
+        let start_rect = RectF::new(
+            start_geom.rect.x + delta_x,
+            start_geom.rect.y,
+            start_geom.rect.w,
+            start_geom.rect.h,
+        );
+        let end_rect = compute_target_pill_with_compact_w(
+            prev_state,
+            self.media.has_media,
+            self.compact_media_w_dip,
+            self.stage_w_dip,
+            TOP_PAD_NORMAL,
+            0.0,
+        )
+        .rect;
+        self.hover_pop_spring.snap(0.0);
+        self.hovered_action = None;
+        self.app_launch = Some(AppLaunchData::from_spec(spec, start_rect, end_rect));
+    }
+
+    /// Handles UI-only expanded actions; platform-backed actions are dispatched by `ailand-platform`.
+    pub fn handle_expanded_action(&mut self, action: ExpandedAction) {
+        if let ExpandedAction::SelectTab(tab) = action {
+            if self.active_tab != tab {
+                self.active_tab = tab;
+                self.hovered_action = None;
+            }
+        }
+    }
+
+    pub fn step(&mut self, dt_sec: f32) -> bool {
+        let clamped_dt = dt_sec.clamp(0.0, 0.033);
+        let pill_active = self.pill_spring.step(clamped_dt, self.active_spring);
+
+        self.hover_spring.step(clamped_dt, SPRING_HOVER);
+        let hover_active = !self.hover_spring.settle_if_close(0.004, 0.02);
+
+        self.hover_pop_spring.step(clamped_dt, SPRING_HOVER_POP);
+        let pop_active = !self.hover_pop_spring.settle_if_close(0.004, 0.02);
+
+        let gamebar_active = if self.state == IslandState::GameBar {
+            self.gamebar.step(clamped_dt)
+        } else {
+            false
+        };
+
+        let mut toast_active = false;
+        if self.state == IslandState::Toast {
+            if let Some(toast) = self.toast.as_mut() {
+                toast.remaining_sec -= clamped_dt;
+                if toast.remaining_sec <= 0.0 {
+                    let back = self.return_state;
+                    self.transition_to(back);
+                    return true;
+                }
+                toast_active = true;
+            } else {
+                let back = self.return_state;
+                self.transition_to(back);
+                return true;
+            }
+        } else if self.state == IslandState::AppLaunch {
+            if let Some(launch) = self.app_launch.as_mut() {
+                launch.elapsed_sec += clamped_dt;
+                if launch.elapsed_sec >= launch.total_sec {
+                    let back = self.return_state;
+                    let end_rect = launch.end_rect;
+                    self.app_launch = None;
+                    self.transition_to(back);
+                    self.pill_spring.snap(PillGeometry {
+                        rect: end_rect,
+                        radius: end_rect.h * 0.5,
+                    });
+                    return true;
+                }
+                toast_active = true;
+            } else {
+                let back = self.return_state;
+                self.transition_to(back);
+                return true;
+            }
+        }
+
+        let mut burst_active = false;
+        if self.drop_burst_progress > 0.0 {
+            self.drop_burst_progress += clamped_dt / 0.48;
+            if self.drop_burst_progress >= 1.0 {
+                self.drop_burst_progress = 0.0;
+                self.drop_burst_origin_dip = None;
+            } else {
+                burst_active = true;
+            }
+        }
+
+        pill_active || hover_active || pop_active || gamebar_active || toast_active || burst_active
+    }
+}

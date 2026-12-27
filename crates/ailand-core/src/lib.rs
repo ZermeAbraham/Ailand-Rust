@@ -41,8 +41,8 @@ pub use layout::{
     StageMode, WeatherLayout, COMPACT_H, COMPACT_MEDIA_H, COMPACT_MEDIA_MAX_W, COMPACT_MEDIA_MIN_W,
     COMPACT_MEDIA_RADIUS, COMPACT_MEDIA_W, COMPACT_RADIUS, COMPACT_W, EXPANDED_H, EXPANDED_RADIUS,
     EXPANDED_W, HOVER_POP_H, HOVER_POP_W, OVERSHOOT_PAD, PEEK_H, PEEK_MEDIA_H, PEEK_MEDIA_W,
-    PEEK_RADIUS, PEEK_W, SHADOW_MARGIN, TOAST_H, TOAST_RADIUS, TOAST_W, TOP_MARGIN,
-    TOP_PAD_NORMAL,
+    PEEK_RADIUS, PEEK_W, QUICK_ASK_H, QUICK_ASK_RADIUS, QUICK_ASK_W, SHADOW_MARGIN, TOAST_H,
+    TOAST_RADIUS, TOAST_W, TOP_MARGIN, TOP_PAD_NORMAL,
 };
 pub use media::{
     active_lyric_at, build_aura_wash, extract_aura_palette, extract_dominant_color,
@@ -60,5 +60,5 @@ pub use productivity::{
     WeatherHour, WeatherIcon, WeatherSnapshot, CLIPBOARD_VISIBLE_ROWS, SHELF_VISIBLE_TILES,
 };
 pub use settings::{AppSettings, SettingsSection};
-pub use state::{IslandModel, IslandState, ToastData, ToastKind};
+pub use state::{IslandModel, IslandState, QuickAskHit, QuickAskModel, ToastData, ToastKind};
 pub use theme::{theme_spec, ColorRgba, ThemeId, ThemeSpec};

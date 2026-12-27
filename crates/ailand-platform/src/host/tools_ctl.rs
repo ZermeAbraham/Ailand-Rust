@@ -1,66 +1,328 @@
-//! Lazy Phase D tool controllers: Quick Ask (0 MB closed), Screenshot + WinRT OCR (0 MB closed),
-//! and on-demand GitHub Releases auto-updater check.
+//! In-island Quick Ask controller (`IslandState::QuickAsk` — zero extra windows, 0 MB closed),
+//! lazy Screenshot + WinRT OCR overlay controller, and on-demand GitHub Releases updater check.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
+use std::sync::Arc;
 
-use ailand_core::{HubTab, ToastKind};
+use ailand_core::{evaluate_quick_query, HubTab, IslandState, QuickAskHit, ToastKind};
 use ailand_gaming::copy_otp_excluded;
-use ailand_productivity::check_github_release;
+use ailand_productivity::{
+    check_github_release, search_local_shortcuts, spawn_gemini_sse, GeminiStreamEvent, ShelfService,
+};
+use ailand_render::QuickAskHitAction;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, GetClipboardData, OpenClipboard,
+};
+use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetWindowLongPtrW, PostMessageW, SetForegroundWindow, SetWindowLongPtrW, ShowWindow,
+    GWL_EXSTYLE, SW_SHOWNOACTIVATE, WS_EX_NOACTIVATE,
+};
 
-use crate::quick_ask_win::{QuickAskEvent, QuickAskWindow};
 use crate::screenshot_win::{ScreenshotEvent, ScreenshotWindow};
 
 use super::{AppState, AsyncToast, WM_APP_ASYNC_TOAST, WM_APP_QUICK_ASK, WM_APP_SCREENSHOT};
 
 const SECRET_GEMINI_KEY: &str = "gemini_api_key";
+const CF_UNICODETEXT: u32 = 13;
+const VK_BACK: usize = 0x08;
+const VK_RETURN: usize = 0x0D;
+const VK_ESCAPE: usize = 0x1B;
+const VK_UP: usize = 0x26;
+const VK_DOWN: usize = 0x28;
+const VK_C: usize = 0x43;
+const VK_V: usize = 0x56;
+
+fn read_clipboard_text_simple(hwnd: HWND) -> Option<String> {
+    unsafe {
+        if OpenClipboard(Some(hwnd)).is_err() {
+            return None;
+        }
+        let h = GetClipboardData(CF_UNICODETEXT).ok();
+        let out = h.and_then(|handle| {
+            let mem = windows::Win32::Foundation::HGLOBAL(handle.0);
+            let ptr = GlobalLock(mem) as *const u16;
+            if ptr.is_null() {
+                return None;
+            }
+            let mut len = 0usize;
+            while len < 512 && *ptr.add(len) != 0 {
+                len += 1;
+            }
+            let slice = std::slice::from_raw_parts(ptr, len);
+            let s = String::from_utf16_lossy(slice);
+            let _ = GlobalUnlock(mem);
+            Some(s)
+        });
+        let _ = CloseClipboard();
+        out
+    }
+}
 
 impl AppState {
-    pub(super) fn open_quick_ask(&mut self, initial_query: &str) {
-        if let Some(ref qa) = self.quick_ask_win {
-            qa.focus();
-            return;
-        }
-        let gemini_key = self
-            .ensure_storage()
-            .and_then(|db| db.get_secret(SECRET_GEMINI_KEY));
-        let (tx, rx) = mpsc::channel();
-        if let Ok(qa) = QuickAskWindow::open(
-            self.hwnd,
-            WM_APP_QUICK_ASK,
-            tx,
-            self.screen,
-            self.dpi,
-            self.scale,
-            self.backend,
-            self.model.theme,
-            gemini_key,
-            initial_query,
-        ) {
-            self.quick_ask_win = Some(qa);
-            self.quick_ask_rx = Some(rx);
+    // ── Integrated Quick Ask (`IslandState::QuickAsk`) ───────────────────────
+
+    pub(super) fn toggle_quick_ask(&mut self, initial_query: &str) {
+        if self.model.state == IslandState::QuickAsk {
+            self.close_quick_ask();
+        } else {
+            self.open_quick_ask(initial_query);
         }
     }
 
-    pub(super) fn on_quick_ask_events(&mut self) {
-        let evs: Vec<QuickAskEvent> = match self.quick_ask_rx.as_ref() {
+    pub(super) fn open_quick_ask(&mut self, initial_query: &str) {
+        if self.model.in_game_hidden {
+            self.model.in_game_hidden = false;
+            unsafe {
+                let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+            }
+        }
+        let key = if self.demo_mode {
+            None
+        } else {
+            self.ensure_storage()
+                .and_then(|db| db.get_secret(SECRET_GEMINI_KEY))
+        };
+        let has_key = key.as_ref().is_some_and(|k| !k.trim().is_empty());
+        self.quick_ask_api_key = key;
+        self.quick_ask_was_active = false;
+        self.cancel_quick_ask_stream();
+
+        self.model.quick_ask.reset();
+        self.model.quick_ask.gemini_configured = has_key;
+        self.model.quick_ask.query = initial_query.to_string();
+        self.model.quick_ask.status = String::from("Esc cerrar · Enter preguntar o abrir");
+        self.recompute_quick_ask_local();
+
+        unsafe {
+            let ex = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE);
+            SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, ex & !(WS_EX_NOACTIVATE.0 as isize));
+            let _ = SetForegroundWindow(self.hwnd);
+        }
+        self.transition_to(IslandState::QuickAsk);
+    }
+
+    pub(super) fn on_exiting_quick_ask(&mut self) {
+        self.cancel_quick_ask_stream();
+        self.quick_ask_api_key = None;
+        self.quick_ask_was_active = false;
+        self.model.release_quick_ask_resources();
+        unsafe {
+            let ex = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE);
+            SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, ex | (WS_EX_NOACTIVATE.0 as isize));
+        }
+        self.trim_idle_resources();
+    }
+
+    pub(super) fn close_quick_ask(&mut self) {
+        if self.model.state != IslandState::QuickAsk {
+            return;
+        }
+        let back = self.idle_return_state();
+        self.transition_to(back);
+    }
+
+    fn cancel_quick_ask_stream(&mut self) {
+        if let Some(c) = self.quick_ask_cancel.take() {
+            c.store(true, Ordering::Relaxed);
+        }
+        self.quick_ask_ai_rx = None;
+    }
+
+    fn recompute_quick_ask_local(&mut self) {
+        let q = self.model.quick_ask.query.trim().to_string();
+        self.model.quick_ask.calc = evaluate_quick_query(&q);
+        self.model.quick_ask.ai_error.clear();
+        self.model.quick_ask.ai_text.clear();
+        self.model.quick_ask.selected_hit = 0;
+        if q.len() >= 2 && self.model.quick_ask.calc.is_none() && !self.demo_mode {
+            self.model.quick_ask.local_hits = search_local_shortcuts(&q, 5)
+                .into_iter()
+                .map(|h| QuickAskHit {
+                    name: h.name,
+                    subtitle: h.subtitle,
+                    path: h.path,
+                })
+                .collect();
+        } else {
+            self.model.quick_ask.local_hits.clear();
+        }
+    }
+
+    fn copy_quick_ask_result(&mut self) {
+        let payload = if !self.model.quick_ask.ai_text.is_empty() {
+            Some(self.model.quick_ask.ai_text.clone())
+        } else {
+            self.model.quick_ask.calc.as_ref().map(|c| c.copy_value.clone())
+        };
+        if let Some(txt) = payload {
+            let _ = copy_otp_excluded(self.hwnd, &txt);
+            self.model.quick_ask.status = String::from("Copiado al portapapeles");
+            let _ = self.render.render(&self.model, false);
+        }
+    }
+
+    fn start_quick_ask_gemini(&mut self) {
+        let prompt = self.model.quick_ask.query.trim().to_string();
+        if prompt.is_empty() {
+            return;
+        }
+        let Some(key) = self.quick_ask_api_key.clone().filter(|k| !k.trim().is_empty()) else {
+            self.model.quick_ask.ai_error =
+                "Configura tu Gemini API Key en Ajustes → Integraciones.".into();
+            self.model.quick_ask.status = String::from("Falta Gemini API Key");
+            let _ = self.render.render(&self.model, false);
+            return;
+        };
+        self.cancel_quick_ask_stream();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel();
+        self.quick_ask_cancel = Some(Arc::clone(&cancel));
+        self.quick_ask_ai_rx = Some(rx);
+        self.model.quick_ask.ai_loading = true;
+        self.model.quick_ask.ai_text.clear();
+        self.model.quick_ask.ai_error.clear();
+        self.model.quick_ask.status = String::from("Consultando Gemini…");
+        let _ = self.render.render(&self.model, false);
+
+        spawn_gemini_sse(
+            key,
+            prompt,
+            cancel,
+            tx,
+            self.hwnd.0 as isize,
+            WM_APP_QUICK_ASK,
+        );
+    }
+
+    pub(super) fn on_quick_ask_ai_events(&mut self) {
+        let chunks: Vec<GeminiStreamEvent> = match self.quick_ask_ai_rx.as_ref() {
             Some(rx) => rx.try_iter().collect(),
             None => return,
         };
-        for ev in evs {
-            match ev {
-                QuickAskEvent::Closed => {
-                    self.quick_ask_win = None;
-                    self.quick_ask_rx = None;
-                    self.trim_idle_resources();
+        if self.model.state != IslandState::QuickAsk {
+            return;
+        }
+        let mut dirty = false;
+        for ch in chunks {
+            match ch {
+                GeminiStreamEvent::Chunk(t) => {
+                    self.model.quick_ask.ai_text.push_str(&t);
+                    dirty = true;
                 }
-                QuickAskEvent::CopyText(txt) => {
-                    let _ = copy_otp_excluded(self.hwnd, &txt);
+                GeminiStreamEvent::Done => {
+                    self.model.quick_ask.ai_loading = false;
+                    self.model.quick_ask.status = String::from("Listo · Ctrl+C para copiar");
+                    self.quick_ask_ai_rx = None;
+                    self.quick_ask_cancel = None;
+                    dirty = true;
+                }
+                GeminiStreamEvent::Error(e) => {
+                    self.model.quick_ask.ai_loading = false;
+                    self.model.quick_ask.ai_error = e;
+                    self.model.quick_ask.status = String::from("Error de Gemini");
+                    self.quick_ask_ai_rx = None;
+                    self.quick_ask_cancel = None;
+                    dirty = true;
+                }
+            }
+        }
+        if dirty {
+            let _ = self.render.render(&self.model, false);
+        }
+    }
+
+    pub(super) fn handle_quick_ask_hit(&mut self, hit: QuickAskHitAction) {
+        match hit {
+            QuickAskHitAction::Close => self.close_quick_ask(),
+            QuickAskHitAction::AskGemini => self.start_quick_ask_gemini(),
+            QuickAskHitAction::CopyResult => self.copy_quick_ask_result(),
+            QuickAskHitAction::OpenLocal(idx) => {
+                if let Some(item) = self.model.quick_ask.local_hits.get(idx).cloned() {
+                    ShelfService::open_item(&item.path);
+                    self.close_quick_ask();
                 }
             }
         }
     }
+
+    pub(super) fn on_quick_ask_char(&mut self, ch_code: usize) {
+        if let Some(c) = char::from_u32(ch_code as u32) {
+            if !c.is_control() && self.model.quick_ask.query.chars().count() < 220 {
+                self.cancel_quick_ask_stream();
+                self.model.quick_ask.ai_loading = false;
+                self.model.quick_ask.query.push(c);
+                self.recompute_quick_ask_local();
+                let _ = self.render.render(&self.model, false);
+            }
+        }
+    }
+
+    pub(super) fn on_quick_ask_key_down(&mut self, vk: usize) {
+        let ctrl = unsafe { (GetKeyState(VK_CONTROL.0 as i32) as u16) & 0x8000 != 0 };
+        match vk {
+            VK_ESCAPE => self.close_quick_ask(),
+            VK_BACK => {
+                self.cancel_quick_ask_stream();
+                self.model.quick_ask.ai_loading = false;
+                self.model.quick_ask.query.pop();
+                self.recompute_quick_ask_local();
+                let _ = self.render.render(&self.model, false);
+            }
+            VK_UP => {
+                if !self.model.quick_ask.local_hits.is_empty() {
+                    self.model.quick_ask.selected_hit =
+                        self.model.quick_ask.selected_hit.saturating_sub(1);
+                    let _ = self.render.render(&self.model, false);
+                }
+            }
+            VK_DOWN => {
+                if !self.model.quick_ask.local_hits.is_empty() {
+                    let max_i = self.model.quick_ask.local_hits.len().min(5).saturating_sub(1);
+                    self.model.quick_ask.selected_hit =
+                        (self.model.quick_ask.selected_hit + 1).min(max_i);
+                    let _ = self.render.render(&self.model, false);
+                }
+            }
+            VK_C if ctrl => self.copy_quick_ask_result(),
+            VK_V if ctrl => {
+                if let Some(txt) = read_clipboard_text_simple(self.hwnd) {
+                    let clean: String = txt
+                        .chars()
+                        .filter(|c| !c.is_control())
+                        .take(180)
+                        .collect();
+                    if !clean.is_empty() {
+                        self.cancel_quick_ask_stream();
+                        self.model.quick_ask.ai_loading = false;
+                        self.model.quick_ask.query.push_str(&clean);
+                        self.recompute_quick_ask_local();
+                        let _ = self.render.render(&self.model, false);
+                    }
+                }
+            }
+            VK_RETURN => {
+                if self.model.quick_ask.calc.is_some()
+                    && self.model.quick_ask.local_hits.is_empty()
+                {
+                    self.copy_quick_ask_result();
+                } else if !self.model.quick_ask.local_hits.is_empty()
+                    && self.model.quick_ask.ai_text.is_empty()
+                {
+                    let idx = self.model.quick_ask.selected_hit;
+                    self.handle_quick_ask_hit(QuickAskHitAction::OpenLocal(idx));
+                } else {
+                    self.start_quick_ask_gemini();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // ── Screenshot + WinRT OCR Overlay ───────────────────────────────────────
 
     pub(super) fn open_screenshot_overlay(&mut self) {
         if self.screenshot_win.is_some() {

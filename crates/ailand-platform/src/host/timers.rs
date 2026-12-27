@@ -163,7 +163,7 @@ impl AppState {
                 if waves { MEDIA_UI_PEEK_MS } else { MEDIA_UI_IDLE_MS }
             }
             IslandState::Compact => {
-                if waves && self.model.theme == ThemeId::AlbumAura {
+                if waves && self.model.theme.supports_album_aura() {
                     MEDIA_UI_FAST_MS
                 } else {
                     MEDIA_UI_LYRIC_MS
@@ -172,7 +172,9 @@ impl AppState {
             IslandState::Expanded => {
                 if waves { MEDIA_UI_FAST_MS } else { MEDIA_UI_LYRIC_MS }
             }
-            IslandState::Toast | IslandState::AppLaunch | IslandState::GameBar => MEDIA_UI_LYRIC_MS,
+            IslandState::Toast | IslandState::AppLaunch | IslandState::QuickAsk | IslandState::GameBar => {
+                MEDIA_UI_LYRIC_MS
+            }
         }
     }
 
@@ -180,7 +182,7 @@ impl AppState {
         let want = !self.model.in_game_hidden
             && self.model.media.has_media
             && self.model.media.is_playing
-            && self.model.state != IslandState::GameBar;
+            && !matches!(self.model.state, IslandState::GameBar | IslandState::QuickAsk);
         if want {
             let interval = self.desired_media_interval_ms();
             if !self.media_timer_active || self.media_timer_ms != interval {
@@ -218,7 +220,7 @@ impl AppState {
         let still_animating = self.model.step(dt);
         let mut should_trim = false;
         if !still_animating {
-            if !self.model.hovered || self.model.state == IslandState::GameBar {
+            if !self.model.hovered || matches!(self.model.state, IslandState::GameBar | IslandState::QuickAsk) {
                 let needed = self.model.required_stage_mode();
                 if needed != self.stage_mode {
                     self.ensure_stage_mode(needed);

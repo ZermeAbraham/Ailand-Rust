@@ -3,7 +3,6 @@
 mod backdrop;
 mod compositor;
 mod d2d;
-mod quick_ask_painter;
 mod screenshot_painter;
 mod settings;
 mod views;
@@ -18,10 +17,6 @@ use windows::Win32::Foundation::HWND;
 use crate::compositor::CompositionHost;
 pub use crate::d2d::RenderBackend;
 use crate::d2d::D2dContext;
-pub use crate::quick_ask_painter::{
-    hit_test_quick_ask, QuickAskAction, QuickAskHitItem, QuickAskViewState, QUICK_ASK_H,
-    QUICK_ASK_RADIUS, QUICK_ASK_W,
-};
 pub use crate::screenshot_painter::{
     hit_test_screenshot_toolbar, ScreenshotViewState, ShotAction, ShotAnnotation, ShotTool,
 };
@@ -29,7 +24,9 @@ pub use crate::settings::{
     hit_test_settings, settings_close_rect, settings_min_rect, SettingsAction, SettingsViewState,
     HOTKEY_VISIBLE_ROWS,
 };
-pub use crate::views::{hit_test_gamebar_in_pill, GameBarHit};
+pub use crate::views::{
+    hit_test_gamebar_in_pill, hit_test_quick_ask_in_pill, GameBarHit, QuickAskHitAction,
+};
 
 /// Owns the Direct3D/Direct2D swapchain and Windows.UI.Composition visual tree for one HWND.
 pub struct RenderEngine {
@@ -121,22 +118,6 @@ impl RenderEngine {
             self.dpi_scale,
         )?;
         settings::paint_settings_frame(&mut self.d2d, st)?;
-        self.d2d.present(vsync)
-    }
-
-    pub fn render_quick_ask(&mut self, st: &QuickAskViewState<'_>, vsync: bool) -> Result<()> {
-        let spec = theme_spec(st.theme);
-        self.host.set_backdrop_theme(
-            st.theme.uses_backdrop_blur(),
-            spec.blur_sigma,
-            spec.blur_saturation,
-        )?;
-        self.host.update_clip(
-            RectF::new(0.0, 0.0, QUICK_ASK_W, QUICK_ASK_H),
-            QUICK_ASK_RADIUS,
-            self.dpi_scale,
-        )?;
-        quick_ask_painter::paint_quick_ask_frame(&mut self.d2d, st)?;
         self.d2d.present(vsync)
     }
 

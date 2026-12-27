@@ -100,7 +100,10 @@ impl AppState {
             .is_some_and(GamepadInput::has_any_connected);
         self.set_gp_combo_timer(connected);
 
-        if self.gamepad_initialized && !self.model.in_game_hidden && self.model.state != IslandState::GameBar {
+        if self.gamepad_initialized
+            && !self.model.in_game_hidden
+            && !matches!(self.model.state, IslandState::GameBar | IslandState::QuickAsk)
+        {
             for ev in events {
                 match ev {
                     ControllerEvent::Connected(snap) => {
@@ -187,7 +190,10 @@ impl AppState {
         let Some(kind) = self.pending_fg_kind.take() else {
             return;
         };
-        if matches!(self.model.state, IslandState::Expanded | IslandState::GameBar) {
+        if matches!(
+            self.model.state,
+            IslandState::Expanded | IslandState::QuickAsk | IslandState::GameBar
+        ) {
             return;
         }
         match kind {

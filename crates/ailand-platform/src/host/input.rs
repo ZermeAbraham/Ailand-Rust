@@ -11,7 +11,9 @@ use ailand_core::{
     StageMode, CLIPBOARD_VISIBLE_ROWS, SHELF_VISIBLE_TILES,
 };
 use ailand_productivity::ShelfService;
-use ailand_render::{hit_test_gamebar_in_pill, GameBarHit};
+use ailand_render::{
+    hit_test_gamebar_in_pill, hit_test_quick_ask_in_pill, GameBarHit,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
 use windows::Win32::UI::WindowsAndMessaging::{LoadCursorW, SetCursor, IDC_ARROW, IDC_HAND};
 
@@ -42,8 +44,47 @@ impl AppState {
         )
     }
 
+    /// Returns true only when `(px, py)` (in client DIPs) belongs to the visible pill or active
+    /// hover corridor. Everything outside returns `HTTRANSPARENT` so clicks reach tabs underneath!
+    pub(super) fn hit_test_window_client(&self, px: f32, py: f32) -> bool {
+        if self.model.in_game_hidden {
+            return false;
+        }
+        if self.model.drag_active {
+            return true;
+        }
+        let pill = self.model.current_pill();
+        if self.model.state == IslandState::Peek {
+            return RectF::new(pill.rect.x - 10.0, 0.0, pill.rect.w + 20.0, 12.0).contains(px, py);
+        }
+        if rounded_rect_contains(pill.rect, pill.radius, px, py) {
+            return true;
+        }
+        let corridor_active = self.model.hovered
+            || self.model.peek_hover_wake
+            || self.peek_wake_until.is_some_and(|t| Instant::now() < t)
+            || !self.model.pill_spring.is_settled();
+        corridor_active
+            && px >= pill.rect.x - 6.0
+            && px <= pill.rect.right() + 6.0
+            && py >= 0.0
+            && py <= pill.rect.bottom() + 4.0
+    }
+
     pub(super) fn desired_cursor_is_hand(&self) -> bool {
         match self.model.state {
+            IslandState::QuickAsk => self
+                .model
+                .cursor_dip
+                .is_some_and(|(cx, cy)| {
+                    hit_test_quick_ask_in_pill(
+                        self.model.current_pill().rect,
+                        &self.model.quick_ask,
+                        cx,
+                        cy,
+                    )
+                    .is_some()
+                }),
             IslandState::GameBar => self
                 .model
                 .cursor_dip
@@ -238,6 +279,12 @@ impl AppState {
             return;
         }
 
+        if self.model.state == IslandState::QuickAsk {
+            self.model.cursor_dip = Some((px, py));
+            self.apply_cursor();
+            return;
+        }
+
         if self.model.state == IslandState::GameBar {
             self.model.cursor_dip = Some((px, py));
             let hit = hit_test_gamebar_in_pill(pill.rect, &self.model.gamebar, px, py);
@@ -320,6 +367,18 @@ impl AppState {
         let px = px_phys / self.scale;
         let py = py_phys / self.scale;
         let pill = self.model.current_pill();
+        if self.model.state == IslandState::QuickAsk {
+            if !rounded_rect_contains(pill.rect, pill.radius, px, py) {
+                self.close_quick_ask();
+                return;
+            }
+            if let Some(hit) =
+                hit_test_quick_ask_in_pill(pill.rect, &self.model.quick_ask, px, py)
+            {
+                self.handle_quick_ask_hit(hit);
+            }
+            return;
+        }
         if self.model.state == IslandState::GameBar {
             if !rounded_rect_contains(pill.rect, pill.radius, px, py) {
                 self.close_gamebar();
@@ -362,7 +421,7 @@ impl AppState {
                     self.transition_to(back);
                 }
             }
-            IslandState::GameBar => {}
+            IslandState::QuickAsk | IslandState::GameBar => {}
         }
     }
 

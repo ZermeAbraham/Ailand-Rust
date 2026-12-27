@@ -81,11 +81,15 @@ const MAIL_BRIDGE_APPS: &[&str] = &[
 ];
 
 const OTP_ANCHORS: &[&str] = &[
-    "otp", "2fa", "mfa", "one-time", "one time", "single-use", "un solo uso",
+    "otp", "2fa", "mfa", "one-time", "one time", "one-time password", "single-use", "un solo uso",
     "verificación", "verificacion", "verification", "verify", "verificar",
+    "confirmación", "confirmacion", "confirmation", "confirmar", "confirm",
     "código", "codigo", "code", "passcode", "clave", "token", "autenticación", "autenticacion",
     "authentication", "nip", "pin", "two-factor", "doble factor", "dos pasos", "security code",
-    "código de seguridad", "codigo de seguridad", "inicio de sesión", "login code",
+    "código de seguridad", "codigo de seguridad", "seguridad", "acceso", "access code",
+    "código de acceso", "codigo de acceso", "clave de acceso", "validar", "validación",
+    "validacion", "temporal", "temporary", "inicio de sesión", "iniciar sesión",
+    "iniciar sesion", "login code", "sign-in", "sign in",
 ];
 
 const OTP_BLOCK_CONTEXT: &[&str] = &[
@@ -219,6 +223,31 @@ pub fn diagnose_otp_extraction(
                 combined.push_str(std::str::from_utf8(&bytes[i + 1..end]).unwrap_or(""));
                 i = end;
             }
+        } else if tok.len() == 1 && tok.as_bytes()[0].is_ascii_digit() {
+            // Merge HTML-spaced single digits like "4 8 2 9 1 0" or "4 - 8 - 2 - 9 - 1 - 0".
+            let mut merged = String::with_capacity(8);
+            merged.push(tok.as_bytes()[0] as char);
+            let mut cursor = i;
+            while merged.len() < 8 {
+                let mut sep = cursor;
+                while sep < bytes.len() && matches!(bytes[sep], b' ' | b'-') {
+                    sep += 1;
+                }
+                if sep == cursor
+                    || sep >= bytes.len()
+                    || !bytes[sep].is_ascii_digit()
+                    || (sep + 1 < bytes.len() && bytes[sep + 1].is_ascii_alphanumeric())
+                {
+                    break;
+                }
+                merged.push(bytes[sep] as char);
+                cursor = sep + 1;
+            }
+            if (4..=8).contains(&merged.len()) {
+                combined = merged;
+                end = cursor;
+                i = cursor;
+            }
         }
 
         let cand = if !combined.is_empty() {
@@ -242,8 +271,10 @@ pub fn diagnose_otp_extraction(
         {
             continue;
         }
-        let before = &text[start.saturating_sub(24)..start];
-        let after = &text[end..text.len().min(end + 12)];
+        let b_start = text.floor_char_boundary(start.saturating_sub(24));
+        let a_end = text.ceil_char_boundary(text.len().min(end + 12));
+        let before = &text[b_start..start];
+        let after = &text[end..a_end];
         if is_currency_neighbor(before, after) {
             continue;
         }
@@ -306,5 +337,21 @@ mod tests {
         assert!(is_imap_provider_available("gmail", "imap.gmail.com").is_ok());
         assert!(is_imap_provider_available("outlook", "").is_err());
         assert!(is_imap_provider_available("custom", "outlook.office365.com").is_err());
+    }
+
+    #[test]
+    fn extracts_spanish_confirmation_and_spaced_html_digits() {
+        assert_eq!(
+            extract_otp_code("imap_email", "Tu código de confirmación: 4 8 2 9 1 0"),
+            Some("482910".into())
+        );
+        assert_eq!(
+            extract_otp_code("imap_email", "Código de acceso temporal: 839201"),
+            Some("839201".into())
+        );
+        assert_eq!(
+            extract_otp_code("imap_email", "Validar inicio de sesión 7 - 4 - 1 - 9 - 2 - 5"),
+            Some("741925".into())
+        );
     }
 }

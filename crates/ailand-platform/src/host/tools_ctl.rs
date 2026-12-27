@@ -170,6 +170,16 @@ impl AppState {
         if prompt.is_empty() {
             return;
         }
+        if self.quick_ask_api_key.as_deref().is_none_or(|k| k.trim().is_empty()) && !self.demo_mode
+        {
+            self.quick_ask_api_key = self
+                .ensure_storage()
+                .and_then(|db| db.get_secret(SECRET_GEMINI_KEY));
+            self.model.quick_ask.gemini_configured = self
+                .quick_ask_api_key
+                .as_ref()
+                .is_some_and(|k| !k.trim().is_empty());
+        }
         let Some(key) = self.quick_ask_api_key.clone().filter(|k| !k.trim().is_empty()) else {
             self.model.quick_ask.ai_error =
                 "Configura tu Gemini API Key en Ajustes → Integraciones.".into();
@@ -223,7 +233,7 @@ impl AppState {
                 GeminiStreamEvent::Error(e) => {
                     self.model.quick_ask.ai_loading = false;
                     self.model.quick_ask.ai_error = e;
-                    self.model.quick_ask.status = String::from("Error de Gemini");
+                    self.model.quick_ask.status = String::from("Error de Gemini · ver detalle arriba");
                     self.quick_ask_ai_rx = None;
                     self.quick_ask_cancel = None;
                     dirty = true;

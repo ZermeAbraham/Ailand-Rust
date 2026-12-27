@@ -138,6 +138,16 @@ fn main() {
         return;
     }
 
+    if args.iter().any(|a| a == "--probe-services") {
+        let report_path = parse_report_path(&args);
+        let out = IslandApp::run_services_probe();
+        if let Some(path) = report_path {
+            let _ = fs::write(&path, format!("{out}\n"));
+        }
+        println!("{out}");
+        return;
+    }
+
     if args.iter().any(|a| a == "--smoke-test") {
         let report_path = parse_report_path(&args);
         let result = IslandApp::run_smoke_test(backend);

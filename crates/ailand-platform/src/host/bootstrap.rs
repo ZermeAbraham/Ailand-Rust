@@ -242,4 +242,8 @@ impl IslandApp {
             None => String::from("PROBE_FAIL | No gamepad backends available"),
         }
     }
+
+    pub fn run_services_probe() -> String {
+        smoke::run_services_probe()
+    }
 }

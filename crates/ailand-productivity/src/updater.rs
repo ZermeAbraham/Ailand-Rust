@@ -1,14 +1,14 @@
 //! Hardened zero-dependency GitHub Releases auto-updater (shared RAII WinHTTP +
 //! repo-pinned URL/redirect validation + mandatory SHA-256 + Base64-safe PowerShell self-replace).
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
-use ailand_core::{base64, parse_json, sha256_hex};
+use ailand_core::{base64, ed25519_verify, parse_hex_bytes, parse_json, sha256_hex};
 
 use crate::http::winhttp_get_bytes_validated;
+pub use crate::updater_stage::stage_self_replace_update;
 
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 const GITHUB_API_HOST: &str = "api.github.com";
@@ -16,6 +16,7 @@ const GITHUB_REPO: &str = match option_env!("AILAND_GITHUB_REPO") {
     Some(v) => v,
     None => "ZermeAbraham/Ailand",
 };
+const RELEASE_PUBKEY_HEX: Option<&str> = option_env!("AILAND_RELEASE_PUBKEY_HEX");
 const MAX_JSON_BYTES: usize = 512 * 1024;
 const MAX_UPDATE_BYTES: usize = 80 * 1024 * 1024;
 
@@ -31,8 +32,42 @@ pub struct UpdateInfo {
     pub latest_version: String,
     pub download_url: String,
     pub sha256_url: Option<String>,
+    pub sig_url: Option<String>,
     pub release_notes: String,
     pub is_newer: bool,
+}
+
+/// Returns whether an Ed25519 release public key was embedded at compile time.
+pub fn has_embedded_release_pubkey() -> bool {
+    RELEASE_PUBKEY_HEX.is_some_and(|hex| parse_hex_bytes::<32>(hex).is_some())
+}
+
+fn parse_signature_bytes(sig_raw: &[u8]) -> Option<[u8; 64]> {
+    if sig_raw.len() == 64 {
+        return sig_raw.try_into().ok();
+    }
+    let text = std::str::from_utf8(sig_raw).ok()?.trim();
+    if let Some(hex_sig) = parse_hex_bytes::<64>(text) {
+        return Some(hex_sig);
+    }
+    let b64_bytes = base64::decode(text)?;
+    b64_bytes.as_slice().try_into().ok()
+}
+
+/// Verifies a detached Ed25519 signature (raw 64 bytes, 128-char hex, or Base64) over `payload`.
+pub fn verify_release_signature(
+    pubkey_hex: &str,
+    signed_payload: &[u8],
+    sig_raw: &[u8],
+) -> Result<(), String> {
+    let pubkey = parse_hex_bytes::<32>(pubkey_hex)
+        .ok_or_else(|| "Clave pública Ed25519 de release inválida".to_string())?;
+    let sig = parse_signature_bytes(sig_raw)
+        .ok_or_else(|| "Firma Ed25519 inválida (formato no reconocido)".to_string())?;
+    if !ed25519_verify(&pubkey, signed_payload, &sig) {
+        return Err("Firma Ed25519 del manifiesto SHA-256 rechazada".into());
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -181,6 +216,7 @@ pub fn check_github_release() -> Result<UpdateInfo, String> {
     let mut download_url = String::new();
     let mut download_name = String::new();
     let mut sha_assets: Vec<(String, String)> = Vec::new();
+    let mut sig_assets: Vec<(String, String)> = Vec::new();
     if let Some(assets) = v.get("assets").and_then(|x| x.as_array()) {
         for a in assets {
             let name = a
@@ -197,6 +233,8 @@ pub fn check_github_release() -> Result<UpdateInfo, String> {
             }
             if name.ends_with(".sha256") {
                 sha_assets.push((name, a_url.to_string()));
+            } else if name.ends_with(".sig") {
+                sig_assets.push((name, a_url.to_string()));
             } else if name.ends_with(".exe") || (download_url.is_empty() && name.ends_with(".zip")) {
                 download_url = a_url.to_string();
                 download_name = name;
@@ -204,10 +242,17 @@ pub fn check_github_release() -> Result<UpdateInfo, String> {
         }
     }
     let exact_sha_name = format!("{download_name}.sha256");
-    let sha256_url = sha_assets
+    let sha_match = sha_assets
         .iter()
         .find(|(n, _)| !download_name.is_empty() && n == &exact_sha_name)
-        .or_else(|| sha_assets.first())
+        .or_else(|| sha_assets.first());
+    let sha256_url = sha_match.map(|(_, u)| u.clone());
+    let exact_sig_sha = sha_match.map(|(n, _)| format!("{n}.sig")).unwrap_or_default();
+    let exact_sig_bin = format!("{download_name}.sig");
+    let sig_url = sig_assets
+        .iter()
+        .find(|(n, _)| !exact_sig_sha.is_empty() && n == &exact_sig_sha)
+        .or_else(|| sig_assets.iter().find(|(n, _)| !download_name.is_empty() && n == &exact_sig_bin))
         .map(|(_, u)| u.clone());
 
     let is_newer = is_newer_version(APP_VERSION, &latest_version);
@@ -216,14 +261,24 @@ pub fn check_github_release() -> Result<UpdateInfo, String> {
         latest_version,
         download_url,
         sha256_url,
+        sig_url,
         release_notes,
         is_newer,
     })
 }
 
-/// Downloads an update package from a repo-pinned HTTPS URL and MANDATORILY verifies SHA-256
-/// and version monotonicity (rejects downgrades).
+/// Downloads an update package from a repo-pinned HTTPS URL, verifies mandatory SHA-256,
+/// rejects downgrades, and verifies Ed25519 signature when `AILAND_RELEASE_PUBKEY_HEX` is set.
 pub fn download_and_verify_update(info: &UpdateInfo, dest_dir: &Path) -> Result<PathBuf, String> {
+    download_and_verify_update_with_pubkey(info, dest_dir, RELEASE_PUBKEY_HEX)
+}
+
+/// Same as [`download_and_verify_update`] with an explicit optional Ed25519 public key (hex).
+pub fn download_and_verify_update_with_pubkey(
+    info: &UpdateInfo,
+    dest_dir: &Path,
+    pubkey_hex: Option<&str>,
+) -> Result<PathBuf, String> {
     if !is_allowed_update_url(&info.download_url) {
         return Err("URL de actualización no permitida".into());
     }
@@ -238,6 +293,19 @@ pub fn download_and_verify_update(info: &UpdateInfo, dest_dir: &Path) -> Result<
     if !is_allowed_update_url(sha_url) {
         return Err("URL de hash SHA-256 no permitida".into());
     }
+    let sig_url = if pubkey_hex.is_some() {
+        let su = info
+            .sig_url
+            .as_deref()
+            .filter(|u| !u.is_empty())
+            .ok_or_else(|| "El release no incluye firma Ed25519 (.sig) obligatoria".to_string())?;
+        if !is_allowed_update_url(su) {
+            return Err("URL de firma Ed25519 no permitida".into());
+        }
+        Some(su)
+    } else {
+        None
+    };
 
     let fname = info
         .download_url
@@ -249,6 +317,11 @@ pub fn download_and_verify_update(info: &UpdateInfo, dest_dir: &Path) -> Result<
 
     let raw_sha =
         winhttp_get_bytes_validated(sha_url, None, 6_000, 64 * 1024, is_allowed_redirect_url)?;
+    if let (Some(pk_hex), Some(su)) = (pubkey_hex, sig_url) {
+        let raw_sig =
+            winhttp_get_bytes_validated(su, None, 6_000, 4 * 1024, is_allowed_redirect_url)?;
+        verify_release_signature(pk_hex, &raw_sha, &raw_sig)?;
+    }
     let expected = match_expected_sha256(&raw_sha, fname)?;
 
     let bytes = winhttp_get_bytes_validated(
@@ -268,81 +341,6 @@ pub fn download_and_verify_update(info: &UpdateInfo, dest_dir: &Path) -> Result<
     let mut f = File::create(&out_path).map_err(|e| e.to_string())?;
     f.write_all(&bytes).map_err(|e| e.to_string())?;
     Ok(out_path)
-}
-
-fn ps_b64_utf8_expr(path: &Path) -> String {
-    let b64 = base64::encode(path.to_string_lossy().as_bytes());
-    format!("[System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('{b64}'))")
-}
-
-fn update_script_dir() -> PathBuf {
-    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-        let dir = PathBuf::from(local).join("AilandNative").join("update");
-        if fs::create_dir_all(&dir).is_ok() {
-            return dir;
-        }
-    }
-    std::env::temp_dir()
-}
-
-/// Generates a uniquely-named updater script using Base64-decoded UTF-8 paths (immune to
-/// ASCII and Unicode smart-quote injection), re-verifies SHA-256 before swapping, retries
-/// `Move-Item`, and cleans up `.exe.bak` on success.
-pub fn stage_self_replace_update(downloaded_exe: &Path) -> Result<PathBuf, String> {
-    let ext = downloaded_exe
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("");
-    if !ext.eq_ignore_ascii_case("exe") {
-        return Err("Solo se permite auto-reemplazo directo desde un binario .exe verificado".into());
-    }
-    let exe_bytes = fs::read(downloaded_exe).map_err(|e| e.to_string())?;
-    let expected_sha = sha256_hex(&exe_bytes);
-    drop(exe_bytes);
-
-    let current_exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let pid = std::process::id();
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let dir = update_script_dir();
-    let script_path = dir.join(format!("ailand_apply_{pid}_{nanos}.ps1"));
-
-    let cur_expr = ps_b64_utf8_expr(&current_exe);
-    let bak_expr = ps_b64_utf8_expr(&current_exe.with_extension("exe.bak"));
-    let new_expr = ps_b64_utf8_expr(downloaded_exe);
-    let script = format!(
-        "$ErrorActionPreference = 'Stop'\r\n\
-         try {{ Wait-Process -Id {pid} -Timeout 30 -ErrorAction SilentlyContinue }} catch {{}}\r\n\
-         $cur = {cur_expr}\r\n\
-         $bak = {bak_expr}\r\n\
-         $new = {new_expr}\r\n\
-         $actual = (Get-FileHash -LiteralPath $new -Algorithm SHA256).Hash.ToLowerInvariant()\r\n\
-         if ($actual -ne '{expected_sha}') {{ Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue; exit 2 }}\r\n\
-         Copy-Item -LiteralPath $cur -Destination $bak -Force\r\n\
-         try {{\r\n\
-           $moved = $false\r\n\
-           for ($i = 0; $i -lt 5; $i++) {{\r\n\
-             try {{ Move-Item -LiteralPath $new -Destination $cur -Force; $moved = $true; break }} catch {{ Start-Sleep -Milliseconds 300 }}\r\n\
-           }}\r\n\
-           if (-not $moved) {{ throw 'No se pudo reemplazar el ejecutable' }}\r\n\
-           Start-Process -FilePath $cur\r\n\
-           Remove-Item -LiteralPath $bak -Force -ErrorAction SilentlyContinue\r\n\
-         }} catch {{\r\n\
-           if (Test-Path -LiteralPath $bak) {{ Copy-Item -LiteralPath $bak -Destination $cur -Force }}\r\n\
-           Start-Process -FilePath $cur\r\n\
-         }} finally {{\r\n\
-           Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue\r\n\
-         }}\r\n"
-    );
-    let mut f = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&script_path)
-        .map_err(|e| e.to_string())?;
-    f.write_all(script.as_bytes()).map_err(|e| e.to_string())?;
-    Ok(script_path)
 }
 
 #[cfg(test)]
@@ -377,6 +375,7 @@ mod tests {
             latest_version: "1.0.0".into(),
             download_url: pinned.clone(),
             sha256_url: Some(format!("{pinned}.sha256")),
+            sig_url: None,
             release_notes: String::new(),
             is_newer: false,
         };
@@ -385,12 +384,30 @@ mod tests {
         let missing_sha = UpdateInfo {
             current_version: "5.0.0".into(),
             latest_version: "9.9.9".into(),
-            download_url: pinned,
+            download_url: pinned.clone(),
             sha256_url: None,
+            sig_url: None,
             release_notes: String::new(),
             is_newer: true,
         };
         assert!(download_and_verify_update(&missing_sha, Path::new(".")).is_err());
+
+        // When a release Ed25519 pubkey is configured, missing .sig must be rejected.
+        let pk_hex = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
+        let missing_sig = UpdateInfo {
+            current_version: "5.0.0".into(),
+            latest_version: "9.9.9".into(),
+            download_url: pinned.clone(),
+            sha256_url: Some(format!("{pinned}.sha256")),
+            sig_url: None,
+            release_notes: String::new(),
+            is_newer: true,
+        };
+        assert!(download_and_verify_update_with_pubkey(&missing_sig, Path::new("."), Some(pk_hex)).is_err());
+
+        let valid_sig = b"e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b";
+        assert!(verify_release_signature(pk_hex, b"", valid_sig).is_ok());
+        assert!(verify_release_signature(pk_hex, b"tampered", valid_sig).is_err());
         assert!(stage_self_replace_update(Path::new("release.zip")).is_err());
     }
 

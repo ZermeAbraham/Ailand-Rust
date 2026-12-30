@@ -12,4 +12,6 @@ mod tray;
 pub use ailand_render::RenderBackend;
 pub use monitor::{enable_per_monitor_dpi, primary_monitor_metrics, MonitorMetrics};
 pub use telemetry::{local_time_hhmm, sample_memory, MemorySnapshot};
-pub use host::{IslandApp, RunOptions};
+pub use host::{
+    append_error_log, attach_parent_console, show_fatal_error_dialog, IslandApp, RunOptions,
+};

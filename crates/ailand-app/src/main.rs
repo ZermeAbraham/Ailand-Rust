@@ -5,7 +5,10 @@ use std::fs;
 use std::path::PathBuf;
 
 use ailand_core::{GameBarTab, HubTab, ThemeId};
-use ailand_platform::{IslandApp, RenderBackend, RunOptions};
+use ailand_platform::{
+    append_error_log, attach_parent_console, show_fatal_error_dialog, IslandApp, RenderBackend,
+    RunOptions,
+};
 
 fn parse_report_path(args: &[String]) -> Option<PathBuf> {
     let mut iter = args.iter();
@@ -109,8 +112,34 @@ fn parse_gamebar_tab(args: &[String]) -> GameBarTab {
     GameBarTab::Utilities
 }
 
+fn install_panic_hook() {
+    std::panic::set_hook(Box::new(|info| {
+        let loc = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "unknown".into());
+        let payload = info
+            .payload()
+            .downcast_ref::<&str>()
+            .map(|s| (*s).to_string())
+            .or_else(|| info.payload().downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "panic".into());
+        append_error_log("PANIC", &format!("{loc} | {payload}"));
+    }));
+}
+
 fn main() {
+    install_panic_hook();
     let args: Vec<String> = env::args().skip(1).collect();
+    let is_cli = args.iter().any(|a| {
+        matches!(
+            a.as_str(),
+            "--doctor" | "--probe-gamepad" | "--probe-services" | "--smoke-test"
+        )
+    });
+    if is_cli {
+        attach_parent_console();
+    }
     let backend = parse_backend(&args);
     let start_expanded = args.iter().any(|a| a == "--start-expanded");
     let start_theme = parse_theme(&args);
@@ -131,6 +160,16 @@ fn main() {
     let open_quick_ask = args.iter().any(|a| a == "--open-quick-ask");
     let demo_screenshot_editor = args.iter().any(|a| a == "--demo-screenshot-editor");
     let demo_onboarding = args.iter().any(|a| a == "--demo-onboarding");
+
+    if args.iter().any(|a| a == "--doctor") {
+        let report_path = parse_report_path(&args);
+        let out = IslandApp::run_doctor();
+        if let Some(path) = report_path {
+            let _ = fs::write(&path, format!("{out}\n"));
+        }
+        println!("{out}");
+        return;
+    }
 
     if args.iter().any(|a| a == "--probe-gamepad") {
         let report_path = parse_report_path(&args);
@@ -197,7 +236,13 @@ fn main() {
         demo_onboarding,
     };
     if let Err(err) = IslandApp::run(opts) {
-        eprintln!("Ailand Native failed to start: {err}");
+        let msg = format!("Ailand Native failed to start: {err}");
+        append_error_log("STARTUP_ERROR", &msg);
+        eprintln!("{msg}");
+        #[cfg(not(debug_assertions))]
+        show_fatal_error_dialog(&msg);
+        #[cfg(debug_assertions)]
+        let _ = show_fatal_error_dialog;
         std::process::exit(1);
     }
 }

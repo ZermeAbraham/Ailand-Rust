@@ -306,4 +306,8 @@ impl IslandApp {
     pub fn run_services_probe() -> String {
         super::probe::run_services_probe()
     }
+
+    pub fn run_doctor() -> String {
+        super::doctor::run_doctor()
+    }
 }

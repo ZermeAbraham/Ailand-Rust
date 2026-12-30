@@ -9,6 +9,7 @@ mod click;
 mod clipboard_ctl;
 mod discord_actions;
 mod discord_ctl;
+mod doctor;
 mod drag_out;
 mod gamebar_ctl;
 mod gaming_ctl;
@@ -62,6 +63,7 @@ use crate::settings_win::{SettingsEvent, SettingsWindow};
 use crate::telemetry::{local_time_hhmm, sample_memory};
 
 pub use bootstrap::{IslandApp, RunOptions};
+pub use doctor::{append_error_log, attach_parent_console, show_fatal_error_dialog};
 
 pub(super) const WM_APP_MEDIA: u32 = WM_APP + 2;
 pub(super) const WM_APP_WEATHER: u32 = WM_APP + 3;

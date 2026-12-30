@@ -46,18 +46,24 @@ pub fn resolve_compact_lyric_text(media: &MediaSnapshot, pos_ms: u64, show_lyric
             }
         }
     }
-    if show_lyrics && !media.artist.trim().is_empty() {
-        format!("{} — {}", media.title.trim(), media.artist.trim())
-    } else if !media.title.trim().is_empty() {
-        media.title.trim().to_string()
+    let title = media.title.trim();
+    let artist = media.artist.trim();
+    if show_lyrics && !artist.is_empty() && !title.is_empty() {
+        format!("{title} — {artist}")
+    } else if !title.is_empty() {
+        title.to_string()
+    } else if !artist.is_empty() {
+        artist.to_string()
     } else {
         String::from("Reproduciendo")
     }
 }
 
-/// Parses `[mm:ss.xx]` and `[mm:ss.xxx]` timestamps (including multi-tag lines) sorted by time.
+/// Parses `[mm:ss.xx]` / `[mm:ss.xxx]` timestamps (including multi-tag lines, empty instrumental
+/// breaks, and `[offset:+/-ms]` metadata) sorted by adjusted time.
 pub fn parse_lrc(raw: &str) -> Vec<LyricLine> {
     let mut out = Vec::new();
+    let mut offset_ms: i64 = 0;
     for line in raw.lines() {
         let mut rest = line.trim();
         let mut timestamps = Vec::new();
@@ -65,16 +71,23 @@ pub fn parse_lrc(raw: &str) -> Vec<LyricLine> {
             let Some(close_idx) = after_open.find(']') else {
                 break;
             };
-            let tag = &after_open[..close_idx];
+            let tag = after_open[..close_idx].trim();
             if let Some(ms) = parse_lrc_timestamp(tag) {
                 timestamps.push(ms);
                 rest = after_open[close_idx + 1..].trim_start();
+            } else if let Some((k, v)) = tag.split_once(':') {
+                if k.trim().eq_ignore_ascii_case("offset") {
+                    if let Ok(parsed) = v.trim().parse::<i64>() {
+                        offset_ms = parsed.clamp(-60_000, 60_000);
+                    }
+                }
+                break;
             } else {
                 break;
             }
         }
         let text = rest.trim();
-        if timestamps.is_empty() || text.is_empty() {
+        if timestamps.is_empty() {
             continue;
         }
         for time_ms in timestamps {
@@ -82,6 +95,11 @@ pub fn parse_lrc(raw: &str) -> Vec<LyricLine> {
                 time_ms,
                 text: text.to_string(),
             });
+        }
+    }
+    if offset_ms != 0 {
+        for line in &mut out {
+            line.time_ms = (line.time_ms as i64 - offset_ms).max(0) as u64;
         }
     }
     out.sort_by_key(|l| l.time_ms);
@@ -110,13 +128,14 @@ fn parse_lrc_timestamp(tag: &str) -> Option<u64> {
     )
 }
 
-/// Binary-search lookup for the active lyric line at `pos_ms`.
+/// Binary-search lookup for the active lyric line at `pos_ms` (`None` on instrumental breaks).
 pub fn active_lyric_at(lines: &[LyricLine], pos_ms: u64) -> Option<&str> {
     let idx = lines.partition_point(|l| l.time_ms <= pos_ms);
     if idx == 0 {
         None
     } else {
-        Some(lines[idx - 1].text.as_str())
+        let text = lines[idx - 1].text.as_str();
+        (!text.is_empty()).then_some(text)
     }
 }
 
@@ -140,5 +159,24 @@ mod tests {
         assert_eq!(active_lyric_at(&lines, 4_000), None);
         assert_eq!(active_lyric_at(&lines, 6_000), Some("Repeated"));
         assert_eq!(active_lyric_at(&lines, 15_000), Some("Second line"));
+    }
+
+    #[test]
+    fn supports_lrc_offset_instrumental_breaks_and_artist_only_fallback() {
+        let raw = "[offset:+500]\n[00:05.00]Start\n[00:10.00]\n[00:15.00]Back\n";
+        let lines = parse_lrc(raw);
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0].time_ms, 4_500);
+        assert_eq!(active_lyric_at(&lines, 5_000), Some("Start"));
+        assert_eq!(active_lyric_at(&lines, 9_600), None);
+        assert_eq!(active_lyric_at(&lines, 14_600), Some("Back"));
+
+        let snap = MediaSnapshot {
+            has_media: true,
+            title: String::new(),
+            artist: "Radiohead".into(),
+            ..Default::default()
+        };
+        assert_eq!(resolve_compact_lyric_text(&snap, 0, true), "Radiohead");
     }
 }

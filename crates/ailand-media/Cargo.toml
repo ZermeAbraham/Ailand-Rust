@@ -8,6 +8,7 @@ license.workspace = true
 ailand-core = { workspace = true }
 ailand-storage = { workspace = true }
 windows-core = { workspace = true }
+windows-future = { workspace = true }
 windows = { workspace = true, features = [
     "Foundation",
     "Media_Control",

@@ -17,8 +17,8 @@ mod weather;
 mod weather_icon;
 
 use ailand_core::{
-    theme_spec, ColorRgba, HubTab, IslandModel, IslandState, RectF, ThemeId, EXPANDED_H,
-    EXPANDED_W, GAMEBAR_H, GAMEBAR_W, QUICK_ASK_H, QUICK_ASK_W, TOAST_W,
+    theme_spec, ColorRgba, HubTab, IslandModel, IslandState, RectF, EXPANDED_H, EXPANDED_W,
+    GAMEBAR_H, GAMEBAR_W, QUICK_ASK_H, QUICK_ASK_W, TOAST_W,
 };
 use windows::core::Result;
 use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
@@ -55,12 +55,7 @@ pub fn paint_frame(d2d: &mut D2dContext, model: &IslandModel) -> Result<()> {
     let theme = theme_spec(effective_theme_id);
     let translucent = effective_theme_id.uses_backdrop_blur();
     let geom = model.current_pill();
-    let (ox, oy) = if model.theme == ThemeId::OledPure && model.settings.oled_care {
-        model.oled_shift_dip
-    } else {
-        (0.0, 0.0)
-    };
-    let pill = RectF::new(geom.rect.x + ox, geom.rect.y + oy, geom.rect.w, geom.rect.h);
+    let pill = geom.rect;
     let r = geom.radius;
     let hover = model.hover_spring.value.clamp(0.0, 1.0);
     let accent_col = model.effective_accent();

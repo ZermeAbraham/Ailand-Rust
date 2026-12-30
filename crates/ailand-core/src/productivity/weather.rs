@@ -76,15 +76,22 @@ pub const fn wmo_to_spanish(code: i32) -> &'static str {
         51 => "Llovizna ligera",
         53 => "Llovizna moderada",
         55 => "Llovizna intensa",
+        56 => "Llovizna helada ligera",
+        57 => "Llovizna helada intensa",
         61 => "Lluvia ligera",
         63 => "Lluvia moderada",
         65 => "Lluvia fuerte",
+        66 => "Lluvia helada ligera",
+        67 => "Lluvia helada intensa",
         71 => "Nieve ligera",
         73 => "Nieve moderada",
         75 => "Nieve fuerte",
+        77 => "Granos de nieve",
         80 => "Chubascos ligeros",
         81 => "Chubascos",
         82 => "Chubascos intensos",
+        85 => "Chubascos de nieve ligeros",
+        86 => "Chubascos de nieve fuertes",
         95 => "Tormenta eléctrica",
         96 => "Tormenta con granizo",
         99 => "Tormenta fuerte",
@@ -120,12 +127,14 @@ pub struct WeatherCity {
 
 impl WeatherCity {
     pub fn to_json(&self) -> String {
+        let lat = if self.latitude.is_finite() { self.latitude } else { 0.0 };
+        let lon = if self.longitude.is_finite() { self.longitude } else { 0.0 };
         format!(
             r#"{{"name":"{}","region":"{}","latitude":{:.6},"longitude":{:.6}}}"#,
             json_escape(&self.name),
             json_escape(&self.region),
-            self.latitude,
-            self.longitude
+            lat,
+            lon
         )
     }
 
@@ -142,6 +151,13 @@ impl WeatherCity {
             .to_string();
         let latitude = val.get("latitude")?.as_f64()?;
         let longitude = val.get("longitude")?.as_f64()?;
+        if !latitude.is_finite()
+            || !(-90.0..=90.0).contains(&latitude)
+            || !longitude.is_finite()
+            || !(-180.0..=180.0).contains(&longitude)
+        {
+            return None;
+        }
         Some(Self {
             name: name.to_string(),
             region,
@@ -242,5 +258,10 @@ mod tests {
         assert_eq!(TempUnit::Fahrenheit.format(20), "68°F");
         assert_eq!(TempUnit::Celsius.toggle(), TempUnit::Fahrenheit);
         assert_eq!(weekday_from_ymd(2026, 12, 26), 6);
+        assert_eq!(wmo_to_spanish(56), "Llovizna helada ligera");
+        assert_eq!(wmo_to_spanish(67), "Lluvia helada intensa");
+        assert_eq!(wmo_to_spanish(77), "Granos de nieve");
+        assert_eq!(wmo_to_spanish(86), "Chubascos de nieve fuertes");
+        assert!(WeatherCity::from_json(r#"{"name":"X","latitude":199.0,"longitude":0.0}"#).is_none());
     }
 }

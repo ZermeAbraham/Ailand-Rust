@@ -85,6 +85,9 @@ impl DisplayAudioProfile {
     }
 
     pub fn from_json_value(fallback_id: &str, v: &JsonValue) -> Option<Self> {
+        if !matches!(v, JsonValue::Object(_)) {
+            return None;
+        }
         let id = v
             .get("id")
             .and_then(|x| x.as_str())
@@ -140,20 +143,23 @@ pub fn parse_profiles_json(raw: &str) -> Vec<DisplayAudioProfile> {
     let Some(root) = parse_json(raw) else {
         return Vec::new();
     };
-    if let Some(arr) = root.get("profiles").and_then(|x| x.as_array()) {
+    let JsonValue::Object(entries) = root else {
+        return Vec::new();
+    };
+    if let Some((_, prof_val)) = entries.iter().find(|(k, _)| k == "profiles") {
+        let Some(arr) = prof_val.as_array() else {
+            return Vec::new();
+        };
         return arr
             .iter()
             .enumerate()
             .filter_map(|(i, v)| DisplayAudioProfile::from_json_value(&format!("perfil_{}", i + 1), v))
             .collect();
     }
-    if let JsonValue::Object(entries) = root {
-        return entries
-            .iter()
-            .filter_map(|(k, v)| DisplayAudioProfile::from_json_value(k, v))
-            .collect();
-    }
-    Vec::new()
+    entries
+        .iter()
+        .filter_map(|(k, v)| DisplayAudioProfile::from_json_value(k, v))
+        .collect()
 }
 
 pub fn serialize_profiles_json(profiles: &[DisplayAudioProfile]) -> String {
@@ -185,5 +191,10 @@ mod tests {
         let list2 = parse_profiles_json(legacy);
         assert_eq!(list2.len(), 1);
         assert_eq!(list2[0].id, "tv_couch");
+
+        assert!(parse_profiles_json("null").is_empty());
+        assert!(parse_profiles_json("123").is_empty());
+        assert!(parse_profiles_json(r#"{"profiles":null}"#).is_empty());
+        assert!(parse_profiles_json(r#"{"profiles":"bad"}"#).is_empty());
     }
 }

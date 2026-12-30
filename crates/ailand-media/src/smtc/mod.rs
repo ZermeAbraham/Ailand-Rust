@@ -3,10 +3,13 @@
 mod artwork;
 mod focus;
 mod session;
+mod worker;
 
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
-use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use ailand_core::{
     build_aura_wash, extract_aura_palette, extract_dominant_color, parse_lrc, MediaArtwork,
@@ -18,66 +21,23 @@ use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSessionPlaybackStatus as PlaybackStatus,
 };
 use windows::Win32::Foundation::HWND;
-use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 use crate::lyrics::spawn_lyrics_lookup;
 use artwork::ArtworkDecoder;
 pub use focus::focus_media_app_window;
-use session::SessionHooks;
+use session::{await_async_op, same_com_object, SessionHooks};
+pub use worker::SmtcWorker;
+
+const LATE_ART_MAX_ATTEMPTS: u8 = 2;
+const LATE_ART_MIN_GAP: Duration = Duration::from_millis(800);
+const LATE_ART_WINDOW: Duration = Duration::from_secs(5);
 
 pub enum SmtcMsg {
     Refresh,
     Command(MediaCommand),
     LyricsReady { track_key: String, lrc: String },
     Shutdown,
-}
-
-pub struct SmtcWorker {
-    tx: Sender<SmtcMsg>,
-    thread: Option<JoinHandle<()>>,
-}
-
-impl SmtcWorker {
-    pub fn start(
-        hwnd_raw: isize,
-        notify_msg: u32,
-        shared_snap: Arc<Mutex<MediaSnapshot>>,
-        on_playing_changed: impl Fn(bool) + Send + Sync + 'static,
-    ) -> Self {
-        let (tx, rx) = mpsc::channel();
-        let tx_clone = tx.clone();
-        let playing_cb = Arc::new(on_playing_changed);
-        let thread = thread::Builder::new()
-            .name("ailand-smtc".into())
-            .stack_size(256 * 1024)
-            .spawn(move || {
-                let com_ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
-                run_smtc_loop(hwnd_raw, notify_msg, shared_snap, rx, tx_clone, playing_cb);
-                if com_ok {
-                    unsafe { CoUninitialize() };
-                }
-            })
-            .ok();
-        Self { tx, thread }
-    }
-
-    pub fn send_command(&self, cmd: MediaCommand) {
-        let _ = self.tx.send(SmtcMsg::Command(cmd));
-    }
-
-    pub fn shutdown(&mut self) {
-        let _ = self.tx.send(SmtcMsg::Shutdown);
-        if let Some(h) = self.thread.take() {
-            let _ = h.join();
-        }
-    }
-}
-
-impl Drop for SmtcWorker {
-    fn drop(&mut self) {
-        self.shutdown();
-    }
 }
 
 fn post_notify(hwnd_raw: isize, msg: u32) {
@@ -93,16 +53,17 @@ fn post_notify(hwnd_raw: isize, msg: u32) {
     }
 }
 
-fn run_smtc_loop(
+pub(super) fn run_smtc_loop(
     hwnd_raw: isize,
     notify_msg: u32,
     shared_snap: Arc<Mutex<MediaSnapshot>>,
     rx: Receiver<SmtcMsg>,
     tx: Sender<SmtcMsg>,
+    stop: Arc<AtomicBool>,
     on_playing: Arc<dyn Fn(bool) + Send + Sync>,
 ) {
     let Ok(op) = SmtcManager::RequestAsync() else { return };
-    let Ok(manager) = op.join() else { return };
+    let Some(manager) = await_async_op(&op, 3_000, &stop) else { return };
 
     let tx_cur = tx.clone();
     let tok_cur = manager
@@ -111,12 +72,21 @@ fn run_smtc_loop(
             Ok(())
         }))
         .unwrap_or(0);
+    let tx_sess = tx.clone();
+    let tok_sessions = manager
+        .SessionsChanged(&TypedEventHandler::new(move |_, _| {
+            let _ = tx_sess.send(SmtcMsg::Refresh);
+            Ok(())
+        }))
+        .unwrap_or(0);
 
     let mut hooks: Option<SessionHooks> = None;
     let mut decoder = ArtworkDecoder::new();
     let mut pinned_session_idx: Option<usize> = None;
     let mut last_track_key = String::new();
-    let mut last_track_change_at = std::time::Instant::now();
+    let mut last_track_change_at = Instant::now();
+    let mut last_art_decode_at: Option<Instant> = None;
+    let mut late_art_attempts: u8 = 0;
     let mut last_thumb_hash: u64 = 0;
     let mut last_artwork: Option<MediaArtwork> = None;
     let mut last_aura = None;
@@ -126,6 +96,9 @@ fn run_smtc_loop(
     let mut last_playing = false;
 
     let mut refresh = |hooks: &mut Option<SessionHooks>, pinned: &mut Option<usize>| {
+        if stop.load(Ordering::Acquire) {
+            return;
+        }
         let sessions = manager.GetSessions().ok();
         let session_count = sessions
             .as_ref()
@@ -142,12 +115,11 @@ fn run_smtc_loop(
             }
         } else {
             let cur = manager.GetCurrentSession().ok();
-            let cur_id = cur.as_ref().and_then(|s| s.SourceAppUserModelId().ok());
             let mut idx = 0usize;
-            if let (Some(list), Some(cid)) = (sessions.as_ref(), cur_id.as_ref()) {
+            if let (Some(list), Some(c)) = (sessions.as_ref(), cur.as_ref()) {
                 for i in 0..session_count {
                     if let Ok(item) = list.GetAt(i as u32) {
-                        if item.SourceAppUserModelId().ok().as_ref() == Some(cid) {
+                        if same_com_object(&item, c) {
                             idx = i;
                             break;
                         }
@@ -159,15 +131,11 @@ fn run_smtc_loop(
 
         let need_rehook = match (&*hooks, &session) {
             (None, Some(_)) | (Some(_), None) => true,
-            (Some(old), Some(new)) => {
-                old.session.SourceAppUserModelId().ok() != new.SourceAppUserModelId().ok()
-            }
+            (Some(old), Some(new)) => !same_com_object(&old.session, new),
             (None, None) => false,
         };
         if need_rehook {
-            if let Some(old) = hooks.take() {
-                old.detach();
-            }
+            *hooks = None;
             if let Some(s) = session.clone() {
                 *hooks = Some(SessionHooks::attach(s, &tx));
             }
@@ -180,6 +148,8 @@ fn run_smtc_loop(
             last_aura = None;
             last_palette = None;
             last_wash = None;
+            last_art_decode_at = None;
+            late_art_attempts = 0;
             if last_playing {
                 last_playing = false;
                 on_playing(false);
@@ -223,7 +193,7 @@ fn run_smtc_loop(
         let (title, artist, album, thumb) = sess
             .TryGetMediaPropertiesAsync()
             .ok()
-            .and_then(|op| op.join().ok())
+            .and_then(|op| await_async_op(&op, 1_500, &stop))
             .map(|p| {
                 (
                     p.Title().map(|s| s.to_string()).unwrap_or_default(),
@@ -253,12 +223,21 @@ fn run_smtc_loop(
         let new_key = snap.track_key();
         let track_changed = new_key != last_track_key;
         if track_changed {
-            last_track_change_at = std::time::Instant::now();
+            last_track_change_at = Instant::now();
+            last_art_decode_at = None;
+            late_art_attempts = 0;
         }
-        let retry_late_art = last_track_change_at.elapsed() < std::time::Duration::from_secs(5);
+        let retry_late_art = !track_changed
+            && last_track_change_at.elapsed() < LATE_ART_WINDOW
+            && late_art_attempts < LATE_ART_MAX_ATTEMPTS
+            && last_art_decode_at.is_none_or(|t| t.elapsed() >= LATE_ART_MIN_GAP);
         if track_changed || last_artwork.is_none() || retry_late_art {
+            last_art_decode_at = Some(Instant::now());
+            if retry_late_art {
+                late_art_attempts = late_art_attempts.saturating_add(1);
+            }
             if let Some(t_ref) = thumb {
-                if let Some(art) = decoder.decode(&t_ref) {
+                if let Some(art) = decoder.decode(&t_ref, &stop) {
                     let mut h: u64 = 0xcbf29ce484222325 ^ (art.pbgra.len() as u64);
                     for &b in art.pbgra.iter().step_by(97) {
                         h = (h ^ b as u64).wrapping_mul(0x100000001b3);
@@ -326,9 +305,24 @@ fn run_smtc_loop(
 
     refresh(&mut hooks, &mut pinned_session_idx);
 
-    while let Ok(msg) = rx.recv() {
+    let mut pending: VecDeque<SmtcMsg> = VecDeque::new();
+    while !stop.load(Ordering::Acquire) {
+        let msg = if let Some(queued) = pending.pop_front() {
+            queued
+        } else {
+            let Ok(m) = rx.recv() else { break };
+            m
+        };
         match msg {
-            SmtcMsg::Refresh => refresh(&mut hooks, &mut pinned_session_idx),
+            SmtcMsg::Refresh => {
+                // Coalesce back-to-back Refresh notifications while preserving non-Refresh messages.
+                while let Ok(extra) = rx.try_recv() {
+                    if !matches!(extra, SmtcMsg::Refresh) {
+                        pending.push_back(extra);
+                    }
+                }
+                refresh(&mut hooks, &mut pinned_session_idx);
+            }
             SmtcMsg::Command(cmd) => {
                 if matches!(cmd, MediaCommand::NextSession) {
                     let count = manager
@@ -355,16 +349,8 @@ fn run_smtc_loop(
                             let _ = h.session.TryChangePlaybackPositionAsync((pos_ms as i64).saturating_mul(10_000));
                             let _ = tx.send(SmtcMsg::Refresh);
                         }
-                        MediaCommand::FocusApp => {
-                            if let Ok(aumid) = h.session.SourceAppUserModelId() {
-                                let (t, a) = shared_snap
-                                    .lock()
-                                    .map(|g| (g.title.clone(), g.artist.clone()))
-                                    .unwrap_or_default();
-                                focus_media_app_window(&aumid.to_string(), &t, &a);
-                            }
-                        }
-                        MediaCommand::NextSession => {}
+                        // FocusApp runs strictly on the UI thread (see media_ctl.rs) for foreground rights.
+                        MediaCommand::FocusApp | MediaCommand::NextSession => {}
                     }
                 }
             }
@@ -382,6 +368,7 @@ fn run_smtc_loop(
         }
     }
 
-    if let Some(old) = hooks.take() { old.detach(); }
+    drop(hooks);
     if tok_cur != 0 { let _ = manager.RemoveCurrentSessionChanged(tok_cur); }
+    if tok_sessions != 0 { let _ = manager.RemoveSessionsChanged(tok_sessions); }
 }

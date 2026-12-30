@@ -298,3 +298,47 @@ fn idle_album_aura_falls_back_to_neutral_liquid_glass() {
     assert_eq!(model.effective_theme_id(), ThemeId::LiquidGlass);
     assert_eq!(model.effective_accent(), glass_acc);
 }
+
+#[test]
+fn oled_shift_is_unified_and_clamped_in_tight_peek() {
+    let mut model = IslandModel::new();
+    model.theme = ThemeId::OledPure;
+    model.settings.oled_care = true;
+    model.snap_to_state(IslandState::Peek);
+    model.oled_shift_dip = (1.5, -3.0);
+    let geom = model.current_pill();
+    assert!(geom.rect.y >= 2.0 - 0.01, "negative oy must be clamped in TightPeek: {:?}", geom.rect);
+}
+
+#[test]
+fn stage_bounds_include_quick_ask_and_onboarding() {
+    let screen = ScreenRect { left: 0, top: 0, width: 1920, height: 1080 };
+    let (_, _, qw, qh) = compute_stage_bounds(IslandState::QuickAsk, true, screen, 1.0, 0.0);
+    let (exp_qw, exp_qh) = stage_size_for_mode(StageMode::QuickAskStage);
+    assert_eq!((qw as f32, qh as f32), (exp_qw, exp_qh));
+
+    let (_, _, ow, oh) = compute_stage_bounds(IslandState::Onboarding, true, screen, 1.0, 0.0);
+    let (exp_ow, exp_oh) = stage_size_for_mode(StageMode::FullStage);
+    assert_eq!((ow as f32, oh as f32), (exp_ow, exp_oh));
+}
+
+#[test]
+fn app_launch_preserves_gamebar_stage_and_rebases_on_resize() {
+    let mut model = IslandModel::new();
+    model.transition_to(IslandState::GameBar);
+    while model.step(1.0 / 60.0) {}
+    model.trigger_app_launch(crate::app_launch::AppLaunchSpec {
+        display_name: "Game".into(),
+        subtitle: "Launching".into(),
+        accent: ColorRgba::from_hex(0x3B82F6, 1.0),
+        kind: crate::app_launch::AppLaunchKind::Full,
+        duration_sec: 1.0,
+        icon: None,
+    });
+    assert_eq!(model.required_stage_mode(), StageMode::GameBarStage);
+    let before = model.app_launch.as_ref().unwrap().start_rect.x;
+    let old_w = model.stage_w_dip;
+    model.sync_stage_size(old_w + 40.0, model.stage_h_dip);
+    let after = model.app_launch.as_ref().unwrap().start_rect.x;
+    assert!((after - (before + 20.0)).abs() < 0.01);
+}

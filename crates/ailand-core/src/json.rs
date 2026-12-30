@@ -36,7 +36,11 @@ impl JsonValue {
     }
 
     pub fn as_i64(&self) -> Option<i64> {
-        self.as_f64().map(|n| n.round() as i64)
+        let n = self.as_f64()?;
+        if n.fract() != 0.0 || n < (i64::MIN as f64) || n >= 9_223_372_036_854_775_808.0 {
+            return None;
+        }
+        Some(n as i64)
     }
 
     pub fn as_bool(&self) -> Option<bool> {
@@ -57,6 +61,7 @@ impl JsonValue {
 /// Parses an RFC-8259 JSON document into a `JsonValue`.
 pub fn parse_json(input: &str) -> Option<JsonValue> {
     let mut parser = Parser {
+        input,
         bytes: input.as_bytes(),
         pos: 0,
     };
@@ -88,6 +93,7 @@ pub fn json_escape(s: &str) -> String {
 }
 
 struct Parser<'a> {
+    input: &'a str,
     bytes: &'a [u8],
     pos: usize,
 }
@@ -192,13 +198,20 @@ impl<'a> Parser<'a> {
     fn parse_string(&mut self) -> Option<String> {
         self.pos += 1; // '"'
         let mut out = String::new();
+        let mut run_start = self.pos;
         while self.pos < self.bytes.len() {
             let b = self.bytes[self.pos];
             if b == b'"' {
+                if self.pos > run_start {
+                    out.push_str(&self.input[run_start..self.pos]);
+                }
                 self.pos += 1;
                 return Some(out);
             }
             if b == b'\\' {
+                if self.pos > run_start {
+                    out.push_str(&self.input[run_start..self.pos]);
+                }
                 self.pos += 1;
                 let esc = *self.bytes.get(self.pos)?;
                 self.pos += 1;
@@ -214,37 +227,40 @@ impl<'a> Parser<'a> {
                     b'u' => {
                         let code = self.parse_hex4()?;
                         if (0xD800..=0xDBFF).contains(&code) {
-                            // UTF-16 surrogate pair
+                            // UTF-16 high surrogate: consume following \uXXXX only if it is a low surrogate.
+                            let saved = self.pos;
+                            let mut combined_char = None;
                             if self.bytes[self.pos..].starts_with(b"\\u") {
                                 self.pos += 2;
-                                let low = self.parse_hex4()?;
-                                if (0xDC00..=0xDFFF).contains(&low) {
-                                    let combined = 0x10000
-                                        + (((code - 0xD800) as u32) << 10)
-                                        + ((low - 0xDC00) as u32);
-                                    if let Some(ch) = char::from_u32(combined) {
-                                        out.push(ch);
+                                if let Some(low) = self.parse_hex4() {
+                                    if (0xDC00..=0xDFFF).contains(&low) {
+                                        let combined = 0x10000
+                                            + (((code - 0xD800) as u32) << 10)
+                                            + ((low - 0xDC00) as u32);
+                                        combined_char = char::from_u32(combined);
                                     }
                                 }
                             }
+                            if let Some(ch) = combined_char {
+                                out.push(ch);
+                            } else {
+                                self.pos = saved;
+                                out.push('\u{FFFD}');
+                            }
+                        } else if (0xDC00..=0xDFFF).contains(&code) {
+                            out.push('\u{FFFD}');
                         } else if let Some(ch) = char::from_u32(code as u32) {
                             out.push(ch);
                         }
                     }
                     _ => return None,
                 }
-            } else if b < 0x80 {
-                if b < 0x20 {
-                    return None;
-                }
-                out.push(b as char);
-                self.pos += 1;
+                run_start = self.pos;
+            } else if b < 0x20 {
+                return None;
             } else {
-                // Multi-byte UTF-8 sequence
-                let rest = std::str::from_utf8(&self.bytes[self.pos..]).ok()?;
-                let ch = rest.chars().next()?;
-                out.push(ch);
-                self.pos += ch.len_utf8();
+                // Multi-byte UTF-8 runs are already guaranteed valid by `&str`.
+                self.pos += 1;
             }
         }
         None
@@ -296,5 +312,47 @@ impl<'a> Parser<'a> {
         let s = std::str::from_utf8(&self.bytes[start..self.pos]).ok()?;
         let n = s.parse::<f64>().ok()?;
         n.is_finite().then_some(n)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn handles_utf16_surrogates_and_long_utf8_strings() {
+        let valid = parse_json(r#""\uD83D\uDE00""#).unwrap();
+        assert_eq!(valid.as_str(), Some("😀"));
+
+        let broken_then_ascii = parse_json(r#""\uD800\u0041""#).unwrap();
+        assert_eq!(broken_then_ascii.as_str(), Some("\u{FFFD}A"));
+
+        let lone_high = parse_json(r#""\uD800""#).unwrap();
+        assert_eq!(lone_high.as_str(), Some("\u{FFFD}"));
+
+        let lone_low = parse_json(r#""\uDC00x""#).unwrap();
+        assert_eq!(lone_low.as_str(), Some("\u{FFFD}x"));
+
+        let long_utf8 = "café日本語".repeat(2000);
+        let json = format!("\"{long_utf8}\"");
+        assert_eq!(parse_json(&json).unwrap().as_str(), Some(long_utf8.as_str()));
+    }
+
+    #[test]
+    fn as_i64_rejects_non_integers_and_out_of_range_floats() {
+        assert_eq!(parse_json("42").unwrap().as_i64(), Some(42));
+        assert_eq!(parse_json("-9007199254740992").unwrap().as_i64(), Some(-9_007_199_254_740_992));
+        assert_eq!(parse_json("0").unwrap().as_i64(), Some(0));
+        assert_eq!(parse_json("1.5").unwrap().as_i64(), None);
+        assert_eq!(parse_json("1e30").unwrap().as_i64(), None);
+        assert_eq!(parse_json("-1e30").unwrap().as_i64(), None);
+        assert_eq!(parse_json("9223372036854775808.0").unwrap().as_i64(), None);
+        assert_eq!(parse_json("123 trailing"), None);
+    }
+
+    #[test]
+    fn rejects_excessive_nesting_depth() {
+        let deep = "[".repeat(MAX_DEPTH + 2) + &"]".repeat(MAX_DEPTH + 2);
+        assert_eq!(parse_json(&deep), None);
     }
 }

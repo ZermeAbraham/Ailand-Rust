@@ -2,9 +2,10 @@
 
 mod audio;
 mod lyrics;
+mod lyrics_http;
 mod smtc;
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use ailand_core::{MediaCommand, MediaSnapshot};
@@ -12,10 +13,11 @@ use audio::AudioVisualizer;
 pub use smtc::focus_media_app_window;
 use smtc::SmtcWorker;
 
-/// Manages SMTC metadata, artwork decoding, WASAPI audio bars, and cached synced lyrics.
+/// Manages SMTC metadata, artwork decoding, lock-free WASAPI audio bars, and cached synced lyrics.
 pub struct MediaService {
     snapshot: Arc<Mutex<MediaSnapshot>>,
     visualizer: Arc<Mutex<AudioVisualizer>>,
+    bars: Arc<[AtomicU32; 5]>,
     vis_enabled: Arc<AtomicBool>,
     smtc: SmtcWorker,
 }
@@ -24,7 +26,9 @@ impl MediaService {
     /// Starts the event-driven SMTC thread; WASAPI and WinHTTP stay unloaded until needed.
     pub fn start(hwnd_raw: isize, notify_msg: u32) -> Self {
         let snapshot = Arc::new(Mutex::new(MediaSnapshot::default()));
-        let visualizer = Arc::new(Mutex::new(AudioVisualizer::new()));
+        let vis = AudioVisualizer::new();
+        let bars = vis.bars_handle();
+        let visualizer = Arc::new(Mutex::new(vis));
         let vis_enabled = Arc::new(AtomicBool::new(true));
         let vis_cb = Arc::clone(&visualizer);
         let en_cb = Arc::clone(&vis_enabled);
@@ -37,6 +41,7 @@ impl MediaService {
         Self {
             snapshot,
             visualizer,
+            bars,
             vis_enabled,
             smtc,
         }
@@ -66,14 +71,18 @@ impl MediaService {
         snap
     }
 
+    /// Lock-free read of the 5 smoothed FFT audio bars.
     pub fn audio_bars(&self) -> [f32; 5] {
         if !self.vis_enabled.load(Ordering::Acquire) {
             return [0.0; 5];
         }
-        self.visualizer
-            .lock()
-            .map(|v| v.read_bars())
-            .unwrap_or([0.0; 5])
+        [
+            f32::from_bits(self.bars[0].load(Ordering::Acquire)),
+            f32::from_bits(self.bars[1].load(Ordering::Acquire)),
+            f32::from_bits(self.bars[2].load(Ordering::Acquire)),
+            f32::from_bits(self.bars[3].load(Ordering::Acquire)),
+            f32::from_bits(self.bars[4].load(Ordering::Acquire)),
+        ]
     }
 
     pub fn send_command(&self, cmd: MediaCommand) {

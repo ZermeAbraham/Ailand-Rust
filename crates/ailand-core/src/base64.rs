@@ -40,10 +40,13 @@ pub fn encode(input: &[u8]) -> String {
 }
 
 /// Strictly decodes RFC 4648 padded Base64.
-/// Rejects invalid characters, wrong lengths, and misplaced padding (`"AA=A"`, padding before end).
+/// Rejects invalid characters, wrong lengths, misplaced padding, and non-canonical pad bits.
 pub fn decode(input: &str) -> Option<Vec<u8>> {
     let bytes = input.as_bytes();
-    if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
+    if bytes.is_empty() {
+        return Some(Vec::new());
+    }
+    if !bytes.len().is_multiple_of(4) {
         return None;
     }
     let chunks = bytes.as_chunks::<4>().0;
@@ -62,6 +65,12 @@ pub fn decode(input: &str) -> Option<Vec<u8>> {
         }
         let v2 = if p2 { 0 } else { b64_val(chunk[2])? };
         let v3 = if p3 { 0 } else { b64_val(chunk[3])? };
+        if p2 && p3 && (v1 & 0x0F) != 0 {
+            return None;
+        }
+        if !p2 && p3 && (v2 & 0x03) != 0 {
+            return None;
+        }
         let n = (v0 << 18) | (v1 << 12) | (v2 << 6) | v3;
         out.push(((n >> 16) & 0xFF) as u8);
         if !p2 {
@@ -88,7 +97,7 @@ pub fn decode_mime(input: &str) -> Vec<u8> {
             break;
         }
     }
-    if clean.is_empty() {
+    if clean.is_empty() || clean.len() % 4 == 1 {
         return Vec::new();
     }
     while !clean.len().is_multiple_of(4) {
@@ -105,18 +114,16 @@ mod tests {
     fn round_trip_and_strict_padding() {
         for raw in [b"".as_slice(), b"a", b"ab", b"abc", b"hello world!"] {
             let enc = encode(raw);
-            if raw.is_empty() {
-                assert_eq!(enc, "");
-                assert_eq!(decode(""), None);
-            } else {
-                assert_eq!(decode(&enc).as_deref(), Some(raw));
-            }
+            assert_eq!(decode(&enc).as_deref(), Some(raw));
         }
         assert_eq!(decode("AA=A"), None);
         assert_eq!(decode("AA==AAAA"), None);
         assert_eq!(decode("A==="), None);
+        assert_eq!(decode("AB=="), None); // non-canonical padding bits
+        assert_eq!(decode("AAB="), None); // non-canonical padding bits
         assert_eq!(decode("====AAAA"), None);
         assert_eq!(decode("abc"), None);
+        assert!(decode_mime("A").is_empty());
         assert_eq!(decode_mime("SGVs\r\nbG8g\nV29ybGQ="), b"Hello World");
     }
 }

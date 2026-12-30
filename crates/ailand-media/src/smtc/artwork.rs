@@ -1,7 +1,7 @@
-//! Crisp 256×256 center-cropped WIC PBGRA artwork decoder with cached factory
-//! and chunked stream fallback when `stream.Size() == 0`.
+//! Crisp 256×256 center-cropped WIC PBGRA artwork decoder with cached factory,
+//! dimension safety cap (`<= 4096`), and cancelable chunked stream fallback.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use ailand_core::MediaArtwork;
 use windows::core::Interface;
@@ -13,9 +13,13 @@ use windows::Win32::Graphics::Imaging::{
 };
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 
+use super::session::await_async_op;
+
 const ARTWORK_DIM: u32 = 256;
+const MAX_SOURCE_DIM: u32 = 4096;
 const MAX_THUMB_BYTES: usize = 4 * 1024 * 1024;
 const CHUNK_BYTES: u32 = 64 * 1024;
+const STREAM_OP_TIMEOUT_MS: u32 = 2_000;
 static ARTWORK_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub(super) struct ArtworkDecoder {
@@ -31,8 +35,12 @@ impl ArtworkDecoder {
         self.wic = None;
     }
 
-    pub fn decode(&mut self, thumb: &IRandomAccessStreamReference) -> Option<MediaArtwork> {
-        let bytes = read_thumbnail_bytes(thumb)?;
+    pub fn decode(
+        &mut self,
+        thumb: &IRandomAccessStreamReference,
+        stop: &AtomicBool,
+    ) -> Option<MediaArtwork> {
+        let bytes = read_thumbnail_bytes(thumb, stop)?;
         let factory = match self.wic.as_ref() {
             Some(f) => f,
             None => {
@@ -58,7 +66,7 @@ impl ArtworkDecoder {
             let mut src_w = 0u32;
             let mut src_h = 0u32;
             frame.GetSize(&mut src_w, &mut src_h).ok()?;
-            if src_w == 0 || src_h == 0 {
+            if src_w == 0 || src_h == 0 || src_w > MAX_SOURCE_DIM || src_h > MAX_SOURCE_DIM {
                 return None;
             }
 
@@ -112,8 +120,12 @@ impl ArtworkDecoder {
     }
 }
 
-fn read_thumbnail_bytes(thumb: &IRandomAccessStreamReference) -> Option<Vec<u8>> {
-    let stream = thumb.OpenReadAsync().ok()?.join().ok()?;
+fn read_thumbnail_bytes(
+    thumb: &IRandomAccessStreamReference,
+    stop: &AtomicBool,
+) -> Option<Vec<u8>> {
+    let op = thumb.OpenReadAsync().ok()?;
+    let stream = await_async_op(&op, STREAM_OP_TIMEOUT_MS, stop)?;
     let size = stream.Size().unwrap_or(0);
     if size > MAX_THUMB_BYTES as u64 {
         return None;
@@ -122,7 +134,8 @@ fn read_thumbnail_bytes(thumb: &IRandomAccessStreamReference) -> Option<Vec<u8>>
     let reader = DataReader::CreateDataReader(&input).ok()?;
     if size > 0 {
         let len = size as u32;
-        let loaded = reader.LoadAsync(len).ok()?.join().ok()?;
+        let load_op = reader.LoadAsync(len).ok()?;
+        let loaded = await_async_op(&load_op, STREAM_OP_TIMEOUT_MS, stop)?;
         if loaded == 0 {
             return None;
         }
@@ -134,11 +147,14 @@ fn read_thumbnail_bytes(thumb: &IRandomAccessStreamReference) -> Option<Vec<u8>>
     // Fallback for providers reporting Size() == 0: read in 64 KB chunks until EOF.
     let mut out = Vec::new();
     loop {
-        if out.len() >= MAX_THUMB_BYTES {
+        if out.len() >= MAX_THUMB_BYTES || stop.load(Ordering::Acquire) {
             break;
         }
         let want = CHUNK_BYTES.min((MAX_THUMB_BYTES - out.len()) as u32);
-        let Ok(loaded) = reader.LoadAsync(want).and_then(|op| op.join()) else {
+        let Ok(load_op) = reader.LoadAsync(want) else {
+            break;
+        };
+        let Some(loaded) = await_async_op(&load_op, STREAM_OP_TIMEOUT_MS, stop) else {
             break;
         };
         if loaded == 0 {

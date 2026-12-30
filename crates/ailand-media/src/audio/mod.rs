@@ -1,7 +1,8 @@
 //! WASAPI loopback 5-band FFT audio visualizer (0 threads and 0% CPU when paused).
-//! Supports `WAVE_FORMAT_EXTENSIBLE` SubFormat GUIDs, unaligned reads, and automatic
-//! recovery on `AUDCLNT_E_DEVICE_INVALIDATED`.
+//! Supports float32 and PCM 16/24/32-bit multi-channel formats, `nBlockAlign`, automatic
+//! default-endpoint switching (`IMMNotificationClient`), and transient error recovery.
 
+mod device_watch;
 mod fft;
 
 use std::ptr;
@@ -21,11 +22,20 @@ use windows::Win32::System::Com::{
 };
 use windows_core::GUID;
 
+use device_watch::DefaultEndpointWatcher;
 use fft::SpectrumAnalyzer;
 
+const WAVE_FORMAT_PCM: u16 = 1;
 const WAVE_FORMAT_IEEE_FLOAT: u16 = 3;
 const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
 const AUDCLNT_E_DEVICE_INVALIDATED: i32 = 0x8889_0004u32 as i32;
+const AUDCLNT_E_RESOURCES_INVALIDATED: i32 = 0x8889_0026u32 as i32;
+const AUDCLNT_E_SERVICE_NOT_RUNNING: i32 = 0x8889_0010u32 as i32;
+const AUDCLNT_E_ENDPOINT_CREATE_FAILED: i32 = 0x8889_000Fu32 as i32;
+const E_NOTFOUND_HR: i32 = 0x8007_0490u32 as i32;
+
+const KSDATAFORMAT_SUBTYPE_PCM: GUID =
+    GUID::from_u128(0x00000001_0000_0010_8000_00aa00389b71);
 const KSDATAFORMAT_SUBTYPE_IEEE_FLOAT: GUID =
     GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
 
@@ -56,8 +66,17 @@ impl AudioVisualizer {
         }
     }
 
+    pub fn bars_handle(&self) -> Arc<[AtomicU32; 5]> {
+        Arc::clone(&self.bars)
+    }
+
     pub fn set_active(&mut self, playing: bool) {
         if playing {
+            if self.worker.as_ref().is_some_and(JoinHandle::is_finished) {
+                if let Some(done) = self.worker.take() {
+                    let _ = done.join();
+                }
+            }
             if self.worker.is_none() {
                 self.stop_flag.store(false, Ordering::Release);
                 let bars = Arc::clone(&self.bars);
@@ -82,16 +101,6 @@ impl AudioVisualizer {
             bar.store(0.0f32.to_bits(), Ordering::Release);
         }
     }
-
-    pub fn read_bars(&self) -> [f32; 5] {
-        [
-            f32::from_bits(self.bars[0].load(Ordering::Acquire)),
-            f32::from_bits(self.bars[1].load(Ordering::Acquire)),
-            f32::from_bits(self.bars[2].load(Ordering::Acquire)),
-            f32::from_bits(self.bars[3].load(Ordering::Acquire)),
-            f32::from_bits(self.bars[4].load(Ordering::Acquire)),
-        ]
-    }
 }
 
 impl Drop for AudioVisualizer {
@@ -100,15 +109,94 @@ impl Drop for AudioVisualizer {
     }
 }
 
+fn is_transient_wasapi_err(hr: i32) -> bool {
+    matches!(
+        hr,
+        AUDCLNT_E_DEVICE_INVALIDATED
+            | AUDCLNT_E_RESOURCES_INVALIDATED
+            | AUDCLNT_E_SERVICE_NOT_RUNNING
+            | AUDCLNT_E_ENDPOINT_CREATE_FAILED
+            | E_NOTFOUND_HR
+    )
+}
+
+#[derive(Clone, Copy)]
+enum SampleFmt {
+    Float32,
+    Pcm16,
+    Pcm24,
+    Pcm32,
+    Unsupported,
+}
+
+unsafe fn detect_sample_format(fmt_ptr: *const WAVEFORMATEX) -> (usize, usize, usize, SampleFmt) {
+    let channels = unsafe { (*fmt_ptr).nChannels.max(1) } as usize;
+    let bps = unsafe { (*fmt_ptr).wBitsPerSample };
+    let block_align = unsafe { (*fmt_ptr).nBlockAlign } as usize;
+    let sample_bytes = (bps as usize / 8).max(1);
+    let stride = block_align.max(channels * sample_bytes);
+    let tag = unsafe { (*fmt_ptr).wFormatTag };
+    let cb = unsafe { (*fmt_ptr).cbSize } as usize;
+
+    let (is_float, is_pcm) = if tag == WAVE_FORMAT_IEEE_FLOAT {
+        (true, false)
+    } else if tag == WAVE_FORMAT_PCM {
+        (false, true)
+    } else if tag == WAVE_FORMAT_EXTENSIBLE && cb >= 22 {
+        let ext = unsafe { ptr::read_unaligned(fmt_ptr.cast::<WAVEFORMATEXTENSIBLE>()) };
+        let sub = ext.SubFormat;
+        (sub == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT, sub == KSDATAFORMAT_SUBTYPE_PCM)
+    } else {
+        (false, false)
+    };
+
+    let fmt = match (is_float, is_pcm, bps) {
+        (true, _, 32) => SampleFmt::Float32,
+        (_, true, 16) => SampleFmt::Pcm16,
+        (_, true, 24) => SampleFmt::Pcm24,
+        (_, true, 32) => SampleFmt::Pcm32,
+        _ => SampleFmt::Unsupported,
+    };
+    (channels, stride, sample_bytes, fmt)
+}
+
+#[inline]
+unsafe fn read_channel_sample(ptr: *const u8, fmt: SampleFmt) -> f32 {
+    let raw = match fmt {
+        SampleFmt::Float32 => unsafe { ptr::read_unaligned(ptr.cast::<f32>()) },
+        SampleFmt::Pcm16 => (unsafe { ptr::read_unaligned(ptr.cast::<i16>()) }) as f32 / 32768.0,
+        SampleFmt::Pcm24 => {
+            let b0 = unsafe { *ptr } as i32;
+            let b1 = unsafe { *ptr.add(1) } as i32;
+            let b2 = unsafe { *ptr.add(2) } as i8 as i32;
+            let val = (b2 << 16) | (b1 << 8) | b0;
+            val as f32 / 8_388_608.0
+        }
+        SampleFmt::Pcm32 => (unsafe { ptr::read_unaligned(ptr.cast::<i32>()) }) as f32 / 2_147_483_648.0,
+        SampleFmt::Unsupported => 0.0,
+    };
+    if raw.is_finite() { raw.clamp(-4.0, 4.0) } else { 0.0 }
+}
+
 fn run_loopback(bars: Arc<[AtomicU32; 5]>, stop: Arc<AtomicBool>) {
     let com_ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
     let mut retries = 0u32;
     while !stop.load(Ordering::Acquire) {
-        match unsafe { run_loopback_inner(&bars, &stop) } {
-            Ok(()) => break,
-            Err(e) if e.code().0 == AUDCLNT_E_DEVICE_INVALIDATED && retries < 8 => {
+        match unsafe { run_loopback_inner(&bars, &stop, &mut retries) } {
+            Ok(true) => {
+                retries = 0;
+                continue; // Default audio endpoint changed; immediately rebind.
+            }
+            Ok(false) => break,
+            Err(e) if is_transient_wasapi_err(e.code().0) && retries < 10 => {
                 retries += 1;
-                thread::sleep(Duration::from_millis(250));
+                let wait_ms = (200 * retries).min(1_000) as u64;
+                let mut waited = 0u64;
+                while waited < wait_ms && !stop.load(Ordering::Acquire) {
+                    let step = (wait_ms - waited).min(50);
+                    thread::sleep(Duration::from_millis(step));
+                    waited += step;
+                }
             }
             Err(_) => {
                 for bar in bars.iter() {
@@ -123,40 +211,26 @@ fn run_loopback(bars: Arc<[AtomicU32; 5]>, stop: Arc<AtomicBool>) {
     }
 }
 
-unsafe fn detect_is_ieee_float(fmt_ptr: *const WAVEFORMATEX) -> (usize, u16, bool) {
-    let channels = unsafe { (*fmt_ptr).nChannels.max(1) } as usize;
-    let bps = unsafe { (*fmt_ptr).wBitsPerSample };
-    let tag = unsafe { (*fmt_ptr).wFormatTag };
-    let cb = unsafe { (*fmt_ptr).cbSize } as usize;
-    let is_float = if tag == WAVE_FORMAT_IEEE_FLOAT {
-        bps == 32
-    } else if tag == WAVE_FORMAT_EXTENSIBLE && cb >= 22 {
-        let ext = unsafe { ptr::read_unaligned(fmt_ptr.cast::<WAVEFORMATEXTENSIBLE>()) };
-        let sub = ext.SubFormat;
-        sub == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT && bps == 32
-    } else {
-        false
-    };
-    (channels, bps, is_float)
-}
-
 unsafe fn run_loopback_inner(
     bars: &Arc<[AtomicU32; 5]>,
     stop: &Arc<AtomicBool>,
-) -> windows::core::Result<()> {
+    retries: &mut u32,
+) -> windows::core::Result<bool> {
     let enumerator: IMMDeviceEnumerator =
         unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)? };
+    let watcher = DefaultEndpointWatcher::register(enumerator.clone());
     let device = unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole)? };
     let client: IAudioClient = unsafe { device.Activate(CLSCTX_ALL, None)? };
     let fmt_ptr: *mut WAVEFORMATEX = unsafe { client.GetMixFormat()? };
     if fmt_ptr.is_null() {
         return Err(windows::core::Error::from(windows::Win32::Foundation::E_FAIL));
     }
-    let (channels, sample_rate, bits_per_sample, is_float) = unsafe {
-        let (ch, bps, flt) = detect_is_ieee_float(fmt_ptr);
-        (ch, (*fmt_ptr).nSamplesPerSec.max(8_000) as usize, bps, flt)
+    let (channels, block_align, sample_bytes, sample_fmt, sample_rate) = unsafe {
+        let (ch, ba, sb, sf) = detect_sample_format(fmt_ptr);
+        (ch, ba, sb, sf, (*fmt_ptr).nSamplesPerSec.max(8_000) as usize)
     };
     let downsample_step = (sample_rate / 16_000).max(1);
+    let effective_rate = sample_rate as f32 / downsample_step as f32;
     let init_res = unsafe {
         client.Initialize(
             AUDCLNT_SHAREMODE_SHARED,
@@ -172,20 +246,26 @@ unsafe fn run_loopback_inner(
 
     let capture: IAudioCaptureClient = unsafe { client.GetService()? };
     unsafe { client.Start()? };
+    *retries = 0;
 
-    let mut analyzer = SpectrumAnalyzer::new();
+    let mut analyzer = SpectrumAnalyzer::with_sample_rate(effective_rate);
     let mut smoothed = [0.0f32; 5];
     let mut ds_counter = 0usize;
     let mut ds_accum = 0.0f32;
     let mut last_audio_at = std::time::Instant::now();
+    let mut device_changed = false;
 
     while !stop.load(Ordering::Acquire) {
+        if watcher.as_ref().is_some_and(DefaultEndpointWatcher::take_changed) {
+            device_changed = true;
+            break;
+        }
         let mut got_audio = false;
         let mut raw_peak = 0.0f32;
         loop {
             let pkt_len = match unsafe { capture.GetNextPacketSize() } {
                 Ok(n) => n,
-                Err(e) if e.code().0 == AUDCLNT_E_DEVICE_INVALIDATED => {
+                Err(e) if is_transient_wasapi_err(e.code().0) => {
                     let _ = unsafe { client.Stop() };
                     return Err(e);
                 }
@@ -201,7 +281,7 @@ unsafe fn run_loopback_inner(
                 capture.GetBuffer(&mut data_ptr, &mut frames_read, &mut flags, None, None)
             } {
                 Ok(()) => {}
-                Err(e) if e.code().0 == AUDCLNT_E_DEVICE_INVALIDATED => {
+                Err(e) if is_transient_wasapi_err(e.code().0) => {
                     let _ = unsafe { client.Stop() };
                     return Err(e);
                 }
@@ -211,46 +291,28 @@ unsafe fn run_loopback_inner(
             if frames_read > 0
                 && !data_ptr.is_null()
                 && (flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)) == 0
+                && !matches!(sample_fmt, SampleFmt::Unsupported)
             {
                 got_audio = true;
                 let fc = frames_read as usize;
-                if is_float && bits_per_sample == 32 {
-                    for f in 0..fc {
-                        let base = f * channels * 4;
-                        let l = unsafe { ptr::read_unaligned(data_ptr.add(base).cast::<f32>()) };
-                        let r = if channels > 1 {
-                            unsafe { ptr::read_unaligned(data_ptr.add(base + 4).cast::<f32>()) }
-                        } else {
-                            l
-                        };
-                        let mono = (l + r) * 0.5;
-                        raw_peak = raw_peak.max(mono.abs());
-                        ds_accum += mono;
-                        ds_counter += 1;
-                        if ds_counter >= downsample_step {
-                            analyzer.push_sample(ds_accum / downsample_step as f32);
-                            ds_counter = 0;
-                            ds_accum = 0.0;
+                let inv_ch = 1.0 / channels as f32;
+                for f in 0..fc {
+                    let base = f * block_align;
+                    let mut sum = 0.0f32;
+                    for ch in 0..channels {
+                        let offset = base + ch * sample_bytes;
+                        if offset + sample_bytes <= base + block_align {
+                            sum += unsafe { read_channel_sample(data_ptr.add(offset), sample_fmt) };
                         }
                     }
-                } else if bits_per_sample == 16 {
-                    for f in 0..fc {
-                        let base = f * channels * 2;
-                        let l = unsafe { ptr::read_unaligned(data_ptr.add(base).cast::<i16>()) } as f32 / 32768.0;
-                        let r = if channels > 1 {
-                            (unsafe { ptr::read_unaligned(data_ptr.add(base + 2).cast::<i16>()) }) as f32 / 32768.0
-                        } else {
-                            l
-                        };
-                        let mono = (l + r) * 0.5;
-                        raw_peak = raw_peak.max(mono.abs());
-                        ds_accum += mono;
-                        ds_counter += 1;
-                        if ds_counter >= downsample_step {
-                            analyzer.push_sample(ds_accum / downsample_step as f32);
-                            ds_counter = 0;
-                            ds_accum = 0.0;
-                        }
+                    let mono = sum * inv_ch;
+                    raw_peak = raw_peak.max(mono.abs());
+                    ds_accum += mono;
+                    ds_counter += 1;
+                    if ds_counter >= downsample_step {
+                        analyzer.push_sample(ds_accum / downsample_step as f32);
+                        ds_counter = 0;
+                        ds_accum = 0.0;
                     }
                 }
             }
@@ -260,23 +322,27 @@ unsafe fn run_loopback_inner(
         if got_audio && raw_peak >= 0.0025 {
             last_audio_at = std::time::Instant::now();
         }
-        // Hold ring spectrum across brief WASAPI packet gaps (no sawtooth flicker);
-        // only decay to silence after ~120 ms with no non-silent audio.
-        let target_bands = if got_audio && raw_peak >= 0.0025 {
-            analyzer.compute_bands()
-        } else if last_audio_at.elapsed() < Duration::from_millis(120) {
+        let target_bands = if (got_audio && raw_peak >= 0.0025)
+            || last_audio_at.elapsed() < Duration::from_millis(120)
+        {
             analyzer.compute_bands()
         } else {
             analyzer.decay_silence();
             [0.0; 5]
         };
         for i in 0..5 {
-            let t = target_bands[i];
+            let t = if target_bands[i].is_finite() {
+                target_bands[i].clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
             let coeff = if t > smoothed[i] { 0.58 } else { 0.20 };
-            smoothed[i] += (t - smoothed[i]) * coeff;
-            if smoothed[i] < 0.012 {
-                smoothed[i] = 0.0;
-            }
+            let next = smoothed[i] + (t - smoothed[i]) * coeff;
+            smoothed[i] = if !next.is_finite() || next < 0.012 {
+                0.0
+            } else {
+                next.clamp(0.0, 1.0)
+            };
             bars[i].store(smoothed[i].to_bits(), Ordering::Release);
         }
 
@@ -284,5 +350,5 @@ unsafe fn run_loopback_inner(
     }
 
     let _ = unsafe { client.Stop() };
-    Ok(())
+    Ok(device_changed)
 }

@@ -1,7 +1,7 @@
 //! JSON serialization & deserialization helpers for `AppSettings`.
 
 use crate::hotkeys::HotkeyConfig;
-use crate::json::{json_escape, parse_json};
+use crate::json::{json_escape, parse_json, JsonValue};
 use crate::settings::AppSettings;
 
 impl AppSettings {
@@ -56,6 +56,9 @@ impl AppSettings {
 
     pub fn from_json(raw: &str) -> Option<Self> {
         let v = parse_json(raw)?;
+        if !matches!(v, JsonValue::Object(_)) {
+            return None;
+        }
         let mut s = Self::default();
         if let Some(t) = v.get("theme").and_then(|x| x.as_str()) {
             s.theme = Self::parse_theme_key(t);
@@ -191,5 +194,19 @@ impl AppSettings {
             s.hotkeys = HotkeyConfig::from_json_value(hk);
         }
         Some(s)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_non_object_settings_json() {
+        assert!(AppSettings::from_json("null").is_none());
+        assert!(AppSettings::from_json("123").is_none());
+        assert!(AppSettings::from_json("[]").is_none());
+        assert!(AppSettings::from_json("\"hello\"").is_none());
+        assert!(AppSettings::from_json("{}").is_some());
     }
 }

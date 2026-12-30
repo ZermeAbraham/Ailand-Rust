@@ -33,6 +33,7 @@ dependencies = [
  "ailand-storage",
  "windows",
  "windows-core",
+ "windows-future",
 ]
 
 [[package]]

@@ -1,7 +1,7 @@
 //! Precision battery alerts controller: prioritizes Ailand's native DualSense/DS4/XInput
 //! readings and supplements with passive `DEVPKEY_Bluetooth_Battery` for headphones/mice/keyboards.
 
-use ailand_core::{BatteryAlert, BatteryAlertKind, ColorRgba, IslandState, ToastKind};
+use ailand_core::{BatteryAlert, BatteryAlertKind, BatterySourceKind, ColorRgba, IslandState, ToastKind};
 use ailand_gaming::{BluetoothBatteryService, HapticPattern};
 
 use super::{AppState, WM_APP_BT_BATTERY};
@@ -33,20 +33,42 @@ impl AppState {
         else {
             return;
         };
-        let alerts = self.battery_tracker.update_source(false, latest);
+        let alerts = self
+            .battery_tracker
+            .update_source(BatterySourceKind::BluetoothPeripheral, latest);
         self.emit_battery_alerts(alerts);
+    }
+
+    fn update_gamepad_sources(&mut self) -> Vec<BatteryAlert> {
+        let readings = self
+            .gamepad
+            .as_ref()
+            .map(|gp| gp.battery_readings())
+            .unwrap_or_default();
+        let mut hid = Vec::new();
+        let mut xinput = Vec::new();
+        for r in readings {
+            if r.source == BatterySourceKind::GamepadHid {
+                hid.push(r);
+            } else {
+                xinput.push(r);
+            }
+        }
+        let mut alerts = self
+            .battery_tracker
+            .update_source(BatterySourceKind::GamepadHid, hid);
+        alerts.extend(
+            self.battery_tracker
+                .update_source(BatterySourceKind::GamepadXInput, xinput),
+        );
+        alerts
     }
 
     pub(super) fn check_gamepad_battery_readings(&mut self) {
         if !self.model.settings.battery_alerts {
             return;
         }
-        let readings = self
-            .gamepad
-            .as_ref()
-            .map(|gp| gp.battery_readings())
-            .unwrap_or_default();
-        let alerts = self.battery_tracker.update_source(true, readings);
+        let alerts = self.update_gamepad_sources();
         self.emit_battery_alerts(alerts);
     }
 
@@ -54,15 +76,17 @@ impl AppState {
         if !self.model.settings.battery_alerts {
             return;
         }
-        if let Some(readings) = self.gamepad.as_ref().map(|gp| gp.battery_readings()) {
-            let alerts = self.battery_tracker.update_source(true, readings);
-            self.emit_battery_alerts(alerts);
-        }
+        let mut combined = self.update_gamepad_sources();
         if let Some(ref svc) = self.bt_battery_service {
             svc.refresh_now();
         }
         let pre = self.battery_tracker.collect_prelaunch_warnings();
-        self.emit_battery_alerts(pre);
+        for alert in pre {
+            if !combined.iter().any(|existing| existing.key == alert.key) {
+                combined.push(alert);
+            }
+        }
+        self.emit_battery_alerts(combined);
     }
 
     fn emit_battery_alerts(&mut self, alerts: Vec<BatteryAlert>) {

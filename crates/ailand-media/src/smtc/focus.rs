@@ -1,22 +1,20 @@
 //! Brings the active media player window (Win32, browser/PWA, tray-hidden, or UWP) to foreground.
 
-use windows::core::{w, BOOL, HSTRING, PCWSTR};
+use windows::core::{BOOL, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT, TRUE};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_LOCAL_SERVER};
 use windows::Win32::System::Threading::{
     AttachThreadInput, GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW,
     PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
-use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::Shell::{ApplicationActivationManager, IApplicationActivationManager, AO_NONE};
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, BringWindowToTop, EnumChildWindows, EnumWindows, GetForegroundWindow,
     GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
     GetWindowThreadProcessId, IsIconic, IsWindowVisible, SetForegroundWindow, ShowWindow,
-    SwitchToThisWindow, GWL_EXSTYLE, GW_OWNER, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL,
-    WS_EX_TOOLWINDOW,
+    SwitchToThisWindow, GWL_EXSTYLE, GW_OWNER, SW_RESTORE, SW_SHOW, WS_EX_TOOLWINDOW,
 };
-
-const ASFW_ANY: u32 = u32::MAX;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AumidMatchSpec {
@@ -155,8 +153,22 @@ fn is_cloaked(hwnd: HWND) -> bool {
     hr.is_ok() && cloaked != 0
 }
 
+pub(crate) fn exe_stem(path: &str) -> &str {
+    let fname = path.rsplit(['\\', '/']).next().unwrap_or(path);
+    fname.strip_suffix(".exe").unwrap_or(fname)
+}
+
+fn stem_matches_needle(stem: &str, needle: &str) -> bool {
+    if matches!(needle, "arc" | "zen" | "mpv" | "vlc") {
+        stem == needle
+    } else {
+        stem.contains(needle)
+    }
+}
+
 fn is_browser_path(path: &str) -> bool {
-    BROWSER_NEEDLES.iter().any(|b| path.contains(b))
+    let stem = exe_stem(path);
+    BROWSER_NEEDLES.iter().any(|b| stem_matches_needle(stem, b))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -213,7 +225,8 @@ pub fn focus_media_app_window(aumid: &str, media_title: &str, media_artist: &str
     unsafe extern "system" fn child_proc(child: HWND, lparam: LPARAM) -> BOOL {
         let ctx = unsafe { &mut *(lparam.0 as *mut ChildCtx<'_>) };
         if let Some(path) = process_path_for_hwnd(child) {
-            if ctx.needles.iter().any(|n| path.contains(n.as_str())) {
+            let stem = exe_stem(&path);
+            if ctx.needles.iter().any(|n| stem_matches_needle(stem, n.as_str())) {
                 ctx.found = true;
                 return BOOL(0);
             }
@@ -258,7 +271,8 @@ pub fn focus_media_app_window(aumid: &str, media_title: &str, media_artist: &str
         if !is_visible && !is_iconic && title.is_empty() {
             return TRUE;
         }
-        let mut matched = ctx.spec.needles.iter().any(|n| path.contains(n.as_str()));
+        let stem = exe_stem(&path);
+        let mut matched = ctx.spec.needles.iter().any(|n| stem_matches_needle(stem, n.as_str()));
         if !matched && ctx.spec.is_browser_or_pwa && is_browser_path(&path) {
             let track_hit = !ctx.track_low.is_empty() && title.contains(ctx.track_low);
             let hint_hit = ctx.spec.title_hints.iter().any(|h| title.contains(h));
@@ -309,27 +323,32 @@ pub fn focus_media_app_window(aumid: &str, media_title: &str, media_artist: &str
         }
     }
 
-    // Fallback for UWP / packaged Shell AUMIDs when no window exists (e.g. minimized/suspended).
+    // Fallback for UWP / packaged Shell AUMIDs via COM IApplicationActivationManager (no explorer.exe spawn).
     if aumid.contains('!') {
-        let arg = HSTRING::from(format!("shell:AppsFolder\\{}", aumid.trim()));
-        let res = unsafe {
-            ShellExecuteW(
+        let app_id = HSTRING::from(aumid.trim());
+        unsafe {
+            let Ok(mgr) = CoCreateInstance::<_, IApplicationActivationManager>(
+                &ApplicationActivationManager,
                 None,
-                w!("open"),
-                w!("explorer.exe"),
-                PCWSTR(arg.as_ptr()),
-                PCWSTR::null(),
-                SW_SHOWNORMAL,
-            )
-        };
-        return (res.0 as isize) > 32;
+                CLSCTX_LOCAL_SERVER,
+            ) else {
+                return false;
+            };
+            return mgr
+                .ActivateApplication(PCWSTR(app_id.as_ptr()), PCWSTR::null(), AO_NONE)
+                .is_ok();
+        }
     }
     false
 }
 
 unsafe fn activate_hwnd_reliably(hwnd: HWND, was_hidden: bool) {
     unsafe {
-        let _ = AllowSetForegroundWindow(ASFW_ANY);
+        let mut tgt_pid = 0u32;
+        let tgt_tid = GetWindowThreadProcessId(hwnd, Some(&mut tgt_pid));
+        if tgt_pid != 0 {
+            let _ = AllowSetForegroundWindow(tgt_pid);
+        }
         if was_hidden {
             let _ = ShowWindow(hwnd, SW_SHOW);
             let _ = ShowWindow(hwnd, SW_RESTORE);
@@ -339,7 +358,6 @@ unsafe fn activate_hwnd_reliably(hwnd: HWND, was_hidden: bool) {
         let fg = GetForegroundWindow();
         let cur_tid = GetCurrentThreadId();
         let fg_tid = GetWindowThreadProcessId(fg, None);
-        let tgt_tid = GetWindowThreadProcessId(hwnd, None);
         let attach_fg = fg_tid != 0 && fg_tid != cur_tid;
         let attach_tgt = tgt_tid != 0 && tgt_tid != cur_tid && tgt_tid != fg_tid;
         if attach_fg { let _ = AttachThreadInput(cur_tid, fg_tid, true); }
@@ -385,5 +403,14 @@ mod tests {
         let s_min = score_candidate(&sp, "spotify", "all i need", "radiohead", true, true, 0);
         assert!(s_track > s_other);
         assert!(s_min > s_hidden);
+    }
+
+    #[test]
+    fn exe_stem_matching_avoids_username_and_folder_false_positives() {
+        assert!(!is_browser_path(r"c:\users\marcus\app.exe"));
+        assert!(!is_browser_path(r"c:\program files\zenith\editor.exe"));
+        assert!(is_browser_path(r"c:\users\marcus\appdata\local\arc\arc.exe"));
+        assert!(is_browser_path(r"c:\program files\zen browser\zen.exe"));
+        assert!(!stem_matches_needle(exe_stem(r"c:\tools\search.exe"), "arc"));
     }
 }

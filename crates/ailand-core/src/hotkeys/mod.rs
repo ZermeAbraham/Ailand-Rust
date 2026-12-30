@@ -192,8 +192,16 @@ impl HotkeyConfig {
 
     pub fn set(&mut self, action: HotkeyAction, binding: HotkeyBinding) -> HotkeyValidation {
         let v = validate_hotkey_binding(binding);
-        if v == HotkeyValidation::Valid { self.bindings[action.index()] = binding; }
-        v
+        if v != HotkeyValidation::Valid {
+            return v;
+        }
+        if !binding.is_empty() {
+            if let Some(other) = self.find_conflict(action, binding) {
+                return HotkeyValidation::Conflict(other.label());
+            }
+        }
+        self.bindings[action.index()] = binding;
+        HotkeyValidation::Valid
     }
 
     pub fn reset_defaults(&mut self) { *self = Self::default(); }
@@ -209,17 +217,29 @@ impl HotkeyConfig {
     }
 
     pub fn from_json_value(v: &JsonValue) -> Self {
-        let mut cfg = Self::default();
+        let defaults = Self::default();
+        let mut parsed = defaults.bindings;
         for act in HotkeyAction::ALL {
             if let Some(raw) = v.get(act.key()).and_then(|x| x.as_str()) {
                 if let Some(binding) = HotkeyBinding::parse_spec(raw) {
                     if validate_hotkey_binding(binding) == HotkeyValidation::Valid {
-                        cfg.bindings[act.index()] = binding;
+                        parsed[act.index()] = binding;
                     }
                 }
             }
         }
-        cfg
+        // Deduplicate any conflicting non-empty bindings by restoring later duplicates to empty.
+        for i in 0..parsed.len() {
+            if parsed[i].is_empty() {
+                continue;
+            }
+            for j in (i + 1)..parsed.len() {
+                if parsed[j] == parsed[i] {
+                    parsed[j] = HotkeyBinding::empty();
+                }
+            }
+        }
+        Self { bindings: parsed }
     }
 }
 
@@ -232,6 +252,10 @@ mod tests {
     fn hotkey_config_round_trip() {
         let mut cfg = HotkeyConfig::default();
         assert_eq!(cfg.set(HotkeyAction::GameBar, HotkeyBinding::new(HK_MOD_CONTROL | HK_MOD_SHIFT, b'J' as u32)), HotkeyValidation::Valid);
+        assert!(matches!(
+            cfg.set(HotkeyAction::QuickAsk, HotkeyBinding::new(HK_MOD_CONTROL | HK_MOD_SHIFT, b'J' as u32)),
+            HotkeyValidation::Conflict(_)
+        ));
         cfg.bindings[HotkeyAction::PasteOtp.index()] = HotkeyBinding::empty();
         let parsed = parse_json(&cfg.to_json()).expect("parse hotkey json");
         assert_eq!(HotkeyConfig::from_json_value(&parsed), cfg);

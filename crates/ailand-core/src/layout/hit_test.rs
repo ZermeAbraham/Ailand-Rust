@@ -119,7 +119,7 @@ pub fn hit_test_expanded_hub_full(
             return Some(ExpandedAction::SelectTab(id));
         }
     }
-    if rounded_rect_contains(header.gamebar_btn, 13.0, px, py) {
+    if settings.mod_gaming && rounded_rect_contains(header.gamebar_btn, 13.0, px, py) {
         return Some(ExpandedAction::OpenGameBar);
     }
     if rounded_rect_contains(header.settings_btn, 13.0, px, py) {
@@ -190,7 +190,7 @@ pub fn hit_test_expanded_hub_full(
                 if settings.mod_weather && btns.weather_box.contains(px, py) {
                     return Some(ExpandedAction::HomeWeatherClick);
                 }
-                if rounded_rect_contains(btns.right_pill_top, 14.0, px, py) {
+                if settings.mod_gaming && rounded_rect_contains(btns.right_pill_top, 14.0, px, py) {
                     return Some(ExpandedAction::OpenGameBar);
                 }
                 if settings.mod_clipboard
@@ -204,14 +204,14 @@ pub fn hit_test_expanded_hub_full(
                     btns.divider_x - 16.0 - (pill.x + 18.0),
                     26.0,
                 );
-                if has_recent_clip && rounded_rect_contains(idle_clip, 13.0, px, py) {
+                if has_recent_clip && settings.mod_clipboard && rounded_rect_contains(idle_clip, 13.0, px, py) {
                     let close_r =
                         RectF::new(idle_clip.right() - 22.0, idle_clip.y + 4.0, 18.0, 18.0);
                     let shelf_r = RectF::new(close_r.x - 36.0, idle_clip.y + 4.0, 34.0, 18.0);
                     if rounded_rect_contains(close_r, 9.0, px, py) {
                         return Some(ExpandedAction::HomeDismissRecentClip);
                     }
-                    if rounded_rect_contains(shelf_r, 7.0, px, py) {
+                    if settings.mod_shelf && rounded_rect_contains(shelf_r, 7.0, px, py) {
                         return Some(ExpandedAction::HomeRecentClipToShelf);
                     }
                     return Some(ExpandedAction::HomeCopyRecentClip);
@@ -424,6 +424,49 @@ mod tests {
             hit_test_expanded_hub_full(
                 pill, HubTab::Discord, false, false, 0, 0, false, 0,
                 true, true, true, &settings, cx, cy,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn disabled_gaming_clipboard_and_shelf_gate_home_hit_tests() {
+        let settings = AppSettings {
+            mod_gaming: false,
+            mod_clipboard: false,
+            mod_shelf: false,
+            ..Default::default()
+        };
+        let pill = RectF::new(0.0, 0.0, EXPANDED_W, EXPANDED_H);
+        let hdr = ExpandedHeaderLayout::for_pill_with_settings(pill, &settings);
+        let btns = ExpandedButtons::for_pill(pill);
+        assert_eq!(
+            hit_test_expanded_hub_full(
+                pill, HubTab::Home, false, true, 0, 0, false, 0,
+                false, false, false, &settings,
+                hdr.gamebar_btn.center_x(), hdr.gamebar_btn.center_y(),
+            ),
+            None
+        );
+        assert_eq!(
+            hit_test_expanded_hub_full(
+                pill, HubTab::Home, false, true, 0, 0, false, 0,
+                false, false, false, &settings,
+                btns.right_pill_top.center_x(), btns.right_pill_top.center_y(),
+            ),
+            None
+        );
+        let idle_clip = RectF::new(
+            pill.x + 18.0,
+            pill.bottom() - 48.0,
+            btns.divider_x - 16.0 - (pill.x + 18.0),
+            26.0,
+        );
+        assert_eq!(
+            hit_test_expanded_hub_full(
+                pill, HubTab::Home, false, true, 0, 0, false, 0,
+                false, false, false, &settings,
+                idle_clip.center_x(), idle_clip.center_y(),
             ),
             None
         );

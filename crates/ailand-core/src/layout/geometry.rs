@@ -193,6 +193,20 @@ pub fn compute_target_pill(state: IslandState, stage_w: f32, top_pad: f32) -> Pi
     compute_target_pill_in_mode(state, false, stage_w, top_pad, 0.0)
 }
 
+/// Unified elastic hover pop-up delta `(dw, dh, dy)` shared by target and live pill geometry.
+pub const fn hover_pop_delta(state: IslandState, hover_pop: f32) -> (f32, f32, f32) {
+    match state {
+        IslandState::Compact => (16.0 * hover_pop, 5.0 * hover_pop, 1.5 * hover_pop),
+        IslandState::Peek => (8.0 * hover_pop, 1.5 * hover_pop, 0.0),
+        IslandState::Expanded
+        | IslandState::Onboarding
+        | IslandState::QuickAsk
+        | IslandState::GameBar
+        | IslandState::Toast
+        | IslandState::AppLaunch => (0.0, 0.0, 0.0),
+    }
+}
+
 pub fn compute_target_pill_with_compact_w(
     state: IslandState,
     has_media: bool,
@@ -204,8 +218,9 @@ pub fn compute_target_pill_with_compact_w(
     if state == IslandState::Peek {
         let base_w = if has_media { PEEK_MEDIA_W } else { PEEK_W };
         let base_h = if has_media { PEEK_MEDIA_H } else { PEEK_H };
-        let pw = base_w + 8.0 * hover_pop;
-        let ph = base_h + 1.5 * hover_pop;
+        let (dw, dh, _) = hover_pop_delta(state, hover_pop);
+        let pw = base_w + dw;
+        let ph = base_h + dh;
         let r = ph * 0.5;
         let x = ((stage_w - pw) * 0.5).max(0.0);
         return PillGeometry {
@@ -221,10 +236,7 @@ pub fn compute_target_pill_with_compact_w(
         ),
         _ => state_pill_size_with_media(state, has_media),
     };
-    let (dw, dh, dy) = match state {
-        IslandState::Compact => (14.0 * hover_pop, 4.0 * hover_pop, 1.5 * hover_pop),
-        _ => (0.0, 0.0, 0.0),
-    };
+    let (dw, dh, dy) = hover_pop_delta(state, hover_pop);
     let pw = (base_w + dw).max(16.0);
     let ph = (base_h + dh).max(16.0);
     let r = (base_r + dh * 0.5).clamp(0.0, pw.min(ph) * 0.5);
@@ -281,10 +293,15 @@ pub fn compute_stage_bounds(
 ) -> (i32, i32, i32, i32) {
     let mode = if state == IslandState::GameBar {
         StageMode::GameBarStage
+    } else if state == IslandState::QuickAsk {
+        StageMode::QuickAskStage
     } else if !settled
         || matches!(
             state,
-            IslandState::Expanded | IslandState::Toast | IslandState::AppLaunch
+            IslandState::Expanded
+                | IslandState::Onboarding
+                | IslandState::Toast
+                | IslandState::AppLaunch
         )
     {
         StageMode::FullStage

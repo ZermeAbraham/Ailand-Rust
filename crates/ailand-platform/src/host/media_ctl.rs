@@ -143,18 +143,13 @@ impl AppState {
                 true
             }
             ExpandedAction::MediaFocusApp => {
-                // Run directly on the UI thread immediately after user click so Windows grants foreground activation.
+                // Run strictly on the UI thread immediately after user click so Windows grants foreground activation.
                 let aumid = &self.model.media.source_app_id;
-                let focused = ailand_media::focus_media_app_window(
+                let _ = ailand_media::focus_media_app_window(
                     aumid,
                     &self.model.media.title,
                     &self.model.media.artist,
                 );
-                if !focused {
-                    if let Some(svc) = &self.media_service {
-                        svc.send_command(MediaCommand::FocusApp);
-                    }
-                }
                 true
             }
             ExpandedAction::MediaNextSession => {

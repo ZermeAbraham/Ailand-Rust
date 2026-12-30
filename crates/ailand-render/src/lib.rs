@@ -245,13 +245,7 @@ impl RenderEngine {
             spec.blur_saturation,
         )?;
         let pill = model.current_pill();
-        let (ox, oy) = if model.theme == ThemeId::OledPure && model.settings.oled_care {
-            model.oled_shift_dip
-        } else {
-            (0.0, 0.0)
-        };
-        let shifted = RectF::new(pill.rect.x + ox, pill.rect.y + oy, pill.rect.w, pill.rect.h);
-        self.host.update_clip(shifted, pill.radius, self.dpi_scale)?;
+        self.host.update_clip(pill.rect, pill.radius, self.dpi_scale)?;
         views::paint_frame(&mut self.d2d, model)?;
         self.d2d.present(vsync)
     }

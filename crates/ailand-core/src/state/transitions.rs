@@ -2,57 +2,64 @@
 
 use crate::app_launch::{AppLaunchData, AppLaunchSpec};
 use crate::layout::{
-    compute_target_pill_with_compact_w, stage_size_for_mode, ExpandedAction, PillGeometry, RectF,
-    StageMode, COMPACT_MEDIA_H, COMPACT_MEDIA_MAX_W, COMPACT_W, EXPANDED_H, EXPANDED_W,
-    QUICK_ASK_H, QUICK_ASK_W, TOP_PAD_NORMAL,
+    compute_target_pill_with_compact_w, hover_pop_delta, stage_size_for_mode, ExpandedAction,
+    PillGeometry, RectF, StageMode, COMPACT_MEDIA_H, COMPACT_MEDIA_MAX_W, COMPACT_W, EXPANDED_H,
+    EXPANDED_W, QUICK_ASK_H, QUICK_ASK_W, TOP_PAD_NORMAL,
 };
 use crate::motion::{
     SPRING_COLLAPSE, SPRING_EXPAND, SPRING_GAMEBAR, SPRING_HOVER, SPRING_HOVER_POP, SPRING_PEEK,
     SPRING_TOAST,
 };
-use crate::theme::ColorRgba;
+use crate::theme::{ColorRgba, ThemeId};
 
 use super::{IslandModel, IslandState, ToastData, ToastKind};
 
 impl IslandModel {
-    /// Returns the rendered pill geometry with elastic hover pop-up or 4-phase AppLaunch curve.
+    /// Returns the rendered pill geometry with elastic hover pop-up, OLED burn-in shift,
+    /// or the 4-phase AppLaunch curve (single source of truth for clip, paint, and hit-test).
     pub fn current_pill(&self) -> PillGeometry {
-        if self.state == IslandState::AppLaunch {
+        let mut geom = if self.state == IslandState::AppLaunch {
             if let Some(ref launch) = self.app_launch {
                 let f = launch.frame();
-                return PillGeometry {
+                PillGeometry {
                     rect: f.rect,
                     radius: f.radius,
-                };
+                }
+            } else {
+                self.pill_spring.current()
             }
-        }
-        let base = self.pill_spring.current();
-        let pop = self.hover_pop_spring.value;
-        if pop.abs() < 0.001 || !matches!(self.state, IslandState::Compact | IslandState::Peek) {
-            return base;
-        }
-        let (dw, dh, dy) = match self.state {
-            IslandState::Compact => (16.0 * pop, 5.0 * pop, 1.5 * pop),
-            IslandState::Peek => (8.0 * pop, 1.5 * pop, 0.0),
-            IslandState::Expanded
-            | IslandState::Onboarding
-            | IslandState::QuickAsk
-            | IslandState::GameBar
-            | IslandState::Toast
-            | IslandState::AppLaunch => (0.0, 0.0, 0.0),
+        } else {
+            let base = self.pill_spring.current();
+            let pop = self.hover_pop_spring.value;
+            if pop.abs() < 0.001 || !matches!(self.state, IslandState::Compact | IslandState::Peek) {
+                base
+            } else {
+                let (dw, dh, dy) = hover_pop_delta(self.state, pop);
+                let w = (base.rect.w + dw).max(12.0);
+                let h = (base.rect.h + dh).max(4.0);
+                let r = (base.radius + dh * 0.5).clamp(0.0, w.min(h) * 0.5);
+                PillGeometry {
+                    rect: RectF::new(
+                        base.rect.center_x() - w * 0.5,
+                        base.rect.center_y() - h * 0.5 + dy,
+                        w,
+                        h,
+                    ),
+                    radius: r,
+                }
+            }
         };
-        let w = (base.rect.w + dw).max(12.0);
-        let h = (base.rect.h + dh).max(4.0);
-        let r = (base.radius + dh * 0.5).clamp(0.0, w.min(h) * 0.5);
-        PillGeometry {
-            rect: RectF::new(
-                base.rect.center_x() - w * 0.5,
-                base.rect.center_y() - h * 0.5 + dy,
-                w,
-                h,
-            ),
-            radius: r,
+        if self.theme == ThemeId::OledPure && self.settings.oled_care {
+            let (ox, raw_oy) = self.oled_shift_dip;
+            let oy = if self.state == IslandState::Peek {
+                raw_oy.max(0.0)
+            } else {
+                raw_oy
+            };
+            geom.rect.x += ox;
+            geom.rect.y = (geom.rect.y + oy).max(0.0);
         }
+        geom
     }
 
     /// Exact `StageMode` required for the current state and pill spring.
@@ -62,6 +69,13 @@ impl IslandModel {
         }
         if self.state == IslandState::QuickAsk {
             return StageMode::QuickAskStage;
+        }
+        if self.state == IslandState::AppLaunch {
+            return match self.return_state {
+                IslandState::GameBar => StageMode::GameBarStage,
+                IslandState::QuickAsk => StageMode::QuickAskStage,
+                _ => StageMode::FullStage,
+            };
         }
         if !self.pill_spring.is_settled() {
             if self.pill_spring.w.value > QUICK_ASK_W + 40.0
@@ -126,11 +140,16 @@ impl IslandModel {
             return;
         }
         let old_w = self.stage_w_dip;
+        let dx = (new_w - old_w) * 0.5;
         self.stage_w_dip = new_w;
         self.stage_h_dip = new_h;
         self.pill_spring.rebase_center_x(old_w, new_w);
+        if let Some(ref mut launch) = self.app_launch {
+            launch.start_rect.x += dx;
+            launch.end_rect.x += dx;
+        }
         if let Some((cx, cy)) = self.cursor_dip {
-            self.cursor_dip = Some((cx + (new_w - old_w) * 0.5, cy));
+            self.cursor_dip = Some((cx + dx, cy));
         }
         let target = compute_target_pill_with_compact_w(
             self.state,
@@ -284,7 +303,12 @@ impl IslandModel {
         let start_geom = self.current_pill();
         self.toast = None;
         self.state = IslandState::AppLaunch;
-        let (mw, mh) = stage_size_for_mode(StageMode::FullStage);
+        let stage_mode = match prev_state {
+            IslandState::GameBar => StageMode::GameBarStage,
+            IslandState::QuickAsk => StageMode::QuickAskStage,
+            _ => StageMode::FullStage,
+        };
+        let (mw, mh) = stage_size_for_mode(stage_mode);
         let old_w = self.stage_w_dip;
         if (mw - old_w).abs() > 0.01 || (mh - self.stage_h_dip).abs() > 0.01 {
             self.stage_w_dip = mw;

@@ -31,13 +31,45 @@ fn unquote_toml_str(val: &str) -> &str {
     }
 }
 
+fn strip_toml_comment(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_double {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+        } else {
+            match b {
+                b'"' => in_double = true,
+                b'\'' => in_single = true,
+                b'#' => return line[..i].trim(),
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    line.trim()
+}
+
 /// Parses `[look] accent` and `[bar] edge` from Smooth's `config.toml` without external crates.
 pub fn parse_smooth_config_toml(raw: &str) -> SmoothConfigSnapshot {
     let mut snap = SmoothConfigSnapshot::default();
     let mut section = "";
     for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
+        let trimmed = strip_toml_comment(line);
+        if trimmed.is_empty() {
             continue;
         }
         if let Some(sec) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
@@ -48,13 +80,7 @@ pub fn parse_smooth_config_toml(raw: &str) -> SmoothConfigSnapshot {
             continue;
         };
         let key = k.trim();
-        // Strip inline comments only outside quotes (simple path for accent/edge values).
-        let val_part = if v_raw.trim_start().starts_with('"') || v_raw.trim_start().starts_with('\'') {
-            v_raw.trim()
-        } else {
-            v_raw.split('#').next().unwrap_or("").trim()
-        };
-        let val = unquote_toml_str(val_part);
+        let val = unquote_toml_str(v_raw);
         match (section, key) {
             ("look", "accent") => snap.accent = parse_hex_rgb(val),
             ("bar", "edge") => snap.bar_edge = val.to_ascii_lowercase(),
@@ -130,7 +156,18 @@ fn decode_xml_entities(input: &str) -> String {
     while let Some(amp) = rest.find('&') {
         out.push_str(&rest[..amp]);
         let after = &rest[amp + 1..];
-        if let Some(semi) = after.find(';') {
+        let limit = after.len().min(12);
+        let mut semi_pos = None;
+        for (idx, b) in after.as_bytes()[..limit].iter().enumerate() {
+            if *b == b';' {
+                semi_pos = Some(idx);
+                break;
+            }
+            if matches!(*b, b'&' | b'<' | b' ' | b'\t' | b'\r' | b'\n') {
+                break;
+            }
+        }
+        if let Some(semi) = semi_pos {
             let ent = &after[..semi];
             let decoded = match ent {
                 "amp" => Some('&'),
@@ -161,14 +198,40 @@ fn substitute_template_values(text: &str, data_values: &[(String, String)]) -> S
     if data_values.is_empty() || !text.contains('{') {
         return text.to_string();
     }
-    let mut s = text.to_string();
-    for (k, v) in data_values {
-        let token = format!("{{{k}}}");
-        if s.contains(&token) {
-            s = s.replace(&token, v);
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        let after = &rest[open + 1..];
+        if let Some(close) = after.find('}') {
+            let key = &after[..close];
+            if let Some((_, val)) = data_values.iter().find(|(k, _)| k == key) {
+                out.push_str(val);
+                rest = &after[close + 1..];
+                continue;
+            }
+        }
+        out.push('{');
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+fn find_tag_end(s: &str) -> Option<usize> {
+    let mut quote: Option<u8> = None;
+    for (i, b) in s.bytes().enumerate() {
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+        } else if b == b'"' || b == b'\'' {
+            quote = Some(b);
+        } else if b == b'>' {
+            return Some(i);
         }
     }
-    s
+    None
 }
 
 /// Extracts `(title, body)` from a Windows `wpndatabase.db` toast XML payload,
@@ -187,7 +250,7 @@ pub fn extract_wpn_toast_texts(xml: &str, data_values: &[(String, String)]) -> (
             cursor = tag_tail;
             continue;
         }
-        let Some(gt) = tag_tail.find('>') else {
+        let Some(gt) = find_tag_end(tag_tail) else {
             break;
         };
         if gt > 0 && tag_tail.as_bytes()[gt - 1] == b'/' {
@@ -259,5 +322,14 @@ edge = "bottom"
         let (title, body) = extract_wpn_toast_texts(xml, &vals);
         assert_eq!(title, "Banco & Co");
         assert_eq!(body, "Tu código es 482910 <privado>");
+
+        let quoted_toml = "[look] # inline\naccent = \"#fb7185\" # pink\n[bar]\nedge = \"bottom\" # trailing\n";
+        let snap = parse_smooth_config_toml(quoted_toml);
+        assert_eq!(snap.bar_edge, "bottom");
+        assert!(snap.accent.is_some());
+
+        let attr_xml = r#"<toast><text hint="a>b">Hola {a}</text></toast>"#;
+        let (t2, _) = extract_wpn_toast_texts(attr_xml, &[("a".into(), "{b}".into()), ("b".into(), "X".into())]);
+        assert_eq!(t2, "Hola {b}");
     }
 }

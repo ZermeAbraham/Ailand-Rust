@@ -11,6 +11,7 @@ pub const HK_MOD_WIN: u32 = 0x0008;
 pub enum HotkeyValidation {
     Valid,
     ReservedByWindows(&'static str),
+    Conflict(&'static str),
     NeedsModifier,
     UnsupportedKey,
 }
@@ -20,19 +21,26 @@ impl HotkeyValidation {
         match self {
             HotkeyValidation::Valid => None,
             HotkeyValidation::ReservedByWindows(r) => Some(format!("Reservado por Windows ({r})")),
+            HotkeyValidation::Conflict(other) => Some(format!("Ya asignado a «{other}»")),
             HotkeyValidation::NeedsModifier => Some("Usa Ctrl, Alt o Win junto con otra tecla".into()),
             HotkeyValidation::UnsupportedKey => Some("Tecla no válida como atajo global".into()),
         }
     }
 }
 
-fn is_modifier_or_blocked_vk(vk: u32) -> bool {
-    matches!(vk, 0x08 | 0x09 | 0x0D | 0x10..=0x12 | 0x14 | 0x1B | 0x5B | 0x5C | 0xA0..=0xA5)
+fn is_pure_modifier_vk(vk: u32) -> bool {
+    matches!(vk, 0x10..=0x12 | 0x5B | 0x5C | 0xA0..=0xA5)
+}
+
+fn is_blocked_standalone_vk(vk: u32) -> bool {
+    matches!(vk, 0x08 | 0x09 | 0x0D | 0x14 | 0x1B)
 }
 
 pub fn validate_hotkey_binding(b: HotkeyBinding) -> HotkeyValidation {
     if b.is_empty() { return HotkeyValidation::Valid; }
-    if is_modifier_or_blocked_vk(b.vk) { return HotkeyValidation::UnsupportedKey; }
+    if !(1..=0xFE).contains(&b.vk) || (0x01..=0x06).contains(&b.vk) || is_pure_modifier_vk(b.vk) {
+        return HotkeyValidation::UnsupportedKey;
+    }
     let m = b.modifiers & (HK_MOD_CONTROL | HK_MOD_ALT | HK_MOD_SHIFT | HK_MOD_WIN);
     if (m & (HK_MOD_CONTROL | HK_MOD_ALT | HK_MOD_WIN)) == 0 {
         return HotkeyValidation::NeedsModifier;
@@ -70,7 +78,13 @@ pub fn validate_hotkey_binding(b: HotkeyBinding) -> HotkeyValidation {
         (false, true, true, false, 0x2E) => Some("Ctrl+Alt+Supr · Seguridad"),
         _ => None,
     };
-    reserved.map_or(HotkeyValidation::Valid, HotkeyValidation::ReservedByWindows)
+    if let Some(r) = reserved {
+        return HotkeyValidation::ReservedByWindows(r);
+    }
+    if is_blocked_standalone_vk(b.vk) {
+        return HotkeyValidation::UnsupportedKey;
+    }
+    HotkeyValidation::Valid
 }
 
 pub(super) fn vk_to_name(vk: u32) -> String {
@@ -89,11 +103,17 @@ pub(super) fn vk_to_name(vk: u32) -> String {
         0x2E => String::from("Del"),
         0x30..=0x39 | 0x41..=0x5A => ((vk as u8) as char).to_string(),
         0x70..=0x87 => format!("F{}", vk - 0x6F),
-        0xC0 => String::from("`"),
-        0xBD => String::from("-"),
+        0xBA => String::from(";"),
         0xBB => String::from("="),
+        0xBC => String::from(","),
+        0xBD => String::from("-"),
+        0xBE => String::from("."),
+        0xBF => String::from("/"),
+        0xC0 => String::from("`"),
         0xDB => String::from("["),
+        0xDC => String::from("\\"),
         0xDD => String::from("]"),
+        0xDE => String::from("'"),
         _ => format!("VK_{vk:02X}"),
     }
 }
@@ -115,6 +135,21 @@ pub(super) fn name_to_vk(s: &str) -> Option<u32> {
         "PRTSC" | "IMPRPANT" => Some(0x2C),
         "INS" => Some(0x2D),
         "DEL" | "DELETE" | "SUPR" => Some(0x2E),
+        ";" => Some(0xBA),
+        "=" => Some(0xBB),
+        "," => Some(0xBC),
+        "-" => Some(0xBD),
+        "." => Some(0xBE),
+        "/" => Some(0xBF),
+        "`" => Some(0xC0),
+        "[" => Some(0xDB),
+        "\\" => Some(0xDC),
+        "]" => Some(0xDD),
+        "'" => Some(0xDE),
+        _ if s.starts_with("VK_") => {
+            let val = u32::from_str_radix(&s[3..], 16).ok()?;
+            (1..=0xFE).contains(&val).then_some(val)
+        }
         _ if s.starts_with('F') => {
             let n = s[1..].parse::<u32>().ok()?;
             (1..=24).contains(&n).then_some(0x6F + n)
@@ -134,6 +169,14 @@ mod tests {
         assert!(matches!(validate_hotkey_binding(HotkeyBinding::new(HK_MOD_WIN, b'V' as u32)), HotkeyValidation::ReservedByWindows(_)));
         assert!(matches!(validate_hotkey_binding(HotkeyBinding::new(HK_MOD_WIN | HK_MOD_SHIFT, b'S' as u32)), HotkeyValidation::ReservedByWindows(_)));
         assert!(matches!(validate_hotkey_binding(HotkeyBinding::new(HK_MOD_SHIFT, b'G' as u32)), HotkeyValidation::NeedsModifier));
+        assert!(matches!(validate_hotkey_binding(HotkeyBinding::new(HK_MOD_WIN, 0x09)), HotkeyValidation::ReservedByWindows(_)));
+        assert!(matches!(validate_hotkey_binding(HotkeyBinding::new(HK_MOD_ALT, 0x09)), HotkeyValidation::ReservedByWindows(_)));
+        assert!(matches!(validate_hotkey_binding(HotkeyBinding::new(HK_MOD_CONTROL | HK_MOD_SHIFT, 0x1B)), HotkeyValidation::ReservedByWindows(_)));
+        assert_eq!(validate_hotkey_binding(HotkeyBinding::new(HK_MOD_CONTROL | HK_MOD_ALT, 0x300)), HotkeyValidation::UnsupportedKey);
         assert_eq!(validate_hotkey_binding(HotkeyBinding::new(HK_MOD_CONTROL | HK_MOD_ALT, b'G' as u32)), HotkeyValidation::Valid);
+        for vk in [0xBAu32, 0xBB, 0xBC, 0xBD, 0xBE, 0xBF, 0xC0, 0xDB, 0xDC, 0xDD, 0xDE, 0x90] {
+            let name = vk_to_name(vk);
+            assert_eq!(name_to_vk(&name), Some(vk), "OEM round-trip failed for {vk:#x} -> {name}");
+        }
     }
 }

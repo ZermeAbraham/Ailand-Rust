@@ -38,12 +38,14 @@ impl WeatherSnapshot {
         }
         daily_json.push(']');
 
+        let lat = if self.latitude.is_finite() { self.latitude } else { 0.0 };
+        let lon = if self.longitude.is_finite() { self.longitude } else { 0.0 };
         format!(
             r#"{{"city":"{}","region":"{}","latitude":{:.6},"longitude":{:.6},"temp_c":{},"feels_like_c":{},"humidity":{},"wind_kmh":{},"is_day":{},"code":{},"condition":"{}","hourly":{},"daily":{},"updated_at":{},"updated_str":"{}"}}"#,
             json_escape(&self.city),
             json_escape(&self.region),
-            self.latitude,
-            self.longitude,
+            lat,
+            lon,
             self.temp_c,
             self.feels_like_c,
             self.humidity,
@@ -62,14 +64,14 @@ impl WeatherSnapshot {
         let v = parse_json(raw)?;
         let city = v.get("city")?.as_str()?.to_string();
         let region = v.get("region").and_then(|x| x.as_str()).unwrap_or("").to_string();
-        let latitude = v.get("latitude").and_then(|x| x.as_f64()).unwrap_or(0.0);
-        let longitude = v.get("longitude").and_then(|x| x.as_f64()).unwrap_or(0.0);
-        let temp_c = v.get("temp_c")?.as_i64()? as i32;
-        let feels_like_c = v.get("feels_like_c").and_then(|x| x.as_i64()).unwrap_or(temp_c as i64) as i32;
-        let humidity = v.get("humidity").and_then(|x| x.as_i64()).unwrap_or(0).clamp(0, 100) as u8;
-        let wind_kmh = v.get("wind_kmh").and_then(|x| x.as_i64()).unwrap_or(0).max(0) as u16;
+        let latitude = v.get("latitude").and_then(|x| x.as_f64()).filter(|n| n.is_finite()).unwrap_or(0.0);
+        let longitude = v.get("longitude").and_then(|x| x.as_f64()).filter(|n| n.is_finite()).unwrap_or(0.0);
+        let temp_c = v.get("temp_c").and_then(json_round_i64)? as i32;
+        let feels_like_c = v.get("feels_like_c").and_then(json_round_i64).unwrap_or(temp_c as i64) as i32;
+        let humidity = v.get("humidity").and_then(json_round_i64).unwrap_or(0).clamp(0, 100) as u8;
+        let wind_kmh = v.get("wind_kmh").and_then(json_round_i64).unwrap_or(0).clamp(0, u16::MAX as i64) as u16;
         let is_day = v.get("is_day").and_then(|x| x.as_bool()).unwrap_or(true);
-        let code = v.get("code").and_then(|x| x.as_i64()).unwrap_or(0) as i32;
+        let code = v.get("code").and_then(json_round_i64).unwrap_or(0) as i32;
         let condition = v
             .get("condition")
             .and_then(|x| x.as_str())
@@ -153,6 +155,14 @@ fn spanish_short_day(date_str: &str) -> &'static str {
     NAMES[weekday_from_ymd(y, m, d)]
 }
 
+fn json_round_i64(v: &JsonValue) -> Option<i64> {
+    let n = v.as_f64()?;
+    if !n.is_finite() || n < (i64::MIN as f64) || n >= 9_223_372_036_854_775_808.0 {
+        return None;
+    }
+    Some(n.round() as i64)
+}
+
 fn json_is_day(v: &JsonValue) -> bool {
     v.as_bool().or_else(|| v.as_i64().map(|n| n != 0)).unwrap_or(true)
 }
@@ -166,11 +176,11 @@ pub fn parse_open_meteo_response(
 ) -> Option<WeatherSnapshot> {
     let root = parse_json(raw_json)?;
     let cur = root.get("current")?;
-    let temp_c = cur.get("temperature_2m")?.as_i64()? as i32;
-    let feels_like_c = cur.get("apparent_temperature").and_then(|v| v.as_i64()).unwrap_or(temp_c as i64) as i32;
-    let humidity = cur.get("relative_humidity_2m").and_then(|v| v.as_i64()).unwrap_or(0).clamp(0, 100) as u8;
-    let wind_kmh = cur.get("wind_speed_10m").and_then(|v| v.as_i64()).unwrap_or(0).max(0) as u16;
-    let code = cur.get("weather_code").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+    let temp_c = cur.get("temperature_2m").and_then(json_round_i64)? as i32;
+    let feels_like_c = cur.get("apparent_temperature").and_then(json_round_i64).unwrap_or(temp_c as i64) as i32;
+    let humidity = cur.get("relative_humidity_2m").and_then(json_round_i64).unwrap_or(0).clamp(0, 100) as u8;
+    let wind_kmh = cur.get("wind_speed_10m").and_then(json_round_i64).unwrap_or(0).clamp(0, u16::MAX as i64) as u16;
+    let code = cur.get("weather_code").and_then(json_round_i64).unwrap_or(0) as i32;
     let is_day = cur.get("is_day").map(json_is_day).unwrap_or(true);
     let cur_time = cur.get("time").and_then(|v| v.as_str()).unwrap_or("");
     let now_hour_prefix = if cur_time.contains('T') { cur_time.get(..13).unwrap_or("") } else { "" };
@@ -188,8 +198,8 @@ pub fn parse_open_meteo_response(
             let Some(t_str) = time_val.as_str() else { continue };
             hourly.push(WeatherHour {
                 hour: t_str.get(11..16).unwrap_or(t_str).to_string(),
-                temp_c: temps.get(idx).and_then(|v| v.as_i64()).unwrap_or(temp_c as i64) as i32,
-                code: codes.get(idx).and_then(|v| v.as_i64()).unwrap_or(code as i64) as i32,
+                temp_c: temps.get(idx).and_then(json_round_i64).unwrap_or(temp_c as i64) as i32,
+                code: codes.get(idx).and_then(json_round_i64).unwrap_or(code as i64) as i32,
                 is_day: days.get(idx).map(json_is_day).unwrap_or(is_day),
             });
         }
@@ -207,10 +217,10 @@ pub fn parse_open_meteo_response(
             daily.push(WeatherDay {
                 day: if i == 0 { "Hoy" } else { spanish_short_day(d_str) }.to_string(),
                 date: d_str.to_string(),
-                code: codes.get(i).and_then(|v| v.as_i64()).unwrap_or(0) as i32,
-                max_c: maxs.get(i).and_then(|v| v.as_i64()).unwrap_or(temp_c as i64) as i32,
-                min_c: mins.get(i).and_then(|v| v.as_i64()).unwrap_or(temp_c as i64) as i32,
-                rain_prob: probs.get(i).and_then(|v| v.as_i64()).unwrap_or(0).clamp(0, 100) as u8,
+                code: codes.get(i).and_then(json_round_i64).unwrap_or(0) as i32,
+                max_c: maxs.get(i).and_then(json_round_i64).unwrap_or(temp_c as i64) as i32,
+                min_c: mins.get(i).and_then(json_round_i64).unwrap_or(temp_c as i64) as i32,
+                rain_prob: probs.get(i).and_then(json_round_i64).unwrap_or(0).clamp(0, 100) as u8,
             });
         }
     }

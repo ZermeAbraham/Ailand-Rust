@@ -8,7 +8,7 @@ mod hub_tabs;
 pub use geometry::{
     compute_compact_media_width, compute_stage_bounds, compute_stage_bounds_for_mode,
     compute_target_pill, compute_target_pill_in_mode, compute_target_pill_with_compact_w,
-    rounded_rect_contains, stage_size_dip, stage_size_for_mode, state_pill_size,
+    hover_pop_delta, rounded_rect_contains, stage_size_dip, stage_size_for_mode, state_pill_size,
     state_pill_size_with_media, PillGeometry, RectF, ScreenRect, StageMode, COMPACT_H,
     COMPACT_MEDIA_H, COMPACT_MEDIA_MAX_W, COMPACT_MEDIA_MIN_W, COMPACT_MEDIA_RADIUS,
     COMPACT_MEDIA_W, COMPACT_RADIUS, COMPACT_W, EXPANDED_H, EXPANDED_RADIUS, EXPANDED_W,

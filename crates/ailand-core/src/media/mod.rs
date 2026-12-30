@@ -61,8 +61,8 @@ impl MediaSnapshot {
         }
         format!(
             "{}|{}",
-            self.artist.trim().to_ascii_lowercase(),
-            self.title.trim().to_ascii_lowercase()
+            self.artist.trim().to_lowercase(),
+            self.title.trim().to_lowercase()
         )
     }
 
@@ -92,5 +92,16 @@ mod tests {
         let synced = extract_json_string_field(json, "syncedLyrics").unwrap();
         assert_eq!(synced, "[00:01.00] Hola \"mundo\"\n[00:03.00] Café");
         assert_eq!(extract_json_string_field(json, "plainLyrics"), None);
+    }
+
+    #[test]
+    fn track_key_lowercases_unicode() {
+        let s = MediaSnapshot {
+            has_media: true,
+            artist: "JOSÉ GONZÁLEZ".into(),
+            title: "CORAZÓN".into(),
+            ..Default::default()
+        };
+        assert_eq!(s.track_key(), "josé gonzález|corazón");
     }
 }

@@ -130,7 +130,7 @@ impl AppState {
             }
             SettingsAction::ToggleSmoothAutoLite => {
                 self.model.settings.smooth_auto_lite = !self.model.settings.smooth_auto_lite;
-                self.apply_smooth_lite_state();
+                self.sync_smooth_bridge_service();
                 status = if self.model.settings.smooth_auto_lite {
                     "Modo ligero automático con Smooth activado".into()
                 } else {

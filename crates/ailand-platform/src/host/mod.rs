@@ -96,6 +96,10 @@ pub(super) enum AsyncToast {
         msg: String,
     },
     GameCoversReady(Vec<(String, MediaArtwork, Option<ColorRgba>)>),
+    ClipThumbsReady {
+        gen: u64,
+        thumbs: Vec<(i64, MediaArtwork)>,
+    },
     WeatherCityResolved(Option<ailand_core::WeatherCity>),
 }
 
@@ -127,7 +131,10 @@ pub(super) struct AppState {
     pub(super) anim_timer_active: bool,
     pub(super) media_timer_active: bool,
     pub(super) media_timer_ms: u32,
-    pub(super) media_trim_accum_sec: f32,
+    pub(super) last_media_pos_sec: u64,
+    pub(super) idle_trim_armed: bool,
+    pub(super) last_move_paint: Option<Instant>,
+    pub(super) clip_thumb_gen: u64,
     pub(super) hover_open_armed: bool,
     pub(super) leave_close_armed: bool,
     pub(super) clip_debounce_armed: bool,
@@ -216,7 +223,6 @@ pub(super) struct AppState {
     pub(super) last_guard_boot_id: u64,
     pub(super) bt_battery_service: Option<BluetoothBatteryService>,
     pub(super) battery_tracker: BatteryAlertTracker,
-    pub(super) gp_battery_tick_counter: u16,
 }
 
 impl AppState {
@@ -285,7 +291,10 @@ impl AppState {
             anim_timer_active: false,
             media_timer_active: false,
             media_timer_ms: 0,
-            media_trim_accum_sec: 0.0,
+            last_media_pos_sec: u64::MAX,
+            idle_trim_armed: false,
+            last_move_paint: None,
+            clip_thumb_gen: 0,
             hover_open_armed: false,
             leave_close_armed: false,
             clip_debounce_armed: false,
@@ -371,7 +380,6 @@ impl AppState {
             last_guard_boot_id: 0,
             bt_battery_service: None,
             battery_tracker: BatteryAlertTracker::new(),
-            gp_battery_tick_counter: 0,
         };
         app.force_stage_geometry(initial_mode);
         app.refresh_telemetry();

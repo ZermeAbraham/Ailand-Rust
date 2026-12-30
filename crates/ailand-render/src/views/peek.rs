@@ -5,7 +5,7 @@
 use ailand_core::{ColorRgba, IslandModel, RectF};
 use windows::Win32::Graphics::Direct2D::{ID2D1DeviceContext, ID2D1SolidColorBrush};
 
-use crate::d2d::BrushCache;
+use crate::d2d::{BrushCache, LinearGradSpec, LinearSlot};
 use super::{rounded_rect, set_color};
 
 #[allow(clippy::too_many_arguments)]
@@ -98,7 +98,17 @@ pub(super) fn paint_peek(
     let mid_rim = top_rim.with_alpha((top_rim.a + bot_rim.a) * 0.5);
     let rim = RectF::new(pill.x + 0.4, pill.y + 0.4, pill.w - 0.8, pill.h - 0.8);
     let _ = brushes.fill_linear_vertical(
-        dc, true, rim, (r - 0.4).max(0.5), top_rim, mid_rim, bot_rim, true,
+        dc,
+        LinearGradSpec {
+            slot: LinearSlot::Rim,
+            rect: rim,
+            radius: (r - 0.4).max(0.5),
+            top: top_rim.with_alpha(1.0),
+            mid: mid_rim.with_alpha(if top_rim.a > 0.001 { (mid_rim.a / top_rim.a).clamp(0.0, 1.0) } else { 0.5 }),
+            bottom: bot_rim.with_alpha(if top_rim.a > 0.001 { (bot_rim.a / top_rim.a).clamp(0.0, 1.0) } else { 0.25 }),
+            opacity: top_rim.a,
+            stroke_only: true,
+        },
     );
 
     // 5. Center detail: luminous jewel (idle) OR 3 animated micro-equalizer bars (playing)

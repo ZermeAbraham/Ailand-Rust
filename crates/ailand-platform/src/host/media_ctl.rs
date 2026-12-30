@@ -3,13 +3,11 @@
 use std::time::Instant;
 
 use ailand_core::{
-    compute_compact_media_width, ExpandedAction, IslandState, MediaCommand, StageMode,
+    compute_compact_media_width, ExpandedAction, HubTab, IslandState, MediaCommand, StageMode,
 };
 use ailand_media::MediaService;
 
 use super::{AppState, WM_APP_MEDIA};
-
-const PERIODIC_TRIM_SEC: f32 = 8.0;
 
 impl AppState {
     pub(super) fn start_media_service(&mut self) {
@@ -76,7 +74,6 @@ impl AppState {
         self.sync_media_timer();
         self.sync_anim_timer();
         if !self.model.in_game_hidden {
-            self.render.trim_idle();
             self.refresh_telemetry();
             self.render_now(false);
         }
@@ -92,11 +89,12 @@ impl AppState {
             return;
         }
         self.model.playback_elapsed_sec += dt.clamp(0.0, 0.75);
-        self.media_trim_accum_sec += dt.clamp(0.0, 0.75);
 
         let waves_on = self.model.settings.audio_reactive_waves;
         let visual_wave_visible = waves_on
-            && (self.model.state == IslandState::Expanded
+            && ((self.model.state == IslandState::Expanded
+                && self.model.active_tab == HubTab::Home
+                && self.model.theme.supports_album_aura())
                 || self.model.state == IslandState::Peek
                 || (self.model.state == IslandState::Compact
                     && self.model.theme.supports_album_aura()));
@@ -109,16 +107,17 @@ impl AppState {
         }
 
         let lyric_changed = self.sync_compact_media_width();
+        let cur_pos_sec = self.model.effective_position_ms() / 1000;
+        let pos_sec_changed = cur_pos_sec != self.last_media_pos_sec;
+        self.last_media_pos_sec = cur_pos_sec;
         let should_render = visual_wave_visible
             || lyric_changed
-            || self.model.state == IslandState::Expanded;
+            || (self.model.state == IslandState::Expanded
+                && self.model.active_tab == HubTab::Home
+                && pos_sec_changed);
 
         if should_render {
             self.render_now(false);
-        }
-        if self.media_trim_accum_sec >= PERIODIC_TRIM_SEC {
-            self.media_trim_accum_sec = 0.0;
-            self.render.trim_idle();
         }
     }
 

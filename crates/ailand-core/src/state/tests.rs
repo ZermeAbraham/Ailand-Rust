@@ -3,13 +3,14 @@
 use super::*;
 use crate::gaming::{GameEntry, GAMEBAR_H, GAMEBAR_W};
 use crate::layout::{
-    compute_compact_media_width, compute_stage_bounds, compute_stage_bounds_for_mode,
-    compute_target_pill, hit_test_expanded, rounded_rect_contains, stage_size_for_mode,
-    ExpandedAction, ExpandedButtons, RectF, ScreenRect, StageMode, COMPACT_H, COMPACT_MEDIA_MAX_W,
-    COMPACT_MEDIA_MIN_W, COMPACT_MEDIA_W, COMPACT_W, EXPANDED_H, EXPANDED_W, HOVER_POP_H,
-    HOVER_POP_W, OVERSHOOT_PAD, PEEK_H, PEEK_W, QUICK_ASK_H, QUICK_ASK_W, SHADOW_MARGIN,
-    TOP_MARGIN,
+    compute_compact_media_width, compute_stage_bounds_for_mode,
+    compute_target_pill, hit_test_expanded_hub_full, rounded_rect_contains, stage_size_for_mode,
+    ExpandedAction, ExpandedButtons, HubTab, RectF, ScreenRect, StageMode, COMPACT_H,
+    COMPACT_MEDIA_MAX_W, COMPACT_MEDIA_MIN_W, COMPACT_MEDIA_W, COMPACT_W, EXPANDED_H, EXPANDED_W,
+    HOVER_POP_H, HOVER_POP_W, OVERSHOOT_PAD, PEEK_H, PEEK_W, QUICK_ASK_H, QUICK_ASK_W,
+    SHADOW_MARGIN, TOP_MARGIN,
 };
+use crate::settings::ModuleFlags;
 use crate::media::MediaSnapshot;
 use crate::motion::{Spring1D, SPRING_COLLAPSE, SPRING_EXPAND, SPRING_LYRIC_GLIDE};
 use crate::theme::{theme_spec, ThemeId};
@@ -41,8 +42,8 @@ fn stage_shrinks_when_settled_compact_and_expands_for_hub() {
         width: 2560,
         height: 1440,
     };
-    let (cx, _cy, cw, ch) = compute_stage_bounds(IslandState::Compact, true, screen, 1.0, 0.0);
-    let (ex, _ey, ew, eh) = compute_stage_bounds(IslandState::Expanded, true, screen, 1.0, 0.0);
+    let (cx, _cy, cw, ch) = compute_stage_bounds_for_mode(StageMode::TightCompact, screen, 1.0, 0.0);
+    let (ex, _ey, ew, eh) = compute_stage_bounds_for_mode(StageMode::FullStage, screen, 1.0, 0.0);
     assert!(cw < ew);
     assert!(ch < eh);
     assert_eq!(cw as f32, COMPACT_W + 76.0 + HOVER_POP_W + SHADOW_MARGIN * 2.0);
@@ -104,11 +105,17 @@ fn media_widens_compact_pill_and_enables_media_buttons() {
     let pill = compute_target_pill(IslandState::Expanded, sw, SHADOW_MARGIN).rect;
     let btns = ExpandedButtons::for_pill(pill);
     assert_eq!(
-        hit_test_expanded(pill, true, btns.media_play.center_x(), btns.media_play.center_y()),
+        hit_test_expanded_hub_full(
+            pill, HubTab::Home, true, false, 0, 0, false, 0, false, false, false,
+            ModuleFlags::default_hub(), btns.media_play.center_x(), btns.media_play.center_y(),
+        ),
         Some(ExpandedAction::MediaPlayPause)
     );
     assert_eq!(
-        hit_test_expanded(pill, false, btns.media_play.center_x(), btns.media_play.center_y()),
+        hit_test_expanded_hub_full(
+            pill, HubTab::Home, false, false, 0, 0, false, 0, false, false, false,
+            ModuleFlags::default_hub(), btns.media_play.center_x(), btns.media_play.center_y(),
+        ),
         None
     );
 }
@@ -313,11 +320,11 @@ fn oled_shift_is_unified_and_clamped_in_tight_peek() {
 #[test]
 fn stage_bounds_include_quick_ask_and_onboarding() {
     let screen = ScreenRect { left: 0, top: 0, width: 1920, height: 1080 };
-    let (_, _, qw, qh) = compute_stage_bounds(IslandState::QuickAsk, true, screen, 1.0, 0.0);
+    let (_, _, qw, qh) = compute_stage_bounds_for_mode(StageMode::QuickAskStage, screen, 1.0, 0.0);
     let (exp_qw, exp_qh) = stage_size_for_mode(StageMode::QuickAskStage);
     assert_eq!((qw as f32, qh as f32), (exp_qw, exp_qh));
 
-    let (_, _, ow, oh) = compute_stage_bounds(IslandState::Onboarding, true, screen, 1.0, 0.0);
+    let (_, _, ow, oh) = compute_stage_bounds_for_mode(StageMode::FullStage, screen, 1.0, 0.0);
     let (exp_ow, exp_oh) = stage_size_for_mode(StageMode::FullStage);
     assert_eq!((ow as f32, oh as f32), (exp_ow, exp_oh));
 }

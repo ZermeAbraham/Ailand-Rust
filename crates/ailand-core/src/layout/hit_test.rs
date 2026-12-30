@@ -1,100 +1,13 @@
 //! Hit-testing across the expanded Minimal Hub tabs.
 
 use crate::productivity::{CLIPBOARD_VISIBLE_ROWS, SHELF_VISIBLE_TILES};
-use crate::settings::AppSettings;
+use crate::settings::ModuleFlags;
 
 use super::geometry::{rounded_rect_contains, RectF};
 use super::hub::{
     ClipboardLayout, ExpandedAction, ExpandedButtons, ExpandedHeaderLayout, HubTab, ShelfLayout,
     WeatherLayout,
 };
-
-pub fn hit_test_expanded(pill: RectF, has_media: bool, px: f32, py: f32) -> Option<ExpandedAction> {
-    hit_test_expanded_hub(pill, HubTab::Home, has_media, false, 0, 0, px, py)
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn hit_test_expanded_hub(
-    pill: RectF,
-    tab: HubTab,
-    has_media: bool,
-    has_recent_clip: bool,
-    clip_visible_count: usize,
-    shelf_visible_count: usize,
-    px: f32,
-    py: f32,
-) -> Option<ExpandedAction> {
-    hit_test_expanded_hub_with_settings(
-        pill,
-        tab,
-        has_media,
-        has_recent_clip,
-        clip_visible_count,
-        shelf_visible_count,
-        &AppSettings::default(),
-        px,
-        py,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn hit_test_expanded_hub_with_settings(
-    pill: RectF,
-    tab: HubTab,
-    has_media: bool,
-    has_recent_clip: bool,
-    clip_visible_count: usize,
-    shelf_visible_count: usize,
-    settings: &AppSettings,
-    px: f32,
-    py: f32,
-) -> Option<ExpandedAction> {
-    hit_test_expanded_hub_ex(
-        pill,
-        tab,
-        has_media,
-        has_recent_clip,
-        clip_visible_count,
-        shelf_visible_count,
-        false,
-        0,
-        settings,
-        px,
-        py,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn hit_test_expanded_hub_ex(
-    pill: RectF,
-    tab: HubTab,
-    has_media: bool,
-    has_recent_clip: bool,
-    clip_visible_count: usize,
-    shelf_visible_count: usize,
-    lyrics_expanded: bool,
-    shelf_zip_mask: u8,
-    settings: &AppSettings,
-    px: f32,
-    py: f32,
-) -> Option<ExpandedAction> {
-    hit_test_expanded_hub_full(
-        pill,
-        tab,
-        has_media,
-        has_recent_clip,
-        clip_visible_count,
-        shelf_visible_count,
-        lyrics_expanded,
-        shelf_zip_mask,
-        false,
-        false,
-        false,
-        settings,
-        px,
-        py,
-    )
-}
 
 #[allow(clippy::too_many_arguments)]
 pub fn hit_test_expanded_hub_full(
@@ -109,17 +22,17 @@ pub fn hit_test_expanded_hub_full(
     discord_show_participants: bool,
     discord_has_channels: bool,
     discord_multi_channels: bool,
-    settings: &AppSettings,
+    modules: ModuleFlags,
     px: f32,
     py: f32,
 ) -> Option<ExpandedAction> {
-    let header = ExpandedHeaderLayout::for_pill_with_settings(pill, settings);
+    let header = ExpandedHeaderLayout::for_pill_with_modules(pill, modules);
     for &(id, r) in header.active_tabs() {
         if r.contains(px, py) {
             return Some(ExpandedAction::SelectTab(id));
         }
     }
-    if settings.mod_gaming && rounded_rect_contains(header.gamebar_btn, 13.0, px, py) {
+    if modules.gaming && rounded_rect_contains(header.gamebar_btn, 13.0, px, py) {
         return Some(ExpandedAction::OpenGameBar);
     }
     if rounded_rect_contains(header.settings_btn, 13.0, px, py) {
@@ -163,17 +76,17 @@ pub fn hit_test_expanded_hub_full(
                         return Some(ExpandedAction::MediaToggleLyricsView);
                     }
                 }
-                if settings.mod_weather && btns.weather_box.contains(px, py) {
+                if modules.weather && btns.weather_box.contains(px, py) {
                     return Some(ExpandedAction::HomeWeatherClick);
                 }
-                if settings.mod_shelf && rounded_rect_contains(btns.right_pill_top, 14.0, px, py) {
+                if modules.shelf && rounded_rect_contains(btns.right_pill_top, 14.0, px, py) {
                     return Some(ExpandedAction::HomeOpenShelf);
                 }
-                if has_recent_clip && settings.mod_clipboard {
+                if has_recent_clip && modules.clipboard {
                     if rounded_rect_contains(btns.clip_close_btn, 9.0, px, py) {
                         return Some(ExpandedAction::HomeDismissRecentClip);
                     }
-                    if settings.mod_shelf
+                    if modules.shelf
                         && rounded_rect_contains(btns.clip_shelf_btn, 7.0, px, py)
                     {
                         return Some(ExpandedAction::HomeRecentClipToShelf);
@@ -181,19 +94,19 @@ pub fn hit_test_expanded_hub_full(
                     if rounded_rect_contains(btns.right_pill_bottom, 13.0, px, py) {
                         return Some(ExpandedAction::HomeCopyRecentClip);
                     }
-                } else if settings.mod_clipboard
+                } else if modules.clipboard
                     && rounded_rect_contains(btns.right_pill_bottom, 13.0, px, py)
                 {
                     return Some(ExpandedAction::HomeOpenClipboard);
                 }
             } else {
-                if settings.mod_weather && btns.weather_box.contains(px, py) {
+                if modules.weather && btns.weather_box.contains(px, py) {
                     return Some(ExpandedAction::HomeWeatherClick);
                 }
-                if settings.mod_gaming && rounded_rect_contains(btns.right_pill_top, 14.0, px, py) {
+                if modules.gaming && rounded_rect_contains(btns.right_pill_top, 14.0, px, py) {
                     return Some(ExpandedAction::OpenGameBar);
                 }
-                if settings.mod_clipboard
+                if modules.clipboard
                     && rounded_rect_contains(btns.right_pill_bottom, 13.0, px, py)
                 {
                     return Some(ExpandedAction::HomeOpenClipboard);
@@ -204,14 +117,14 @@ pub fn hit_test_expanded_hub_full(
                     btns.divider_x - 16.0 - (pill.x + 18.0),
                     26.0,
                 );
-                if has_recent_clip && settings.mod_clipboard && rounded_rect_contains(idle_clip, 13.0, px, py) {
+                if has_recent_clip && modules.clipboard && rounded_rect_contains(idle_clip, 13.0, px, py) {
                     let close_r =
                         RectF::new(idle_clip.right() - 22.0, idle_clip.y + 4.0, 18.0, 18.0);
                     let shelf_r = RectF::new(close_r.x - 36.0, idle_clip.y + 4.0, 34.0, 18.0);
                     if rounded_rect_contains(close_r, 9.0, px, py) {
                         return Some(ExpandedAction::HomeDismissRecentClip);
                     }
-                    if settings.mod_shelf && rounded_rect_contains(shelf_r, 7.0, px, py) {
+                    if modules.shelf && rounded_rect_contains(shelf_r, 7.0, px, py) {
                         return Some(ExpandedAction::HomeRecentClipToShelf);
                     }
                     return Some(ExpandedAction::HomeCopyRecentClip);
@@ -346,14 +259,14 @@ mod tests {
 
     #[test]
     fn visible_tabs_and_header_hide_disabled_modules() {
-        let mut settings = AppSettings::default();
+        let mut modules = ModuleFlags::default_hub();
         assert_eq!(
-            visible_hub_tabs(&settings),
+            visible_hub_tabs(modules),
             vec![HubTab::Home, HubTab::Clipboard, HubTab::Shelf, HubTab::Weather]
         );
-        settings.mod_discord = true;
+        modules.discord = true;
         assert_eq!(
-            visible_hub_tabs(&settings),
+            visible_hub_tabs(modules),
             vec![
                 HubTab::Home,
                 HubTab::Clipboard,
@@ -362,13 +275,13 @@ mod tests {
                 HubTab::Discord,
             ]
         );
-        settings.mod_weather = false;
-        settings.mod_clipboard = false;
-        settings.mod_discord = false;
-        assert_eq!(visible_hub_tabs(&settings), vec![HubTab::Home, HubTab::Shelf]);
+        modules.weather = false;
+        modules.clipboard = false;
+        modules.discord = false;
+        assert_eq!(visible_hub_tabs(modules), vec![HubTab::Home, HubTab::Shelf]);
 
         let pill = RectF::new(0.0, 0.0, EXPANDED_W, EXPANDED_H);
-        let hdr = ExpandedHeaderLayout::for_pill_with_settings(pill, &settings);
+        let hdr = ExpandedHeaderLayout::for_pill_with_modules(pill, modules);
         assert_eq!(hdr.active_tabs().len(), 2);
         assert_eq!(hdr.active_tabs()[0].0, HubTab::Home);
         assert_eq!(hdr.active_tabs()[1].0, HubTab::Shelf);
@@ -376,54 +289,48 @@ mod tests {
 
     #[test]
     fn discord_center_cta_reachable_when_no_channels_and_card_when_connected() {
-        let settings = AppSettings {
-            mod_discord: true,
-            ..Default::default()
+        let modules = ModuleFlags {
+            discord: true,
+            ..ModuleFlags::default_hub()
         };
         let pill = RectF::new(0.0, 0.0, EXPANDED_W, EXPANDED_H);
         let lay = crate::discord::DiscordTabLayout::for_pill(pill);
         let (cx, cy) = (lay.center_cta_btn.center_x(), lay.center_cta_btn.center_y());
 
-        // No channels / NeedsAuth: center CTA must trigger DiscordAuthorize.
         assert_eq!(
             hit_test_expanded_hub_full(
                 pill, HubTab::Discord, false, false, 0, 0, false, 0,
-                false, false, false, &settings, cx, cy,
+                false, false, false, modules, cx, cy,
             ),
             Some(ExpandedAction::DiscordAuthorize)
         );
-        // Prev/Next arrows must be inert when no channels are displayed.
         assert_eq!(
             hit_test_expanded_hub_full(
                 pill, HubTab::Discord, false, false, 0, 0, false, 0,
-                false, false, false, &settings,
+                false, false, false, modules,
                 lay.prev_chan_btn.center_x(), lay.prev_chan_btn.center_y(),
             ),
             None
         );
-
-        // Connected with multiple channels: center area triggers join, arrows navigate.
         assert_eq!(
             hit_test_expanded_hub_full(
                 pill, HubTab::Discord, false, false, 0, 0, false, 0,
-                false, true, true, &settings, cx, cy,
+                false, true, true, modules, cx, cy,
             ),
             Some(ExpandedAction::DiscordJoinChannel(0))
         );
         assert_eq!(
             hit_test_expanded_hub_full(
                 pill, HubTab::Discord, false, false, 0, 0, false, 0,
-                false, true, true, &settings,
+                false, true, true, modules,
                 lay.prev_chan_btn.center_x(), lay.prev_chan_btn.center_y(),
             ),
             Some(ExpandedAction::DiscordPrevChannel)
         );
-
-        // In-call with participants: neither CTA nor channel card steals clicks.
         assert_eq!(
             hit_test_expanded_hub_full(
                 pill, HubTab::Discord, false, false, 0, 0, false, 0,
-                true, true, true, &settings, cx, cy,
+                true, true, true, modules, cx, cy,
             ),
             None
         );
@@ -431,19 +338,19 @@ mod tests {
 
     #[test]
     fn disabled_gaming_clipboard_and_shelf_gate_home_hit_tests() {
-        let settings = AppSettings {
-            mod_gaming: false,
-            mod_clipboard: false,
-            mod_shelf: false,
-            ..Default::default()
+        let modules = ModuleFlags {
+            gaming: false,
+            clipboard: false,
+            shelf: false,
+            ..ModuleFlags::default_hub()
         };
         let pill = RectF::new(0.0, 0.0, EXPANDED_W, EXPANDED_H);
-        let hdr = ExpandedHeaderLayout::for_pill_with_settings(pill, &settings);
+        let hdr = ExpandedHeaderLayout::for_pill_with_modules(pill, modules);
         let btns = ExpandedButtons::for_pill(pill);
         assert_eq!(
             hit_test_expanded_hub_full(
                 pill, HubTab::Home, false, true, 0, 0, false, 0,
-                false, false, false, &settings,
+                false, false, false, modules,
                 hdr.gamebar_btn.center_x(), hdr.gamebar_btn.center_y(),
             ),
             None
@@ -451,7 +358,7 @@ mod tests {
         assert_eq!(
             hit_test_expanded_hub_full(
                 pill, HubTab::Home, false, true, 0, 0, false, 0,
-                false, false, false, &settings,
+                false, false, false, modules,
                 btns.right_pill_top.center_x(), btns.right_pill_top.center_y(),
             ),
             None
@@ -465,9 +372,100 @@ mod tests {
         assert_eq!(
             hit_test_expanded_hub_full(
                 pill, HubTab::Home, false, true, 0, 0, false, 0,
-                false, false, false, &settings,
+                false, false, false, modules,
                 idle_clip.center_x(), idle_clip.center_y(),
             ),
+            None
+        );
+    }
+
+    #[test]
+    fn clipboard_shelf_and_weather_tabs_hit_test_all_controls() {
+        let pill = RectF::new(0.0, 0.0, EXPANDED_W, EXPANDED_H);
+        let modules = ModuleFlags::ALL_ON;
+
+        // Clipboard tab
+        let cl = ClipboardLayout::for_pill(pill);
+        for (filter, r) in cl.filters {
+            assert_eq!(
+                hit_test_expanded_hub_full(pill, HubTab::Clipboard, false, false, 2, 0, false, 0, false, false, false, modules, r.center_x(), r.center_y()),
+                Some(ExpandedAction::ClipSetFilter(filter))
+            );
+        }
+        assert_eq!(
+            hit_test_expanded_hub_full(pill, HubTab::Clipboard, false, false, 2, 0, false, 0, false, false, false, modules, cl.search_btn.center_x(), cl.search_btn.center_y()),
+            Some(ExpandedAction::ClipToggleSearch)
+        );
+        assert_eq!(
+            hit_test_expanded_hub_full(pill, HubTab::Clipboard, false, false, 2, 0, false, 0, false, false, false, modules, cl.incognito_btn.center_x(), cl.incognito_btn.center_y()),
+            Some(ExpandedAction::ClipToggleIncognito)
+        );
+        assert_eq!(
+            hit_test_expanded_hub_full(pill, HubTab::Clipboard, false, false, 2, 0, false, 0, false, false, false, modules, cl.clear_btn.center_x(), cl.clear_btn.center_y()),
+            Some(ExpandedAction::ClipClearUnpinned)
+        );
+        let r0 = cl.rows[0];
+        assert_eq!(
+            hit_test_expanded_hub_full(pill, HubTab::Clipboard, false, false, 2, 0, false, 0, false, false, false, modules, r0.del_btn.center_x(), r0.del_btn.center_y()),
+            Some(ExpandedAction::ClipDelete(0))
+        );
+        assert_eq!(
+            hit_test_expanded_hub_full(pill, HubTab::Clipboard, false, false, 2, 0, false, 0, false, false, false, modules, r0.shelf_btn.center_x(), r0.shelf_btn.center_y()),
+            Some(ExpandedAction::ClipSendToShelf(0))
+        );
+        assert_eq!(
+            hit_test_expanded_hub_full(pill, HubTab::Clipboard, false, false, 2, 0, false, 0, false, false, false, modules, r0.pin_btn.center_x(), r0.pin_btn.center_y()),
+            Some(ExpandedAction::ClipTogglePin(0))
+        );
+        assert_eq!(
+            hit_test_expanded_hub_full(pill, HubTab::Clipboard, false, false, 2, 0, false, 0, false, false, false, modules, r0.row_rect.x + 12.0, r0.row_rect.center_y()),
+            Some(ExpandedAction::ClipCopy(0))
+        );
+
+        // Shelf tab (tile 0 marked as zip via mask 0b1)
+        let sl = ShelfLayout::for_pill(pill);
+        assert_eq!(
+            hit_test_expanded_hub_full(pill, HubTab::Shelf, false, false, 0, 2, false, 0b1, false, false, false, modules, sl.drag_all_btn.center_x(), sl.drag_all_btn.center_y()),
+            Some(ExpandedAction::ShelfDragAll)
+        );
+        assert_eq!(
+            hit_test_expanded_hub_full(pill, HubTab::Shelf, false, false, 0, 2, false, 0b1, false, false, false, modules, sl.zip_btn.center_x(), sl.zip_btn.center_y()),
+            Some(ExpandedAction::ShelfCompressZip)
+        );
+        assert_eq!(
+            hit_test_expanded_hub_full(pill, HubTab::Shelf, false, false, 0, 2, false, 0b1, false, false, false, modules, sl.paste_btn.center_x(), sl.paste_btn.center_y()),
+            Some(ExpandedAction::ShelfPaste)
+        );
+        assert_eq!(
+            hit_test_expanded_hub_full(pill, HubTab::Shelf, false, false, 0, 2, false, 0b1, false, false, false, modules, sl.clear_btn.center_x(), sl.clear_btn.center_y()),
+            Some(ExpandedAction::ShelfClearAll)
+        );
+        let t0 = sl.tiles[0];
+        assert_eq!(
+            hit_test_expanded_hub_full(pill, HubTab::Shelf, false, false, 0, 2, false, 0b1, false, false, false, modules, t0.remove_btn.center_x(), t0.remove_btn.center_y()),
+            Some(ExpandedAction::ShelfRemove(0))
+        );
+        assert_eq!(
+            hit_test_expanded_hub_full(pill, HubTab::Shelf, false, false, 0, 2, false, 0b1, false, false, false, modules, t0.extract_btn.center_x(), t0.extract_btn.center_y()),
+            Some(ExpandedAction::ShelfExtractZip(0))
+        );
+        assert_eq!(
+            hit_test_expanded_hub_full(pill, HubTab::Shelf, false, false, 0, 2, false, 0b0, false, false, false, modules, t0.extract_btn.center_x(), t0.extract_btn.center_y()),
+            Some(ExpandedAction::ShelfTile(0))
+        );
+
+        // Weather tab
+        let wl = WeatherLayout::for_pill(pill);
+        assert_eq!(
+            hit_test_expanded_hub_full(pill, HubTab::Weather, false, false, 0, 0, false, 0, false, false, false, modules, wl.unit_btn.center_x(), wl.unit_btn.center_y()),
+            Some(ExpandedAction::WeatherToggleUnit)
+        );
+        assert_eq!(
+            hit_test_expanded_hub_full(pill, HubTab::Weather, false, false, 0, 0, false, 0, false, false, false, modules, wl.refresh_btn.center_x(), wl.refresh_btn.center_y()),
+            Some(ExpandedAction::WeatherRefresh)
+        );
+        assert_eq!(
+            hit_test_expanded_hub_full(pill, HubTab::Weather, false, false, 0, 0, false, 0, false, false, false, modules, pill.center_x(), pill.bottom() - 20.0),
             None
         );
     }

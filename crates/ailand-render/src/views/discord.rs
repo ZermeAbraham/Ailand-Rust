@@ -1,6 +1,8 @@
 //! Boxless `HubTab::Discord` (`524×198`) and optional `GameBarTab::Discord` views.
 //! Shares 100% of `model.discord` state — 0 extra RAM or threads.
 
+use std::fmt::Write;
+
 use ailand_core::{
     ColorRgba, DiscordModel, DiscordStatus, DiscordTabLayout, ExpandedAction, IslandModel, RectF,
 };
@@ -38,6 +40,7 @@ pub(super) fn paint_tab_discord_boxless(
     dc: &ID2D1DeviceContext,
     brush: &ID2D1SolidColorBrush,
     scratch: &mut Vec<u16>,
+    text_buf: &mut String,
     f: &TextFormats,
     pill: RectF,
     model: &IslandModel,
@@ -62,9 +65,11 @@ pub(super) fn paint_tab_discord_boxless(
         );
     }
     let headline = if d.in_call && !d.channel_name.is_empty() {
-        format!("🔊 {}", d.channel_name)
+        text_buf.clear();
+        let _ = write!(text_buf, "🔊 {}", d.channel_name);
+        text_buf.as_str()
     } else {
-        d.status_label().to_string()
+        d.status_label()
     };
     draw_text(
         dc,
@@ -72,7 +77,7 @@ pub(super) fn paint_tab_discord_boxless(
         brush,
         prim,
         translucent,
-        &headline,
+        headline,
         &f.label,
         RectF::new(pill.x + 35.0, pill.y + 46.0, lay.refresh_btn.x - pill.x - 42.0, 24.0),
         DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -110,11 +115,24 @@ pub(super) fn paint_tab_discord_boxless(
                 dc.FillRoundedRectangle(&rounded_rect(chip, 11.0), set_color(brush, ColorRgba::new(1.0, 1.0, 1.0, 0.06 * alpha)));
                 dc.DrawRoundedRectangle(&rounded_rect(chip, 11.0), set_color(brush, ring_col), if p.speaking { 1.6 } else { 0.8 }, None);
             }
-            let init: String = p.name.chars().take(1).collect::<String>().to_uppercase();
-            draw_text(dc, scratch, brush, prim, false, &init, &f.title, RectF::new(chip.x, chip.y + 6.0, chip.w, 22.0), DWRITE_TEXT_ALIGNMENT_CENTER)?;
-            let short_name: String = p.name.chars().take(10).collect();
+            let mut init_buf = [0u8; 4];
+            let init_str = p
+                .name
+                .chars()
+                .next()
+                .map(|c| {
+                    let up = c.to_uppercase().next().unwrap_or(c);
+                    up.encode_utf8(&mut init_buf) as &str
+                })
+                .unwrap_or("?");
+            draw_text(dc, scratch, brush, prim, false, init_str, &f.title, RectF::new(chip.x, chip.y + 6.0, chip.w, 22.0), DWRITE_TEXT_ALIGNMENT_CENTER)?;
             let flag = if p.deaf { " 🔇" } else if p.muted { " ·M" } else { "" };
-            draw_text(dc, scratch, brush, sec, false, &format!("{short_name}{flag}"), &f.tiny, RectF::new(chip.x + 4.0, chip.y + 30.0, chip.w - 8.0, 18.0), DWRITE_TEXT_ALIGNMENT_CENTER)?;
+            text_buf.clear();
+            for ch in p.name.chars().take(10) {
+                text_buf.push(ch);
+            }
+            text_buf.push_str(flag);
+            draw_text(dc, scratch, brush, sec, false, text_buf, &f.tiny, RectF::new(chip.x + 4.0, chip.y + 30.0, chip.w - 8.0, 18.0), DWRITE_TEXT_ALIGNMENT_CENTER)?;
             cx += cw + gap;
         }
     } else if matches!(d.status, DiscordStatus::Connected) && !d.channels.is_empty() {
@@ -150,29 +168,32 @@ pub(super) fn paint_tab_discord_boxless(
                 None,
             );
         }
+        text_buf.clear();
+        let _ = write!(text_buf, "🔊 {}", ch.channel_name);
         draw_text(
             dc,
             scratch,
             brush,
             prim,
             translucent,
-            &format!("🔊 {}", ch.channel_name),
+            text_buf,
             &f.label,
             RectF::new(card.x + 12.0, card.y + 8.0, card.w - 24.0, 22.0),
             DWRITE_TEXT_ALIGNMENT_CENTER,
         )?;
-        let sub = if multi {
-            format!("{}  ·  {}/{}  ·  Rueda para cambiar", ch.guild_name, idx + 1, d.channels.len())
+        text_buf.clear();
+        if multi {
+            let _ = write!(text_buf, "{}  ·  {}/{}  ·  Rueda para cambiar", ch.guild_name, idx + 1, d.channels.len());
         } else {
-            format!("{}  ·  Pulsa para unirte", ch.guild_name)
-        };
+            let _ = write!(text_buf, "{}  ·  Pulsa para unirte", ch.guild_name);
+        }
         draw_text(
             dc,
             scratch,
             brush,
             sec,
             false,
-            &sub,
+            text_buf,
             &f.tiny,
             RectF::new(card.x + 12.0, card.y + 30.0, card.w - 24.0, 18.0),
             DWRITE_TEXT_ALIGNMENT_CENTER,
@@ -243,10 +264,12 @@ pub(super) fn paint_gamebar_discord(
     dc: &ID2D1DeviceContext,
     brush: &ID2D1SolidColorBrush,
     scratch: &mut Vec<u16>,
+    text_buf: &mut String,
     f: &TextFormats,
     pill: RectF,
     discord: &DiscordModel,
-    target_label: &str,
+    target_guild: &str,
+    target_channel: &str,
     focus_idx: usize,
     hover_idx: Option<usize>,
     alpha: f32,
@@ -254,11 +277,19 @@ pub(super) fn paint_gamebar_discord(
     sec: ColorRgba,
 ) -> Result<()> {
     let title = if discord.in_call && !discord.channel_name.is_empty() {
-        format!("🔊 {}", discord.channel_name)
-    } else if !target_label.is_empty() {
-        format!("Canal: {target_label}")
+        text_buf.clear();
+        let _ = write!(text_buf, "🔊 {}", discord.channel_name);
+        text_buf.as_str()
+    } else if !target_guild.is_empty() && !target_channel.is_empty() {
+        text_buf.clear();
+        let _ = write!(text_buf, "Canal: {target_guild} · {target_channel}");
+        text_buf.as_str()
+    } else if !target_channel.is_empty() {
+        text_buf.clear();
+        let _ = write!(text_buf, "Canal: {target_channel}");
+        text_buf.as_str()
     } else {
-        discord.status_label().to_string()
+        discord.status_label()
     };
     draw_text(
         dc,
@@ -266,7 +297,7 @@ pub(super) fn paint_gamebar_discord(
         brush,
         prim,
         false,
-        &title,
+        title,
         &f.title,
         RectF::new(pill.x + 36.0, pill.y + 72.0, pill.w - 72.0, 26.0),
         DWRITE_TEXT_ALIGNMENT_CENTER,

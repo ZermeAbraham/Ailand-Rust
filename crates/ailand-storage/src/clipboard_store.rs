@@ -131,24 +131,23 @@ impl Storage {
                 let new_id = conn.last_insert_rowid();
 
                 let limit = max_items.max(1) as i64;
-                let mut to_del = Vec::new();
                 if let Some(sel) = conn.prepare(
-                    "SELECT id, image_path FROM clipboard_items WHERE item_type = ?1 AND pinned = 0 ORDER BY created_at DESC, id DESC LIMIT -1 OFFSET ?2;",
+                    "SELECT image_path FROM clipboard_items WHERE item_type = ?1 AND pinned = 0 AND image_path != '' ORDER BY created_at DESC, id DESC LIMIT -1 OFFSET ?2;",
                 ) {
                     if sel.bind_text(1, kind.as_str()) && sel.bind_int64(2, limit) {
                         while sel.step() == SQLITE_ROW {
-                            to_del.push((sel.col_int64(0), sel.col_text(1)));
+                            pruned.push(sel.col_text(0));
                         }
                     }
                 }
-                for (del_id, del_img) in to_del {
-                    let del = conn.prepare("DELETE FROM clipboard_items WHERE id = ?1;")?;
-                    if !del.bind_int64(1, del_id) || del.step() != SQLITE_DONE {
-                        return None;
-                    }
-                    if !del_img.is_empty() {
-                        pruned.push(del_img);
-                    }
+                let del = conn.prepare(
+                    "DELETE FROM clipboard_items WHERE id IN (SELECT id FROM clipboard_items WHERE item_type = ?1 AND pinned = 0 ORDER BY created_at DESC, id DESC LIMIT -1 OFFSET ?2);",
+                )?;
+                if !del.bind_text(1, kind.as_str())
+                    || !del.bind_int64(2, limit)
+                    || del.step() != SQLITE_DONE
+                {
+                    return None;
                 }
                 new_id
             };

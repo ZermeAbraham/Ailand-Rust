@@ -188,10 +188,9 @@ impl IslandApp {
                 state.model.snap_to_state(IslandState::Peek);
                 state.force_stage_geometry(StageMode::TightPeek);
             }
-            state.trim_idle_resources();
             state.refresh_telemetry();
             state.render_now(true);
-            state.render.trim_idle();
+            state.arm_idle_trim();
             state.schedule_minute_timer();
             unsafe {
                 let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);

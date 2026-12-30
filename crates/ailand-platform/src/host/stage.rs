@@ -55,6 +55,11 @@ impl AppState {
         }
         if self.model.state == IslandState::Expanded && next != IslandState::Expanded {
             self.render.clear_clip_thumbs();
+            if self.model.active_tab == HubTab::Discord {
+                if let Some(ref svc) = self.discord_service {
+                    svc.send(ailand_gaming::DiscordCmd::SetTabVisible(false));
+                }
+            }
             if self.model.clipboard_search_active {
                 self.set_clipboard_search_focus(false);
             }
@@ -65,6 +70,7 @@ impl AppState {
         if self.model.in_game_hidden && !matches!(next, IslandState::GameBar | IslandState::QuickAsk) {
             return;
         }
+        self.cancel_idle_trim();
         self.leave_active_modal_state(next);
         self.cancel_hover_timers();
         match next {
@@ -89,7 +95,7 @@ impl AppState {
             IslandState::Peek => {}
         }
         self.model.transition_to(next);
-        if next == IslandState::Expanded {
+        if self.model.state == IslandState::Expanded {
             self.model.peek_hover_wake = false;
             self.activate_tab(self.model.active_tab);
         }
@@ -107,19 +113,48 @@ impl AppState {
             || self.model.active_tab != HubTab::Clipboard
             || self.demo_mode
         {
+            self.clip_thumb_gen = self.clip_thumb_gen.wrapping_add(1);
             self.render.clear_clip_thumbs();
             return;
         }
-        let mut decoded = Vec::new();
+        self.clip_thumb_gen = self.clip_thumb_gen.wrapping_add(1);
+        let gen = self.clip_thumb_gen;
         let start = self.model.clipboard_scroll;
-        for item in self.model.clipboard_items.iter().skip(start).take(ailand_core::CLIPBOARD_VISIBLE_ROWS) {
-            if item.kind == ailand_core::ClipboardItemKind::Image && !item.image_path.is_empty() {
-                if let Some((art, _)) = ailand_gaming::decode_game_cover_wic(&item.image_path, item.id as u64) {
-                    decoded.push((item.id, art));
-                }
-            }
+        let jobs: Vec<(i64, String)> = self
+            .model
+            .clipboard_items
+            .iter()
+            .skip(start)
+            .take(ailand_core::CLIPBOARD_VISIBLE_ROWS)
+            .filter(|it| it.kind == ailand_core::ClipboardItemKind::Image && !it.image_path.is_empty())
+            .map(|it| (it.id, it.image_path.clone()))
+            .collect();
+        if jobs.is_empty() {
+            self.render.clear_clip_thumbs();
+            return;
         }
-        self.render.sync_clip_thumbs(&decoded);
+        let tx = self.async_tx.clone();
+        let hwnd_raw = self.hwnd.0 as isize;
+        let _ = std::thread::Builder::new()
+            .name("ailand-clip-thumbs".into())
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                let mut thumbs = Vec::with_capacity(jobs.len());
+                for (id, path) in jobs {
+                    if let Some((art, _)) = ailand_gaming::decode_game_cover_wic(&path, id as u64) {
+                        thumbs.push((id, art));
+                    }
+                }
+                let _ = tx.send(AsyncToast::ClipThumbsReady { gen, thumbs });
+                unsafe {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                        Some(windows::Win32::Foundation::HWND(hwnd_raw as *mut _)),
+                        super::WM_APP_ASYNC_TOAST,
+                        windows::Win32::Foundation::WPARAM(0),
+                        windows::Win32::Foundation::LPARAM(0),
+                    );
+                }
+            });
     }
 
     pub(super) fn trigger_toast(&mut self, title: &str, subtitle: &str, dur_sec: f32) {
@@ -188,6 +223,15 @@ impl AppState {
                         if changed {
                             self.render_now(false);
                         }
+                    }
+                }
+                AsyncToast::ClipThumbsReady { gen, thumbs } => {
+                    if gen == self.clip_thumb_gen
+                        && self.model.state == IslandState::Expanded
+                        && self.model.active_tab == HubTab::Clipboard
+                    {
+                        self.render.sync_clip_thumbs(&thumbs);
+                        self.render_now(false);
                     }
                 }
                 AsyncToast::WeatherCityResolved(city_opt) => {

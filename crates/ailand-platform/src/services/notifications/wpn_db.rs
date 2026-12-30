@@ -1,9 +1,8 @@
 //! Passive read-only monitor for Windows `wpndatabase.db` (zero COM/WinRT polling).
-//! Watches `%LOCALAPPDATA%\Microsoft\Windows\Notifications\` with overlapped `ReadDirectoryChangesW`
-//! and checks `(len, modified)` file stamps before touching SQLite.
+//! Watches `%LOCALAPPDATA%\Microsoft\Windows\Notifications\` with persistent overlapped
+//! `ReadDirectoryChangesW` and checks `GetFileAttributesExW` file stamps before touching SQLite.
 
 use std::collections::HashMap;
-use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
@@ -17,13 +16,14 @@ use windows::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_IO_PENDING, HANDLE, WAIT_OBJECT_0,
 };
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, ReadDirectoryChangesW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED,
-    FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE,
-    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    CreateFileW, GetFileAttributesExW, GetFileExInfoStandard, ReadDirectoryChangesW,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED, FILE_LIST_DIRECTORY,
+    FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, OPEN_EXISTING, WIN32_FILE_ATTRIBUTE_DATA,
 };
 use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows::Win32::System::Threading::{
-    CreateEventW, ResetEvent, WaitForMultipleObjects,
+    CreateEventW, ResetEvent, WaitForMultipleObjects, INFINITE,
 };
 
 use super::{post_notify, IncomingNotification, NotificationEvent};
@@ -31,9 +31,8 @@ use super::{post_notify, IncomingNotification, NotificationEvent};
 const FILETIME_EPOCH_OFFSET: i64 = 11_644_473_600;
 const TICKS_PER_SEC: i64 = 10_000_000;
 const STAMP_FALLBACK_ACTIVE_MS: u32 = 1_500;
-const STAMP_FALLBACK_SUSPENDED_MS: u32 = 8_000;
 
-type FileStamp = (u64, SystemTime);
+type FileStamp = (u64, u64); // (file_size, last_write_filetime)
 type DbStamp = (FileStamp, Option<FileStamp>);
 
 fn fnv1a_64(bytes: &[u8]) -> u64 {
@@ -56,8 +55,23 @@ fn wpndb_path() -> Option<PathBuf> {
 }
 
 fn file_stamp(path: &Path) -> Option<FileStamp> {
-    let meta = File::open(path).ok()?.metadata().ok()?;
-    Some((meta.len(), meta.modified().ok()?))
+    let mut wide: Vec<u16> = path.to_string_lossy().encode_utf16().collect();
+    wide.push(0);
+    let mut info = WIN32_FILE_ATTRIBUTE_DATA::default();
+    let ok = unsafe {
+        GetFileAttributesExW(
+            PCWSTR(wide.as_ptr()),
+            GetFileExInfoStandard,
+            (&mut info as *mut WIN32_FILE_ATTRIBUTE_DATA).cast(),
+        )
+    };
+    if ok.is_err() {
+        return None;
+    }
+    let size = ((info.nFileSizeHigh as u64) << 32) | (info.nFileSizeLow as u64);
+    let mtime = ((info.ftLastWriteTime.dwHighDateTime as u64) << 32)
+        | (info.ftLastWriteTime.dwLowDateTime as u64);
+    Some((size, mtime))
 }
 
 fn read_stamp(db_path: &Path) -> Option<DbStamp> {
@@ -71,7 +85,6 @@ fn friendly_app_name(aumid: &str) -> String {
     if trimmed.is_empty() {
         return "Sistema".into();
     }
-    // Common AUMID formats: `Microsoft.Windows.App!Id`, `electron.app.Discord`, `com.squirrel.Discord.Discord`
     let base = trimmed.split('!').next().unwrap_or(trimmed);
     let tail = base.split(['\\', '/']).next_back().unwrap_or(base);
     let short = if let Some(idx) = tail.find('_') {
@@ -170,6 +183,28 @@ fn read_notification_data(db: &WinSqlite, notif_id: i64) -> Vec<(String, String)
     out
 }
 
+fn arm_dir_watch(hd: HANDLE, ie: HANDLE, buf: &mut [u32], ov: &mut OVERLAPPED) -> bool {
+    unsafe { let _ = ResetEvent(ie); }
+    *ov = OVERLAPPED {
+        hEvent: ie,
+        ..Default::default()
+    };
+    let mut ret = 0u32;
+    let res = unsafe {
+        ReadDirectoryChangesW(
+            hd,
+            buf.as_mut_ptr().cast(),
+            std::mem::size_of_val(buf) as u32,
+            false,
+            FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_SIZE,
+            Some(&mut ret),
+            Some(ov),
+            None,
+        )
+    };
+    res.is_ok() || unsafe { GetLastError() } == ERROR_IO_PENDING
+}
+
 /// Runs the passive `wpndatabase.db` watcher loop. Returns `false` if unavailable so caller
 /// can fall back cleanly to WinRT `UserNotificationListener`.
 pub(super) fn run_wpndb_loop(
@@ -188,18 +223,12 @@ pub(super) fn run_wpndb_loop(
         return false;
     }
 
-    let _ = tx.send(NotificationEvent::AccessStatus("Lectura local OK".into()));
-    let _ = tx.send(NotificationEvent::Status("Notificaciones activas (wpndatabase pasivo)".into()));
-    post_notify(hwnd_raw, notify_msg);
-
     let Some(dir) = db_path.parent() else {
-        return true;
+        return false;
     };
-    let mut last_stamp = read_stamp(&db_path);
-
     let mut wide_dir: Vec<u16> = dir.to_string_lossy().encode_utf16().collect();
     wide_dir.push(0);
-    let h_dir = unsafe {
+    let Ok(h_dir) = (unsafe {
         CreateFileW(
             PCWSTR(wide_dir.as_ptr()),
             FILE_LIST_DIRECTORY.0,
@@ -209,88 +238,93 @@ pub(super) fn run_wpndb_loop(
             FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED,
             None,
         )
-        .ok()
+    }) else {
+        return false;
     };
-    let io_event = if h_dir.is_some() {
-        unsafe { CreateEventW(None, true, false, None).ok() }
-    } else {
-        None
+    let Ok(io_event) = (unsafe { CreateEventW(None, true, false, None) }) else {
+        unsafe { let _ = CloseHandle(h_dir); }
+        return false;
     };
 
     let mut buf_u32 = vec![0u32; 512];
-    // Heap-pin `OVERLAPPED` outside the loop so the kernel pointer NEVER moves after `ReadDirectoryChangesW`.
+    // Heap-pin `OVERLAPPED` outside the loop so the kernel pointer NEVER moves while armed.
     let mut ov = Box::new(OVERLAPPED::default());
+    let mut io_pending = arm_dir_watch(h_dir, io_event, &mut buf_u32, &mut ov);
+    if !io_pending {
+        unsafe {
+            let _ = CloseHandle(io_event);
+            let _ = CloseHandle(h_dir);
+        }
+        return false;
+    }
+
+    let _ = tx.send(NotificationEvent::AccessStatus("Lectura local OK".into()));
+    let _ = tx.send(NotificationEvent::Status("Notificaciones activas (wpndatabase pasivo)".into()));
+    post_notify(hwnd_raw, notify_msg);
+
+    let mut last_stamp = read_stamp(&db_path);
+    let mut fallback_to_winrt = false;
+
     loop {
-        let wait_ms = if suspended.load(Ordering::Relaxed) {
-            STAMP_FALLBACK_SUSPENDED_MS
-        } else {
-            STAMP_FALLBACK_ACTIVE_MS
-        };
-
-        let mut io_pending = false;
-        if let (Some(hd), Some(ie)) = (h_dir, io_event) {
-            unsafe { let _ = ResetEvent(ie); }
-            *ov = OVERLAPPED {
-                hEvent: ie,
-                ..Default::default()
-            };
-            let mut ret = 0u32;
-            let res = unsafe {
-                ReadDirectoryChangesW(
-                    hd,
-                    buf_u32.as_mut_ptr().cast(),
-                    (buf_u32.len() * 4) as u32,
-                    false,
-                    FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_SIZE,
-                    Some(&mut ret),
-                    Some(&mut *ov),
-                    None,
-                )
-            };
-            if res.is_ok() || unsafe { GetLastError() } == ERROR_IO_PENDING {
-                io_pending = true;
-            }
-        }
-
-        let wait_res = if let (Some(ie), true) = (io_event, io_pending) {
-            let handles = [stop_event, wake_event, ie];
-            unsafe { WaitForMultipleObjects(&handles, false, wait_ms) }
-        } else {
+        let is_suspended = suspended.load(Ordering::Relaxed);
+        let wait_res = if is_suspended {
+            // Zero wakeups while hidden/in-game; leave ReadDirectoryChangesW armed.
             let handles = [stop_event, wake_event];
-            unsafe { WaitForMultipleObjects(&handles, false, wait_ms) }
+            unsafe { WaitForMultipleObjects(&handles, false, INFINITE) }
+        } else {
+            let handles = [stop_event, wake_event, io_event];
+            unsafe { WaitForMultipleObjects(&handles, false, STAMP_FALLBACK_ACTIVE_MS) }
         };
-
-        if let (Some(hd), true) = (h_dir, io_pending) {
-            if wait_res.0 != WAIT_OBJECT_0.0 + 2 {
-                unsafe {
-                    let _ = CancelIoEx(hd, Some(&*ov));
-                    let mut n = 0u32;
-                    let _ = GetOverlappedResult(hd, &*ov, &mut n, true);
-                }
-            } else {
-                let mut n = 0u32;
-                let _ = unsafe { GetOverlappedResult(hd, &*ov, &mut n, false) };
-            }
-        }
 
         if wait_res == WAIT_OBJECT_0 {
             break;
         }
-        unsafe { let _ = ResetEvent(wake_event); }
+        if wait_res.0 == WAIT_OBJECT_0.0 + 1 {
+            unsafe { let _ = ResetEvent(wake_event); }
+            if !suspended.load(Ordering::Relaxed) {
+                let cur_stamp = read_stamp(&db_path);
+                if cur_stamp.is_some() && cur_stamp != last_stamp {
+                    last_stamp = cur_stamp;
+                    if scan_wpn_db(&db_path, &mut seen_sigs, true, hwnd_raw, notify_msg, tx).is_none() {
+                        fallback_to_winrt = true;
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        if !is_suspended && wait_res.0 == WAIT_OBJECT_0.0 + 2 {
+            let mut n = 0u32;
+            let _ = unsafe { GetOverlappedResult(h_dir, &*ov, &mut n, false) };
+            io_pending = arm_dir_watch(h_dir, io_event, &mut buf_u32, &mut ov);
+            if !io_pending {
+                fallback_to_winrt = true;
+                break;
+            }
+        }
 
+        // Timeout or dir change: compare lightweight GetFileAttributesExW stamp before touching SQLite.
         let cur_stamp = read_stamp(&db_path);
         if cur_stamp.is_some() && cur_stamp != last_stamp {
             last_stamp = cur_stamp;
             let emit = !suspended.load(Ordering::Relaxed);
-            let _ = scan_wpn_db(&db_path, &mut seen_sigs, emit, hwnd_raw, notify_msg, tx);
+            if scan_wpn_db(&db_path, &mut seen_sigs, emit, hwnd_raw, notify_msg, tx).is_none() {
+                fallback_to_winrt = true;
+                break;
+            }
         }
     }
 
-    if let Some(ie) = io_event {
-        unsafe { let _ = CloseHandle(ie); }
+    if io_pending {
+        unsafe {
+            let _ = CancelIoEx(h_dir, Some(&*ov));
+            let mut n = 0u32;
+            let _ = GetOverlappedResult(h_dir, &*ov, &mut n, true);
+        }
     }
-    if let Some(hd) = h_dir {
-        unsafe { let _ = CloseHandle(hd); }
+    unsafe {
+        let _ = CloseHandle(io_event);
+        let _ = CloseHandle(h_dir);
     }
-    true
+    !fallback_to_winrt
 }

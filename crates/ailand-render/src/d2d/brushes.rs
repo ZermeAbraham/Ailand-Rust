@@ -26,46 +26,66 @@ fn quantize_rgba(c: ColorRgba) -> u32 {
     (r << 24) | (g << 16) | (b << 8) | a
 }
 
+pub(crate) struct LinearGradSpec {
+    pub slot: LinearSlot,
+    pub rect: RectF,
+    pub radius: f32,
+    pub top: ColorRgba,
+    pub mid: ColorRgba,
+    pub bottom: ColorRgba,
+    pub opacity: f32,
+    pub stroke_only: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum LinearSlot {
+    Sheen = 0,
+    Veil = 1,
+    Rim = 2,
+}
+
+type LinearKey = (u32, u32, u32);
+
 pub(crate) struct BrushCache {
-    sheen: Option<((u32, u32), ID2D1LinearGradientBrush)>,
-    rim: Option<((u32, u32), ID2D1LinearGradientBrush)>,
+    linears: [Option<(LinearKey, ID2D1LinearGradientBrush)>; 3],
     radials: Vec<(u32, ID2D1RadialGradientBrush)>,
 }
 
 impl BrushCache {
     pub fn new() -> Self {
         Self {
-            sheen: None,
-            rim: None,
+            linears: [None, None, None],
             radials: Vec::with_capacity(MAX_RADIAL_SLOTS),
         }
     }
 
+    #[allow(dead_code)]
     pub fn clear(&mut self) {
-        self.sheen = None;
-        self.rim = None;
+        self.linears = [None, None, None];
         self.radials.clear();
     }
 
     pub fn fill_linear_vertical(
         &mut self,
         dc: &ID2D1DeviceContext,
-        slot_is_rim: bool,
-        pill: RectF,
-        radius: f32,
-        top: ColorRgba,
-        mid: ColorRgba,
-        bottom: ColorRgba,
-        stroke_only: bool,
+        spec: LinearGradSpec,
     ) -> Result<()> {
-        let key = (quantize_rgba(top), quantize_rgba(bottom));
-        let slot = if slot_is_rim { &mut self.rim } else { &mut self.sheen };
+        let opacity = spec.opacity.clamp(0.0, 1.0);
+        if opacity <= 0.002 {
+            return Ok(());
+        }
+        let key = (
+            quantize_rgba(spec.top),
+            quantize_rgba(spec.mid),
+            quantize_rgba(spec.bottom),
+        );
+        let slot = &mut self.linears[spec.slot as usize];
         let needs_create = !matches!(slot, Some((k, _)) if *k == key);
         if needs_create {
             let stops = [
-                D2D1_GRADIENT_STOP { position: 0.0, color: to_d2d_color(top) },
-                D2D1_GRADIENT_STOP { position: 0.45, color: to_d2d_color(mid) },
-                D2D1_GRADIENT_STOP { position: 1.0, color: to_d2d_color(bottom) },
+                D2D1_GRADIENT_STOP { position: 0.0, color: to_d2d_color(spec.top) },
+                D2D1_GRADIENT_STOP { position: 0.45, color: to_d2d_color(spec.mid) },
+                D2D1_GRADIENT_STOP { position: 1.0, color: to_d2d_color(spec.bottom) },
             ];
             let coll = unsafe {
                 ID2D1RenderTarget::CreateGradientStopCollection(
@@ -73,20 +93,21 @@ impl BrushCache {
                 )?
             };
             let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                startPoint: Vector2 { X: pill.center_x(), Y: pill.y },
-                endPoint: Vector2 { X: pill.center_x(), Y: pill.bottom() },
+                startPoint: Vector2 { X: spec.rect.center_x(), Y: spec.rect.y },
+                endPoint: Vector2 { X: spec.rect.center_x(), Y: spec.rect.bottom() },
             };
             let brush = unsafe { dc.CreateLinearGradientBrush(&props, None, &coll)? };
             *slot = Some((key, brush));
         }
         if let Some((_, brush)) = slot.as_ref() {
             unsafe {
-                brush.SetStartPoint(Vector2 { X: pill.center_x(), Y: pill.y });
-                brush.SetEndPoint(Vector2 { X: pill.center_x(), Y: pill.bottom() });
-                if stroke_only {
-                    dc.DrawRoundedRectangle(&rounded_rect(pill, radius), brush, 1.0, None);
+                brush.SetStartPoint(Vector2 { X: spec.rect.center_x(), Y: spec.rect.y });
+                brush.SetEndPoint(Vector2 { X: spec.rect.center_x(), Y: spec.rect.bottom() });
+                brush.SetOpacity(opacity);
+                if spec.stroke_only {
+                    dc.DrawRoundedRectangle(&rounded_rect(spec.rect, spec.radius), brush, 1.0, None);
                 } else {
-                    dc.FillRoundedRectangle(&rounded_rect(pill, radius), brush);
+                    dc.FillRoundedRectangle(&rounded_rect(spec.rect, spec.radius), brush);
                 }
             }
         }

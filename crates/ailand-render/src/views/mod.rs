@@ -44,16 +44,7 @@ pub fn paint_frame(d2d: &mut D2dContext, model: &IslandModel) -> Result<()> {
         d2d.sync_game_covers(&model.gamebar.games);
     }
 
-    let dc = &d2d.dc;
-    let dwrite = &d2d.shared.dwrite;
-    let vectors = &d2d.shared.vectors;
-    let brush = &d2d.solid_brush;
-    let brushes = &mut d2d.brushes;
-    let art_cb = d2d.artwork_cache.as_ref();
-    let wash_cb = d2d.wash_cache.as_ref();
     let launch_icon_bmp = d2d.launch_icon_cache.as_ref().map(|(_, b)| b);
-    let game_covers = &d2d.game_cover_cache;
-    let clip_thumbs = &d2d.clip_thumb_cache;
     let effective_theme_id = model.effective_theme_id();
     let theme = theme_spec(effective_theme_id);
     let translucent = effective_theme_id.uses_backdrop_blur();
@@ -69,17 +60,17 @@ pub fn paint_frame(d2d: &mut D2dContext, model: &IslandModel) -> Result<()> {
     };
 
     unsafe {
-        dc.BeginDraw();
-        dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-        dc.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
+        d2d.dc.BeginDraw();
+        d2d.dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        d2d.dc.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
     }
 
     let is_peek_visual = model.state == IslandState::Peek && pill.h <= 18.0;
     if !is_peek_visual {
         shell::paint_shell_chrome(
-            dc,
-            brush,
-            brushes,
+            &d2d.dc,
+            &d2d.solid_brush,
+            &mut d2d.brushes,
             pill,
             r,
             model,
@@ -87,22 +78,22 @@ pub fn paint_frame(d2d: &mut D2dContext, model: &IslandModel) -> Result<()> {
             translucent,
             aura_override,
             hover,
-            wash_cb,
+            d2d.wash_cache.as_ref(),
         )?;
     }
 
     match model.state {
         IslandState::Peek => {
             let peek_alpha = ((22.0 - pill.h) / 10.0).clamp(0.0, 1.0);
-            peek::paint_peek(dc, brush, brushes, pill, r, model, accent_col, hover, peek_alpha);
+            peek::paint_peek(&d2d.dc, &d2d.solid_brush, &mut d2d.brushes, pill, r, model, accent_col, hover, peek_alpha);
         }
         IslandState::Compact => {
             let alpha = ((72.0 - pill.h) / 24.0).clamp(0.0, 1.0);
             if alpha > 0.04 && pill.w >= 110.0 && pill.h >= 24.0 {
                 if model.media.has_media && pill.w >= 180.0 {
                     compact::paint_compact_media_nusa(
-                        dc,
-                        brush,
+                        &d2d.dc,
+                        &d2d.solid_brush,
                         &mut d2d.utf16_scratch,
                         &d2d.formats,
                         pill,
@@ -111,13 +102,13 @@ pub fn paint_frame(d2d: &mut D2dContext, model: &IslandModel) -> Result<()> {
                         accent_col,
                         translucent,
                         alpha,
-                        art_cb,
+                        d2d.artwork_cache.as_ref(),
                     )?;
                 } else {
                     compact::paint_compact_idle(
-                        dc,
-                        brush,
-                        &vectors.moon_crescent,
+                        &d2d.dc,
+                        &d2d.solid_brush,
+                        &d2d.shared.vectors.moon_crescent,
                         &mut d2d.utf16_scratch,
                         &mut d2d.text_scratch,
                         &d2d.formats,
@@ -138,13 +129,14 @@ pub fn paint_frame(d2d: &mut D2dContext, model: &IslandModel) -> Result<()> {
             let alpha = w_alpha.min(h_alpha);
             if alpha > 0.05 {
                 paint_expanded(
-                    dc,
-                    dwrite,
-                    brush,
-                    brushes,
-                    vectors,
+                    &d2d.dc,
+                    &d2d.shared.dwrite,
+                    &d2d.solid_brush,
+                    &mut d2d.brushes,
+                    &d2d.shared.vectors,
                     &mut d2d.utf16_scratch,
                     &mut d2d.text_scratch,
+                    &mut d2d.tab_widths,
                     &d2d.formats,
                     pill,
                     r,
@@ -152,8 +144,8 @@ pub fn paint_frame(d2d: &mut D2dContext, model: &IslandModel) -> Result<()> {
                     accent_col,
                     translucent,
                     alpha,
-                    art_cb,
-                    clip_thumbs,
+                    d2d.artwork_cache.as_ref(),
+                    &d2d.clip_thumb_cache,
                 )?;
             }
         }
@@ -163,9 +155,10 @@ pub fn paint_frame(d2d: &mut D2dContext, model: &IslandModel) -> Result<()> {
             let alpha = w_alpha.min(h_alpha);
             if alpha > 0.05 {
                 onboarding::paint_onboarding(
-                    dc,
-                    brush,
+                    &d2d.dc,
+                    &d2d.solid_brush,
                     &mut d2d.utf16_scratch,
+                    &mut d2d.text_scratch,
                     &d2d.formats,
                     pill,
                     model,
@@ -181,11 +174,7 @@ pub fn paint_frame(d2d: &mut D2dContext, model: &IslandModel) -> Result<()> {
             let alpha = w_alpha.min(h_alpha);
             if alpha > 0.05 {
                 quick_ask::paint_quick_ask(
-                    dc,
-                    dwrite,
-                    brush,
-                    &mut d2d.utf16_scratch,
-                    &d2d.formats,
+                    d2d,
                     pill,
                     &model.quick_ask,
                     theme,
@@ -199,21 +188,10 @@ pub fn paint_frame(d2d: &mut D2dContext, model: &IslandModel) -> Result<()> {
             let h_alpha = ((pill.h - 140.0) / (GAMEBAR_H - 140.0)).clamp(0.0, 1.0);
             let alpha = w_alpha.min(h_alpha);
             if alpha > 0.05 {
-                let d_target = if !model.settings.discord_target_guild_name.is_empty()
-                    && !model.settings.discord_target_channel_name.is_empty()
-                {
-                    format!(
-                        "{} · {}",
-                        model.settings.discord_target_guild_name,
-                        model.settings.discord_target_channel_name
-                    )
-                } else {
-                    model.settings.discord_target_channel_name.clone()
-                };
                 gamebar::paint_gamebar(
-                    dc,
-                    brush,
-                    brushes,
+                    &d2d.dc,
+                    &d2d.solid_brush,
+                    &mut d2d.brushes,
                     &mut d2d.utf16_scratch,
                     &mut d2d.text_scratch,
                     &d2d.formats,
@@ -221,11 +199,12 @@ pub fn paint_frame(d2d: &mut D2dContext, model: &IslandModel) -> Result<()> {
                     r,
                     &model.gamebar,
                     &model.discord,
-                    &d_target,
+                    &model.settings.discord_target_guild_name,
+                    &model.settings.discord_target_channel_name,
                     theme,
                     translucent,
                     alpha,
-                    game_covers,
+                    &d2d.game_cover_cache,
                 )?;
             }
         }
@@ -233,9 +212,9 @@ pub fn paint_frame(d2d: &mut D2dContext, model: &IslandModel) -> Result<()> {
             let alpha = ((pill.w - 220.0) / (TOAST_W - 220.0)).clamp(0.0, 1.0);
             if alpha > 0.05 {
                 toast::paint_toast(
-                    dc,
-                    brush,
-                    brushes,
+                    &d2d.dc,
+                    &d2d.solid_brush,
+                    &mut d2d.brushes,
                     &mut d2d.utf16_scratch,
                     &d2d.formats,
                     pill,
@@ -250,9 +229,9 @@ pub fn paint_frame(d2d: &mut D2dContext, model: &IslandModel) -> Result<()> {
         }
         IslandState::AppLaunch => {
             app_launch::paint_app_launch(
-                dc,
-                brush,
-                brushes,
+                &d2d.dc,
+                &d2d.solid_brush,
+                &mut d2d.brushes,
                 &mut d2d.utf16_scratch,
                 &d2d.formats,
                 pill,
@@ -267,9 +246,9 @@ pub fn paint_frame(d2d: &mut D2dContext, model: &IslandModel) -> Result<()> {
 
     if model.drag_active {
         drag_overlay::paint_drag_overlay(
-            dc,
-            brush,
-            brushes,
+            &d2d.dc,
+            &d2d.solid_brush,
+            &mut d2d.brushes,
             &mut d2d.utf16_scratch,
             &d2d.formats,
             pill,
@@ -279,7 +258,7 @@ pub fn paint_frame(d2d: &mut D2dContext, model: &IslandModel) -> Result<()> {
         )?;
     } else if model.drop_burst_progress > 0.0 {
         drag_overlay::paint_drop_burst(
-            dc,
+            &d2d.dc,
             pill,
             r,
             accent_col,
@@ -288,7 +267,7 @@ pub fn paint_frame(d2d: &mut D2dContext, model: &IslandModel) -> Result<()> {
         )?;
     }
 
-    unsafe { dc.EndDraw(None, None) }
+    unsafe { d2d.dc.EndDraw(None, None) }
 }
 
 /// Boxless Expanded Hub (524 x 198, zero grey boxes!).
@@ -301,6 +280,7 @@ fn paint_expanded(
     vectors: &VectorAssets,
     scratch: &mut Vec<u16>,
     text_buf: &mut String,
+    tab_widths: &mut [Option<f32>; 5],
     formats: &TextFormats,
     pill: RectF,
     pill_radius: f32,
@@ -309,7 +289,7 @@ fn paint_expanded(
     translucent: bool,
     alpha: f32,
     artwork: Option<&CachedBitmap>,
-    clip_thumbs: &[(i64, windows::Win32::Graphics::Direct2D::ID2D1Bitmap1)],
+    clip_thumbs: &[CachedBitmap],
 ) -> Result<()> {
     let prim_col = ColorRgba::new(0.98, 0.98, 1.0, alpha);
     let sec_col = ColorRgba::new(0.84, 0.86, 0.92, 0.62 * alpha);
@@ -320,6 +300,7 @@ fn paint_expanded(
         dwrite,
         brush,
         scratch,
+        tab_widths,
         formats,
         pill,
         model,
@@ -353,6 +334,7 @@ fn paint_expanded(
             dc,
             brush,
             scratch,
+            text_buf,
             formats,
             pill,
             model,
@@ -368,6 +350,7 @@ fn paint_expanded(
             dc,
             brush,
             scratch,
+            text_buf,
             formats,
             pill,
             model,
@@ -397,6 +380,7 @@ fn paint_expanded(
             dc,
             brush,
             scratch,
+            text_buf,
             formats,
             pill,
             model,

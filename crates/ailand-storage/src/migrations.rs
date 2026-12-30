@@ -5,7 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::sqlite::{IntegrityCheck, WinSqlite, SQLITE_DONE, SQLITE_ROW};
 
-pub const CURRENT_SCHEMA_VERSION: i64 = 1;
+pub const CURRENT_SCHEMA_VERSION: i64 = 2;
 const MAX_BACKUPS: usize = 3;
 
 pub fn unix_now_sec() -> i64 {
@@ -210,7 +210,7 @@ fn run_migration_v1(conn: &WinSqlite) -> bool {
         ) else {
             return false;
         };
-        if !stmt.bind_int64(1, CURRENT_SCHEMA_VERSION)
+        if !stmt.bind_int64(1, 1)
             || !stmt.bind_int64(2, unix_now_sec())
             || !stmt.bind_text(3, "hito1c_productivity_core")
             || stmt.step() != SQLITE_DONE
@@ -218,7 +218,7 @@ fn run_migration_v1(conn: &WinSqlite) -> bool {
             return false;
         }
         drop(stmt);
-        conn.exec_sql(&format!("PRAGMA user_version = {CURRENT_SCHEMA_VERSION};"))
+        conn.exec_sql("PRAGMA user_version = 1;")
     })();
 
     if ok {
@@ -229,15 +229,60 @@ fn run_migration_v1(conn: &WinSqlite) -> bool {
     }
 }
 
-/// Opens `db_path`, validates integrity, backs up pre-migration databases, and upgrades to v1.
+fn run_migration_v2(conn: &WinSqlite) -> bool {
+    if !conn.exec_sql("BEGIN IMMEDIATE;") {
+        return false;
+    }
+    let ok = (|| -> bool {
+        if !conn.exec_sql(
+            "CREATE INDEX IF NOT EXISTS idx_clip_type_order ON clipboard_items(item_type, pinned DESC, created_at DESC, id DESC);",
+        ) {
+            return false;
+        }
+        let Some(stmt) = conn.prepare(
+            "INSERT OR REPLACE INTO schema_migrations (version, applied_at, note) VALUES (?1, ?2, ?3);",
+        ) else {
+            return false;
+        };
+        if !stmt.bind_int64(1, 2)
+            || !stmt.bind_int64(2, unix_now_sec())
+            || !stmt.bind_text(3, "bloque4_clip_type_order_idx")
+            || stmt.step() != SQLITE_DONE
+        {
+            return false;
+        }
+        drop(stmt);
+        conn.exec_sql("PRAGMA user_version = 2;")
+    })();
+    if ok {
+        conn.exec_sql("COMMIT;")
+    } else {
+        let _ = conn.exec_sql("ROLLBACK;");
+        false
+    }
+}
+
+/// Opens `db_path`, validates integrity, backs up pre-migration databases, and upgrades to v2.
 pub fn open_and_migrate(db_path: &Path) -> Option<WinSqlite> {
+    open_and_migrate_inner(db_path, None)
+}
+
+#[cfg(test)]
+pub(crate) fn open_and_migrate_with_timeout(db_path: &Path, busy_ms: u32) -> Option<WinSqlite> {
+    open_and_migrate_inner(db_path, Some(busy_ms))
+}
+
+fn open_and_migrate_inner(db_path: &Path, busy_ms_override: Option<u32>) -> Option<WinSqlite> {
     let mut existed = db_path.exists()
         && db_path
             .metadata()
             .map(|m| m.len() > 0)
             .unwrap_or(false);
 
-    let mut conn = WinSqlite::open(db_path)?;
+    let mut conn = match busy_ms_override {
+        Some(ms) => WinSqlite::open_with_busy_timeout(db_path, ms)?,
+        None => WinSqlite::open(db_path)?,
+    };
     match conn.check_integrity() {
         IntegrityCheck::Ok => {}
         IntegrityCheck::Busy => {
@@ -250,7 +295,10 @@ pub fn open_and_migrate(db_path: &Path) -> Option<WinSqlite> {
             if !restored {
                 existed = false;
             }
-            conn = WinSqlite::open(db_path)?;
+            conn = match busy_ms_override {
+                Some(ms) => WinSqlite::open_with_busy_timeout(db_path, ms)?,
+                None => WinSqlite::open(db_path)?,
+            };
             if !matches!(conn.check_integrity(), IntegrityCheck::Ok) {
                 return None;
             }
@@ -269,9 +317,15 @@ pub fn open_and_migrate(db_path: &Path) -> Option<WinSqlite> {
             let _ = conn.exec_sql("PRAGMA wal_checkpoint(TRUNCATE);");
             drop(conn);
             backup_db_file(db_path, cur_ver);
-            conn = WinSqlite::open(db_path)?;
+            conn = match busy_ms_override {
+                Some(ms) => WinSqlite::open_with_busy_timeout(db_path, ms)?,
+                None => WinSqlite::open(db_path)?,
+            };
         }
-        if !run_migration_v1(&conn) {
+        if cur_ver < 1 && !run_migration_v1(&conn) {
+            return None;
+        }
+        if cur_ver < 2 && !run_migration_v2(&conn) {
             return None;
         }
     }

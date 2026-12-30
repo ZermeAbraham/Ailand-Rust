@@ -49,6 +49,8 @@ pub struct CompositionHost {
     _backdrop_clip: Option<CompositionGeometricClip>,
     content_visual: SpriteVisual,
     current_key: (i32, i32),
+    last_visible: Option<bool>,
+    last_clip: Option<(i32, i32, i32, i32, i32)>,
     backdrop_mode: &'static str,
     brush_cache: Vec<((i32, i32), CompositionBrush, &'static str)>,
 }
@@ -66,13 +68,6 @@ impl CompositionHost {
     ) -> Result<Self> {
         ensure_thread_dispatcher()?;
         Self::create_inner(compositor, hwnd, swap_chain, backdrop_params)
-    }
-
-    /// Lightweight composition host without `HostBackdropLiquidGlass` (for Screenshot & Pin windows).
-    pub fn new_no_backdrop(hwnd: HWND, swap_chain: &IDXGISwapChain1) -> Result<Self> {
-        ensure_thread_dispatcher()?;
-        let compositor = Compositor::new()?;
-        Self::create_inner(&compositor, hwnd, swap_chain, None)
     }
 
     fn create_inner(
@@ -121,6 +116,8 @@ impl CompositionHost {
             _backdrop_clip: backdrop_clip,
             content_visual,
             current_key: key,
+            last_visible: None,
+            last_clip: None,
             backdrop_mode,
             brush_cache,
         })
@@ -144,22 +141,32 @@ impl CompositionHost {
     }
 
     /// Updates the rounded GPU backdrop clip using physical pixels (`rect * dpi_scale`).
-    pub fn update_clip(&self, rect_dip: RectF, radius_dip: f32, dpi_scale: f32) -> Result<()> {
+    pub fn update_clip(&mut self, rect_dip: RectF, radius_dip: f32, dpi_scale: f32) -> Result<()> {
         let Some(ref geom) = self.backdrop_geometry else {
             return Ok(());
         };
         let s = dpi_scale.max(0.5);
         // Tight inset aligns the blurred backdrop flush behind our hairline double rim.
         let inset = 0.25;
+        let ox = (rect_dip.x + inset) * s;
+        let oy = (rect_dip.y + inset) * s;
         let w = (rect_dip.w - inset * 2.0).max(1.0) * s;
         let h = (rect_dip.h - inset * 2.0).max(1.0) * s;
         let r = (radius_dip - inset).clamp(0.0, rect_dip.w.min(rect_dip.h) * 0.5) * s;
-        geom.SetOffset(Vector2 {
-            X: (rect_dip.x + inset) * s,
-            Y: (rect_dip.y + inset) * s,
-        })?;
+        let key = (
+            (ox * 10.0).round() as i32,
+            (oy * 10.0).round() as i32,
+            (w * 10.0).round() as i32,
+            (h * 10.0).round() as i32,
+            (r * 10.0).round() as i32,
+        );
+        if self.last_clip == Some(key) {
+            return Ok(());
+        }
+        geom.SetOffset(Vector2 { X: ox, Y: oy })?;
         geom.SetSize(Vector2 { X: w, Y: h })?;
         geom.SetCornerRadius(Vector2 { X: r, Y: r })?;
+        self.last_clip = Some(key);
         Ok(())
     }
 
@@ -168,6 +175,8 @@ impl CompositionHost {
             let _ = clip.Close();
         }
         self._backdrop_clip = None;
+        self.last_visible = None;
+        self.last_clip = None;
         let _ = self._target.Close();
     }
 
@@ -180,7 +189,10 @@ impl CompositionHost {
         let Some(ref bv) = self.backdrop_visual else {
             return Ok(());
         };
-        bv.SetIsVisible(visible)?;
+        if self.last_visible != Some(visible) {
+            bv.SetIsVisible(visible)?;
+            self.last_visible = Some(visible);
+        }
         if !visible {
             return Ok(());
         }

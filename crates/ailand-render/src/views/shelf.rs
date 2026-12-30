@@ -1,5 +1,7 @@
 //! Clean horizontal desktop-shortcut Shelf (5 visible tiles) and zero-PushLayer drag overlays.
 
+use std::fmt::Write;
+
 use ailand_core::{
     format_file_size, shelf_badge_label, ColorRgba, ExpandedAction, IslandModel, RectF, ShelfKind,
     ShelfLayout, SHELF_VISIBLE_TILES,
@@ -18,6 +20,7 @@ pub(super) fn paint_tab_shelf_boxless(
     dc: &ID2D1DeviceContext,
     brush: &ID2D1SolidColorBrush,
     scratch: &mut Vec<u16>,
+    text_buf: &mut String,
     formats: &crate::d2d::TextFormats,
     pill: RectF,
     model: &IslandModel,
@@ -30,9 +33,11 @@ pub(super) fn paint_tab_shelf_boxless(
     let layout = ShelfLayout::for_pill(pill);
     let total = model.shelf_items.len();
     let sub_txt = if total == 0 {
-        "Arrastra archivos, imágenes o notas aquí".to_string()
+        "Arrastra archivos, imágenes o notas aquí"
     } else {
-        format!("{total} archivo(s) · Arrastra hacia fuera o doble clic")
+        text_buf.clear();
+        let _ = write!(text_buf, "{total} archivo(s) · Arrastra hacia fuera o doble clic");
+        text_buf.as_str()
     };
     draw_text(
         dc,
@@ -40,7 +45,7 @@ pub(super) fn paint_tab_shelf_boxless(
         brush,
         sec_col,
         translucent,
-        &sub_txt,
+        sub_txt,
         &formats.sub,
         layout.subtitle_rect,
         DWRITE_TEXT_ALIGNMENT_LEADING,

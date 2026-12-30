@@ -219,11 +219,15 @@ pub(super) fn sync_initial_state(
     push_voice(tx, hwnd_raw, msg, voice);
 }
 
+pub(super) struct DiscordSink<'a> {
+    pub tx: &'a Sender<DiscordEvent>,
+    pub hwnd_raw: isize,
+    pub msg: u32,
+}
+
 pub(super) fn fetch_channels_if_needed(
     client: &mut DiscordIpcClient,
-    tx: &Sender<DiscordEvent>,
-    hwnd_raw: isize,
-    msg: u32,
+    sink: DiscordSink<'_>,
     loaded: &mut bool,
     force: bool,
     preferred_guild_id: Option<&str>,
@@ -235,7 +239,7 @@ pub(super) fn fetch_channels_if_needed(
     if let Ok(chans) = client.load_voice_channels(24, preferred_guild_id, abort) {
         if !chans.is_empty() || !abort.load(std::sync::atomic::Ordering::Relaxed) {
             *loaded = true;
-            emit(tx, hwnd_raw, msg, DiscordEvent::ChannelsLoaded(chans));
+            emit(sink.tx, sink.hwnd_raw, sink.msg, DiscordEvent::ChannelsLoaded(chans));
         }
     }
 }

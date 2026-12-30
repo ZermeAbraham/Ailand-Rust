@@ -4,7 +4,7 @@ pub use super::hub_tabs::{
     ClipboardLayout, ClipboardRowRects, ShelfLayout, ShelfTileRects, WeatherLayout,
 };
 use crate::productivity::ClipboardFilter;
-use crate::settings::AppSettings;
+use crate::settings::ModuleFlags;
 
 use super::geometry::RectF;
 
@@ -35,23 +35,6 @@ impl HubTab {
             HubTab::Shelf => "Estante",
             HubTab::Weather => "Clima",
             HubTab::Discord => "Discord",
-        }
-    }
-
-    pub const fn step(self, delta: i32) -> Self {
-        let idx = match self {
-            HubTab::Home => 0i32,
-            HubTab::Clipboard => 1i32,
-            HubTab::Shelf => 2i32,
-            HubTab::Weather => 3i32,
-            HubTab::Discord => 4i32,
-        };
-        match (idx + delta).rem_euclid(5) {
-            0 => HubTab::Home,
-            1 => HubTab::Clipboard,
-            2 => HubTab::Shelf,
-            3 => HubTab::Weather,
-            _ => HubTab::Discord,
         }
     }
 }
@@ -110,20 +93,20 @@ pub enum ExpandedAction {
     DiscordRefresh,
 }
 
-/// Returns the visible Minimal Hub tabs honoring enabled modules in `AppSettings`.
-pub fn visible_hub_tabs(settings: &AppSettings) -> Vec<HubTab> {
+/// Returns the visible Minimal Hub tabs honoring enabled modules in `ModuleFlags`.
+pub fn visible_hub_tabs(flags: ModuleFlags) -> Vec<HubTab> {
     let mut tabs = Vec::with_capacity(5);
     tabs.push(HubTab::Home);
-    if settings.mod_clipboard {
+    if flags.clipboard {
         tabs.push(HubTab::Clipboard);
     }
-    if settings.mod_shelf {
+    if flags.shelf {
         tabs.push(HubTab::Shelf);
     }
-    if settings.mod_weather {
+    if flags.weather {
         tabs.push(HubTab::Weather);
     }
-    if settings.mod_discord {
+    if flags.discord {
         tabs.push(HubTab::Discord);
     }
     tabs
@@ -145,10 +128,10 @@ impl ExpandedHeaderLayout {
     }
 
     pub fn for_pill(pill: RectF) -> Self {
-        Self::for_pill_with_settings(pill, &AppSettings::default())
+        Self::for_pill_with_modules(pill, ModuleFlags::default_hub())
     }
 
-    pub fn for_pill_with_settings(pill: RectF, settings: &AppSettings) -> Self {
+    pub fn for_pill_with_modules(pill: RectF, modules: ModuleFlags) -> Self {
         let pad_x = 18.0;
         let y = pill.y + 10.0;
         let h = 26.0;
@@ -158,10 +141,10 @@ impl ExpandedHeaderLayout {
         for tab in HubTab::ALL {
             let show = match tab {
                 HubTab::Home => true,
-                HubTab::Clipboard => settings.mod_clipboard,
-                HubTab::Shelf => settings.mod_shelf,
-                HubTab::Weather => settings.mod_weather,
-                HubTab::Discord => settings.mod_discord,
+                HubTab::Clipboard => modules.clipboard,
+                HubTab::Shelf => modules.shelf,
+                HubTab::Weather => modules.weather,
+                HubTab::Discord => modules.discord,
             };
             if !show {
                 continue;

@@ -31,14 +31,14 @@ pub(super) fn paint_shell_chrome(
     hover: f32,
     wash_bmp: Option<&CachedBitmap>,
 ) -> Result<()> {
-    // 1. Discreet quadratic contact shadow outside glass blur
+    // 1. Discreet quadratic contact shadow outside glass blur (5 steps for WARP budget)
     if theme.shadow_alpha > 0.01 {
-        const STEPS: usize = 10;
+        const STEPS: usize = 5;
         for i in 0..STEPS {
             let t = i as f32 / (STEPS - 1) as f32;
             let spread = 7.0 * (1.0 - t) + 0.7 * t;
             let y_off = 3.0 * (1.0 - t) + 0.5 * t;
-            let a = theme.shadow_alpha * 0.145 * (1.0 - t * 0.75).powf(2.1) * (0.5 + 0.5 * t);
+            let a = theme.shadow_alpha * 0.25 * (1.0 - t * 0.75).powf(2.1) * (0.5 + 0.5 * t);
             let sr = RectF::new(
                 pill.x - spread,
                 pill.y - spread * 0.25 + y_off,
@@ -69,22 +69,11 @@ pub(super) fn paint_shell_chrome(
     aura::paint_glass_sheen(dc, brushes, pill, r, theme.sheen_top, theme.sheen_bottom)?;
 
     // 3. Reactive Album Aura wash (skip completely when user sets aura_intensity == 0)
-    if model.settings.aura_intensity > 0 {
-        if model.theme.supports_album_aura() && model.media.has_media {
-            aura::paint_reactive_album_aura(dc, brushes, pill, r, model, theme, wash_bmp)?;
-        } else if theme.aura_glow.a > 0.01 {
-            brushes.fill_soft_spot(
-                dc,
-                pill,
-                r,
-                pill.x + pill.w * 0.22,
-                pill.y + pill.h * 0.36,
-                (pill.w * 0.55).max(30.0),
-                (pill.h * 0.90).max(24.0),
-                theme.aura_glow,
-                (theme.aura_glow.a + hover * 0.04).clamp(0.0, 0.34),
-            )?;
-        }
+    if model.settings.aura_intensity > 0
+        && model.theme.supports_album_aura()
+        && model.media.has_media
+    {
+        aura::paint_reactive_album_aura(dc, brushes, pill, r, model, theme, wash_bmp)?;
     }
 
     // 4. Cursor spotlight

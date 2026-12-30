@@ -188,6 +188,10 @@ impl Drop for Stmt<'_> {
 
 impl WinSqlite {
     pub fn open(path: &Path) -> Option<Self> {
+        Self::open_with_busy_timeout(path, 5000)
+    }
+
+    pub(crate) fn open_with_busy_timeout(path: &Path, busy_ms: u32) -> Option<Self> {
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
                 let _ = std::fs::create_dir_all(parent);
@@ -209,9 +213,10 @@ impl WinSqlite {
             db,
             read_only: false,
         };
-        let _ = conn.exec_sql(
-            "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000; PRAGMA temp_store=MEMORY; PRAGMA foreign_keys=ON; PRAGMA cache_size=-512;",
+        let pragma = format!(
+            "PRAGMA busy_timeout={busy_ms}; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA temp_store=MEMORY; PRAGMA foreign_keys=ON; PRAGMA cache_size=-512;"
         );
+        let _ = conn.exec_sql(&pragma);
         Some(conn)
     }
 

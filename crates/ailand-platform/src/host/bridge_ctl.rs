@@ -18,6 +18,7 @@ impl AppState {
         if self.guard_pid.is_some_and(|p| !is_guard_pid_alive(p)) {
             self.guard_pid = None;
             self.guard_attached_game = None;
+            self.sync_gp_combo_timer();
             self.smooth_closed_by_guard = false;
             self.apply_smooth_lite_state();
             return false;
@@ -25,14 +26,26 @@ impl AppState {
         true
     }
 
-    pub(super) fn start_smooth_bridge(&mut self) {
-        if self.demo_mode {
+    pub(super) fn sync_smooth_bridge_service(&mut self) {
+        if self.demo_mode || !self.model.settings.smooth_auto_lite {
+            self.smooth_bridge = None;
+            self.smooth_running_detected = false;
+            self.smooth_last_accent = None;
+            self.apply_smooth_lite_state();
             return;
         }
         if self.smooth_bridge.is_none() {
             self.smooth_bridge =
                 SmoothBridgeService::start(self.hwnd.0 as isize, WM_APP_SMOOTH_BRIDGE);
         }
+    }
+
+    pub(super) fn start_smooth_bridge(&mut self) {
+        if self.demo_mode || !self.model.settings.smooth_auto_lite {
+            self.smooth_bridge = None;
+            return;
+        }
+        self.sync_smooth_bridge_service();
         // Only adopt persisted state.json if it comes from a live, non-stale guard process.
         if let Some(payload) = read_guard_state() {
             if payload.pid != 0 && is_guard_payload_fresh(&payload, MAX_INITIAL_GUARD_AGE_MS) {
@@ -46,6 +59,7 @@ impl AppState {
                 if payload.in_game && !payload.exe.is_empty() {
                     self.guard_attached_game = Some(normalize_game_key(&payload.exe));
                 }
+                self.sync_gp_combo_timer();
                 self.apply_smooth_lite_state();
             }
         }
@@ -150,6 +164,7 @@ impl AppState {
                     let norm = normalize_game_key(&payload.exe);
                     let display_exe = payload.exe.trim_end_matches(".exe").trim_end_matches(".EXE").to_string();
                     self.guard_attached_game = Some(norm.clone());
+                    self.sync_gp_combo_timer();
                     self.model.gamebar.game_name = display_exe.clone();
                     self.check_prelaunch_battery_alerts();
                     let triggers = if self.model.settings.discord_trigger_games.trim().is_empty() {
@@ -177,6 +192,7 @@ impl AppState {
                     self.guard_attached_game.clone().unwrap_or_default()
                 };
                 self.guard_attached_game = None;
+                self.sync_gp_combo_timer();
                 self.cancel_discord_exit_check();
                 let was_active = self.active_discord_game.take().is_some();
                 self.model.gamebar.game_name.clear();

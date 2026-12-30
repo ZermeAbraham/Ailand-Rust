@@ -94,10 +94,10 @@ pub(super) fn paint_home_media(
 
         let (prev_l, cur_l, next_l) = model.surrounding_lyric_lines();
         if prev_l.is_some() || cur_l.is_some() || next_l.is_some() {
-            if let Some(ref p) = prev_l {
+            if let Some(p) = prev_l {
                 draw_text(dc, scratch, brush, sec_col.with_alpha(0.54 * alpha), translucent, p, &formats.tiny, RectF::new(lx + 4.0, pill.y + 77.0, lw - 8.0, 18.0), DWRITE_TEXT_ALIGNMENT_CENTER)?;
             }
-            if let Some(ref c) = cur_l {
+            if let Some(c) = cur_l {
                 let cur_box = RectF::new(lx, pill.y + 99.0, lw, 26.0);
                 unsafe {
                     dc.FillRoundedRectangle(
@@ -107,7 +107,7 @@ pub(super) fn paint_home_media(
                 }
                 draw_text(dc, scratch, brush, prim_col, translucent, c, &formats.label, RectF::new(lx + 8.0, pill.y + 99.0, lw - 16.0, 26.0), DWRITE_TEXT_ALIGNMENT_CENTER)?;
             }
-            if let Some(ref n) = next_l {
+            if let Some(n) = next_l {
                 draw_text(dc, scratch, brush, sec_col.with_alpha(0.68 * alpha), translucent, n, &formats.sub, RectF::new(lx + 4.0, pill.y + 130.0, lw - 8.0, 18.0), DWRITE_TEXT_ALIGNMENT_CENTER)?;
             }
         } else {

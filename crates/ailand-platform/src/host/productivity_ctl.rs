@@ -100,6 +100,11 @@ impl AppState {
                 self.set_clipboard_search_focus(false);
             }
         }
+        if prev == HubTab::Discord && tab != HubTab::Discord {
+            if let Some(ref svc) = self.discord_service {
+                svc.send(ailand_gaming::DiscordCmd::SetTabVisible(false));
+            }
+        }
         match tab {
             HubTab::Clipboard => {
                 self.check_incognito_expiry();
@@ -114,6 +119,7 @@ impl AppState {
             HubTab::Discord => self.sync_discord_tab_visibility(),
             HubTab::Home => {}
         }
+        self.sync_media_timer();
     }
 
     pub(super) fn on_clipboard_update_msg(&mut self) {

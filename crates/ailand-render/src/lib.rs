@@ -124,31 +124,6 @@ impl RenderEngine {
         self.d2d.shared_graphics()
     }
 
-    /// Lightweight engine without `HostBackdropLiquidGlass` (saves ~3-4 MB per overlay/Pin window).
-    pub fn new_no_backdrop(
-        hwnd: HWND,
-        width_px: u32,
-        height_px: u32,
-        dpi: f32,
-        _initial_theme: ThemeId,
-        backend: RenderBackend,
-    ) -> Result<Self> {
-        let d2d = D2dContext::new(width_px, height_px, dpi, backend)?;
-        let host = CompositionHost::new_no_backdrop(hwnd, &d2d.swap_chain)?;
-        host.resize_surface(width_px as f32, height_px as f32)?;
-        Ok(Self {
-            d2d,
-            host,
-            hwnd,
-            backend,
-            width_px: width_px.max(1),
-            height_px: height_px.max(1),
-            dpi,
-            dpi_scale: (dpi / 96.0).max(0.5),
-            with_backdrop: false,
-        })
-    }
-
     /// Rebuilds the primary D3D11/D2D/SwapChain/Composition target after a device-lost error.
     pub fn recreate(&mut self, theme: ThemeId) -> Result<()> {
         let spec = theme_spec(theme);
@@ -221,10 +196,6 @@ impl RenderEngine {
 
     pub fn measure_compact_lyric_width(&mut self, line: &str) -> f32 {
         self.d2d.measure_compact_lyric_width(line)
-    }
-
-    pub fn measure_compact_text_width(&mut self, top: &str, sub: &str) -> f32 {
-        self.d2d.measure_compact_text_width(top, sub)
     }
 
     pub fn measure_quick_ask_max_scroll(&mut self, text: &str, max_w: f32, viewport_h: f32) -> f32 {

@@ -17,19 +17,18 @@ use super::{AppState, AsyncToast, WM_APP_ASYNC_TOAST};
 
 impl AppState {
     pub(super) fn check_incognito_expiry(&mut self) {
-        if self.clipboard_incognito_mode == 1 || self.clipboard_incognito_mode == 2 {
-            if self
+        if (self.clipboard_incognito_mode == 1 || self.clipboard_incognito_mode == 2)
+            && self
                 .clipboard_incognito_until
                 .is_some_and(|t| Instant::now() >= t)
-            {
-                self.clipboard_incognito_mode = 0;
-                self.clipboard_incognito_until = None;
-                if self.clipboard.is_incognito() {
-                    self.clipboard.toggle_incognito();
-                }
-                self.model.clipboard_incognito = false;
-                self.model.clipboard_incognito_label = String::from("Incógnito");
+        {
+            self.clipboard_incognito_mode = 0;
+            self.clipboard_incognito_until = None;
+            if self.clipboard.is_incognito() {
+                self.clipboard.toggle_incognito();
             }
+            self.model.clipboard_incognito = false;
+            self.model.clipboard_incognito_label = String::from("Incógnito");
         }
     }
 

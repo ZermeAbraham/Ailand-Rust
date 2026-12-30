@@ -11,7 +11,9 @@ use windows::Win32::System::Threading::WaitForSingleObject;
 
 use super::events::{emit, push_voice, DiscordConfig, DiscordEvent, LiveVoice};
 use super::ipc::{DiscordIpcClient, IpcError};
-use super::worker_auth::{connect_and_auth, ensure_client, fetch_channels_if_needed, sync_initial_state};
+use super::worker_auth::{
+    connect_and_auth, ensure_client, fetch_channels_if_needed, sync_initial_state, DiscordSink,
+};
 use super::{
     close_discord_cleanly, find_discord_pids, is_discord_ipc_available, launch_discord_minimized,
     minimize_discord_windows, resolve_discord_invite,
@@ -250,7 +252,14 @@ pub(super) fn do_launch_and_join(
         });
         if connect_only {
             let pref = preferred_guild.as_ref().map(|(gid, _)| gid.as_str());
-            fetch_channels_if_needed(c, tx, hwnd_raw, msg, channels_loaded, true, pref, urgent_abort);
+            fetch_channels_if_needed(
+                c,
+                DiscordSink { tx, hwnd_raw, msg },
+                channels_loaded,
+                true,
+                pref,
+                urgent_abort,
+            );
         }
     }
 }

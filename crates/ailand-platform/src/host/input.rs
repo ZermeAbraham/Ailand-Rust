@@ -36,7 +36,7 @@ impl AppState {
                 }
             }
         }
-        let eff_settings = self.model.effective_settings();
+        let modules = self.model.effective_modules();
         let d = &self.model.discord;
         let discord_show_participants = d.in_call && !d.participants.is_empty();
         let discord_has_channels = matches!(d.status, DiscordStatus::Connected) && !d.channels.is_empty();
@@ -46,7 +46,7 @@ impl AppState {
             self.model.recent_clip.is_some(), self.model.visible_clipboard_count(),
             self.model.visible_shelf_count(), self.model.lyrics_expanded, zip_mask,
             discord_show_participants, discord_has_channels, discord_multi_channels,
-            &eff_settings, px, py,
+            modules, px, py,
         )
     }
 
@@ -322,6 +322,8 @@ impl AppState {
         let inside = rounded_rect_contains(pill.rect, pill.radius, px, py) || in_corridor;
         if inside {
             let prev_hand = self.desired_cursor_is_hand();
+            let prev_hovered = self.model.hovered;
+            let prev_action = self.model.hovered_action;
             self.model.cursor_dip = Some((px, py));
             self.model.hovered_action = if self.model.state == IslandState::Expanded {
                 self.hit_test_current_hub(px, py)
@@ -329,7 +331,7 @@ impl AppState {
                 None
             };
             self.cancel_leave_close_timer();
-            if !self.model.hovered {
+            if !prev_hovered {
                 self.model.set_hovered(true);
                 self.refresh_telemetry();
                 if self.model.state == IslandState::Compact {
@@ -340,7 +342,16 @@ impl AppState {
             if self.desired_cursor_is_hand() != prev_hand {
                 self.apply_cursor();
             }
-            self.render_now(false);
+            let state_changed = !prev_hovered || self.model.hovered_action != prev_action;
+            let now = Instant::now();
+            let due = state_changed
+                || self
+                    .last_move_paint
+                    .is_none_or(|t| now.duration_since(t) >= Duration::from_millis(16));
+            if due {
+                self.last_move_paint = Some(now);
+                self.render_now(false);
+            }
         } else if self.model.hovered {
             self.on_cursor_exited_pill();
             self.apply_cursor();

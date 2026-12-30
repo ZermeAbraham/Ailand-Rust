@@ -19,7 +19,7 @@ use super::ipc::{DiscordIpcClient, IpcError};
 use super::worker::{do_launch_and_join, do_leave_and_close, wait_cancelable};
 use super::worker_auth::{
     connect_and_auth, ensure_client, fetch_channels_if_needed, handle_armed_frame,
-    handle_authorize_cmd, sync_initial_state, unsubscribe_voice_channel,
+    handle_authorize_cmd, sync_initial_state, unsubscribe_voice_channel, DiscordSink,
 };
 use super::is_discord_ipc_available;
 
@@ -272,21 +272,21 @@ fn run_discord_worker(
                         if ensure_client(&mut cfg, &mut client, &mut voice, stop_ev, &tx, hwnd_raw, msg) {
                             if let Some(ref mut c) = client {
                                 sync_initial_state(c, &mut voice, &tx, hwnd_raw, msg);
-                                fetch_channels_if_needed(c, &tx, hwnd_raw, msg, &mut channels_loaded, true, None, &urgent_pending);
+                                fetch_channels_if_needed(c, DiscordSink { tx: &tx, hwnd_raw, msg }, &mut channels_loaded, true, None, &urgent_pending);
                             }
                         }
                     }
                     DiscordCmd::LoadChannels => {
                         if ensure_client(&mut cfg, &mut client, &mut voice, stop_ev, &tx, hwnd_raw, msg) {
                             if let Some(ref mut c) = client {
-                                fetch_channels_if_needed(c, &tx, hwnd_raw, msg, &mut channels_loaded, true, None, &urgent_pending);
+                                fetch_channels_if_needed(c, DiscordSink { tx: &tx, hwnd_raw, msg }, &mut channels_loaded, true, None, &urgent_pending);
                             }
                         }
                     }
                     DiscordCmd::Authorize => {
                         handle_authorize_cmd(&mut cfg, &mut client, &mut voice, stop_ev, &tx, hwnd_raw, msg);
                         if let Some(ref mut c) = client {
-                            fetch_channels_if_needed(c, &tx, hwnd_raw, msg, &mut channels_loaded, true, None, &urgent_pending);
+                            fetch_channels_if_needed(c, DiscordSink { tx: &tx, hwnd_raw, msg }, &mut channels_loaded, true, None, &urgent_pending);
                         }
                     }
                     DiscordCmd::ToggleMute | DiscordCmd::ToggleDeaf => {

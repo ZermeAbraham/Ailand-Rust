@@ -4,14 +4,14 @@ use std::fmt::Write;
 
 use ailand_core::{ColorRgba, GameBarHover, GameBarModel, RectF};
 use windows::core::Result;
-use windows::Win32::Graphics::Direct2D::{
-    ID2D1Bitmap1, ID2D1DeviceContext, ID2D1SolidColorBrush, D2D1_ELLIPSE,
-};
+use windows::Win32::Graphics::Direct2D::{ID2D1DeviceContext, ID2D1SolidColorBrush, D2D1_ELLIPSE};
 use windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_ALIGNMENT_CENTER;
 use windows_numerics::Vector2;
 
-use crate::d2d::{BrushCache, TextFormats};
-use crate::draw::{draw_text, paint_rounded_bitmap, rounded_rect, set_color};
+use crate::d2d::{BrushCache, CachedBitmap, TextFormats};
+use crate::draw::{
+    draw_text, paint_rounded_bitmap, paint_rounded_bitmap_cached, rounded_rect, set_color,
+};
 
 use super::{carousel_card_geom, gamebar_utility_rects, MAX_VISIBLE_CARDS};
 
@@ -143,6 +143,8 @@ pub(super) fn paint_utilities_tab(
     Ok(())
 }
 
+type CarouselSlot = (usize, RectF, f32, f32, bool, f32);
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn paint_games_carousel(
     dc: &ID2D1DeviceContext,
@@ -159,7 +161,7 @@ pub(super) fn paint_games_carousel(
     prim: ColorRgba,
     sec: ColorRgba,
     translucent: bool,
-    cover_cache: &[(u64, ID2D1Bitmap1)],
+    cover_cache: &[CachedBitmap],
 ) -> Result<()> {
     if model.games.is_empty() {
         return draw_text(
@@ -178,8 +180,7 @@ pub(super) fn paint_games_carousel(
     let pos = model.carousel_spring.value;
     let pop = model.focus_pop_spring.value;
 
-    let mut slots: [Option<(usize, RectF, f32, f32, bool, f32)>; MAX_VISIBLE_CARDS] =
-        [None; MAX_VISIBLE_CARDS];
+    let mut slots: [Option<CarouselSlot>; MAX_VISIBLE_CARDS] = [None; MAX_VISIBLE_CARDS];
     let mut n = 0usize;
     for i in 0..model.games.len() {
         if n >= MAX_VISIBLE_CARDS {
@@ -209,13 +210,16 @@ pub(super) fn paint_games_carousel(
             );
         }
 
-        let bmp_opt = g
+        let cb_opt = g
             .cover
             .as_ref()
-            .and_then(|art| cover_cache.iter().find(|(id, _)| *id == art.id))
-            .map(|(_, b)| b);
-        if let Some(bmp) = bmp_opt {
-            let _ = paint_rounded_bitmap(dc, bmp, card, 13.0 * scale, opacity);
+            .and_then(|art| cover_cache.iter().find(|cb| cb.id == art.id));
+        if let Some(cb) = cb_opt {
+            if let Some(ref bb) = cb.brush {
+                paint_rounded_bitmap_cached(dc, &cb.bmp, bb, card, 13.0 * scale, opacity);
+            } else {
+                let _ = paint_rounded_bitmap(dc, &cb.bmp, card, 13.0 * scale, opacity);
+            }
         } else {
             let card_col = g
                 .accent

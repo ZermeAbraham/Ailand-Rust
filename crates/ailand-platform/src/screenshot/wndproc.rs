@@ -204,7 +204,12 @@ pub(super) unsafe extern "system" fn shot_wnd_proc(
                 if let Some((ox, oy, pan0_x, pan0_y)) = st.panning_origin {
                     st.editor.pan = (pan0_x + (sx - ox), pan0_y + (sy - oy));
                     st.clamp_pan();
-                    st.paint();
+                    let due = st
+                        .last_paint
+                        .is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(16));
+                    if due {
+                        st.paint();
+                    }
                     return LRESULT(0);
                 }
                 let switched_old = {
@@ -237,7 +242,13 @@ pub(super) unsafe extern "system" fn shot_wnd_proc(
                 } else if st.selection.is_none() {
                     st.hovered_window = st.window_rects.iter().copied().find(|r| r.contains(px, py));
                 }
-                st.paint();
+                let due = switched_old.is_some()
+                    || st
+                        .last_paint
+                        .is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(16));
+                if due {
+                    st.paint();
+                }
                 let post = match switched_old {
                     Some(old) => PostAct::SwitchMonitor { old, new: hwnd },
                     None => PostAct::None,

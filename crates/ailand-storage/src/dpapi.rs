@@ -203,4 +203,20 @@ mod tests {
         let dec = dpapi_unprotect_base64(&enc).expect("dpapi unprotect");
         assert_eq!(dec, secret);
     }
+
+    #[test]
+    fn dpapi_error_paths_return_none() {
+        assert_eq!(dpapi_protect_base64(""), None);
+        assert_eq!(dpapi_unprotect_base64(""), None);
+        assert_eq!(dpapi_unprotect_base64("!!!not-base64!!!"), None);
+        assert_eq!(dpapi_unprotect_base64("café"), None);
+        assert_eq!(dpapi_unprotect_base64("YWJj"), None); // truncated non-DPAPI bytes
+
+        let enc = dpapi_protect_base64("secret-to-tamper").expect("protect");
+        let mut bytes = base64::decode(&enc).expect("decode");
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0xFF;
+        let tampered = base64::encode(&bytes);
+        assert_eq!(dpapi_unprotect_base64(&tampered), None);
+    }
 }

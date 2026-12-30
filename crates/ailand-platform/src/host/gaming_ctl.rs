@@ -96,6 +96,24 @@ impl AppState {
         }
     }
 
+    pub(super) fn sync_gp_combo_timer(&mut self) {
+        let connected = self
+            .gamepad
+            .as_ref()
+            .is_some_and(GamepadInput::has_any_connected);
+        let in_game = self.model.in_game_hidden
+            || self.guard_attached_game.is_some()
+            || self
+                .game_tracker
+                .as_ref()
+                .is_some_and(|gt| matches!(gt.current_state(), ForegroundKind::Game(_)));
+        let want = self.model.settings.mod_gaming
+            && connected
+            && in_game
+            && self.model.state != IslandState::GameBar;
+        self.set_gp_combo_timer(want);
+    }
+
     pub(super) fn refresh_gamepad_presence(&mut self) {
         if !self.model.settings.mod_gaming {
             self.set_gp_combo_timer(false);
@@ -108,11 +126,7 @@ impl AppState {
             self.gamepad = GamepadInput::try_load();
             Vec::new()
         };
-        let connected = self
-            .gamepad
-            .as_ref()
-            .is_some_and(GamepadInput::has_any_connected);
-        self.set_gp_combo_timer(connected);
+        self.sync_gp_combo_timer();
         self.check_gamepad_battery_readings();
 
         if self.gamepad_initialized
@@ -197,6 +211,7 @@ impl AppState {
             } else if self.model.in_game_hidden && !self.model.settings.game_mode_hide_island {
                 self.restore_island_from_game();
             }
+            self.sync_gp_combo_timer();
             return;
         }
 
@@ -252,6 +267,7 @@ impl AppState {
                     self.restore_island_from_game();
                 }
                 if self.maybe_prompt_discord_exit() {
+                    self.sync_gp_combo_timer();
                     return;
                 }
                 if self.model.smart_peek_active {
@@ -262,6 +278,7 @@ impl AppState {
                 }
             }
         }
+        self.sync_gp_combo_timer();
     }
 
     fn maybe_prompt_discord_exit(&mut self) -> bool {
@@ -325,12 +342,6 @@ impl AppState {
     }
 
     pub(super) fn on_gamepad_combo_tick(&mut self) {
-        self.gp_battery_tick_counter = self.gp_battery_tick_counter.wrapping_add(1);
-        // Piggyback a passive battery check every ~60 s (1200 ticks × 50 ms) only while connected.
-        if self.gp_battery_tick_counter >= 1200 {
-            self.gp_battery_tick_counter = 0;
-            self.check_gamepad_battery_readings();
-        }
         if self.model.state != IslandState::GameBar {
             let triggered = self.gamepad.as_mut().is_some_and(GamepadInput::poll_combo);
             if triggered {

@@ -1,33 +1,32 @@
 //! Read-only Smooth presence watcher (`PROCESS_SYNCHRONIZE`, 0% CPU while running)
-//! + live `%LOCALAPPDATA%\Smooth\config.toml` accent reader + `ailand-guard` `state.json` reader.
+//! + live `%LOCALAPPDATA%\Smooth\config.toml` accent reader (debounced directory watch).
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
 
-use ailand_core::{
-    parse_guard_state_json, parse_smooth_config_toml, ColorRgba, GuardStatePayload,
-};
+use ailand_core::{parse_smooth_config_toml, ColorRgba};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_IO_PENDING, HANDLE, HWND, LPARAM, WAIT_OBJECT_0, WPARAM,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, ReadDirectoryChangesW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED,
-    FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE,
-    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE,
+    FILE_NOTIFY_CHANGE_SIZE, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
 use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows::Win32::System::Threading::{
-    CreateEventW, OpenProcess, ResetEvent, SetEvent, WaitForMultipleObjects, INFINITE,
-    PROCESS_SYNCHRONIZE,
+    CreateEventW, OpenProcess, ResetEvent, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
+    INFINITE, PROCESS_SYNCHRONIZE,
 };
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 const SMOOTH_ABSENT_CHECK_MS: u32 = 5_000;
+const DIR_NOTIFY_DEBOUNCE_MS: u32 = 50;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct SmoothBridgeEvent {
@@ -39,18 +38,6 @@ pub struct SmoothBridgeEvent {
 fn smooth_config_path() -> Option<PathBuf> {
     let local = std::env::var_os("LOCALAPPDATA")?;
     Some(PathBuf::from(local).join("Smooth").join("config.toml"))
-}
-
-fn guard_state_path() -> Option<PathBuf> {
-    let local = std::env::var_os("LOCALAPPDATA")?;
-    Some(PathBuf::from(local).join("AilandGuard").join("state.json"))
-}
-
-/// Reads `%LOCALAPPDATA%\AilandGuard\state.json` if present (called only on IPC message or startup).
-pub fn read_guard_state() -> Option<GuardStatePayload> {
-    let path = guard_state_path()?;
-    let raw = std::fs::read_to_string(path).ok()?;
-    parse_guard_state_json(&raw)
 }
 
 fn read_smooth_config(path: &Path) -> (Option<ColorRgba>, String) {
@@ -258,7 +245,9 @@ fn run_bridge_loop(
                             buf_u32.as_mut_ptr().cast(),
                             (buf_u32.len() * 4) as u32,
                             false,
-                            FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_SIZE,
+                            FILE_NOTIFY_CHANGE_FILE_NAME
+                                | FILE_NOTIFY_CHANGE_LAST_WRITE
+                                | FILE_NOTIFY_CHANGE_SIZE,
                             Some(&mut ret),
                             Some(&mut *ov),
                             None,
@@ -297,7 +286,15 @@ fn run_bridge_loop(
                     return;
                 }
                 if wait_res.0 == WAIT_OBJECT_0.0 + 3 {
-                    // config.toml (or sibling file) updated — re-read accent/edge read-only.
+                    // Debounce atomic rename / burst writes before re-reading config.toml.
+                    if unsafe { WaitForSingleObject(stop_event, DIR_NOTIFY_DEBOUNCE_MS) }
+                        == WAIT_OBJECT_0
+                    {
+                        if let Some(ie) = io_event { unsafe { let _ = CloseHandle(ie); } }
+                        if let Some(hd) = h_dir { unsafe { let _ = CloseHandle(hd); } }
+                        unsafe { let _ = CloseHandle(hp); }
+                        return;
+                    }
                     let (accent, bar_edge) = cfg_path
                         .as_deref()
                         .map(read_smooth_config)
@@ -332,78 +329,6 @@ fn run_bridge_loop(
         }
         unsafe { let _ = ResetEvent(wake_event); }
     }
-}
-
-/// Checks whether a reported `ailand-guard` PID is still alive (with ToolHelp fallback on `ACCESS_DENIED`).
-pub fn is_guard_pid_alive(pid: u32) -> bool {
-    use windows::Win32::Foundation::ERROR_ACCESS_DENIED;
-    use windows::Win32::System::Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
-        TH32CS_SNAPPROCESS,
-    };
-    use windows::Win32::System::Threading::{
-        OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
-    };
-    const WAIT_TIMEOUT_CODE: u32 = 258;
-
-    if pid == 0 {
-        return false;
-    }
-    unsafe {
-        match OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
-            Ok(h) => {
-                let alive = WaitForSingleObject(h, 0).0 == WAIT_TIMEOUT_CODE;
-                let _ = CloseHandle(h);
-                alive
-            }
-            Err(err) if err.code() == ERROR_ACCESS_DENIED.to_hresult() => {
-                let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
-                    return false;
-                };
-                let mut entry = PROCESSENTRY32W {
-                    dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
-                    ..Default::default()
-                };
-                let mut found = false;
-                if Process32FirstW(snap, &mut entry).is_ok() {
-                    loop {
-                        if entry.th32ProcessID == pid {
-                            found = true;
-                            break;
-                        }
-                        if Process32NextW(snap, &mut entry).is_err() {
-                            break;
-                        }
-                    }
-                }
-                let _ = CloseHandle(snap);
-                found
-            }
-            Err(_) => false,
-        }
-    }
-}
-
-/// Returns `true` when `state.json` originates from a live guard PID (when present) and is fresh.
-pub fn is_guard_payload_fresh(p: &ailand_core::GuardStatePayload, max_age_ms: u64) -> bool {
-    if p.pid != 0 && !is_guard_pid_alive(p.pid) {
-        return false;
-    }
-    if p.timestamp_ms != 0 {
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0);
-        if now_ms > 0 {
-            if p.timestamp_ms > now_ms.saturating_add(60_000) {
-                return false;
-            }
-            if now_ms.saturating_sub(p.timestamp_ms) > max_age_ms {
-                return false;
-            }
-        }
-    }
-    true
 }
 
 #[cfg(test)]

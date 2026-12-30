@@ -6,8 +6,7 @@ mod curve;
 pub use classify::classify_app_launch;
 pub use curve::{
     compute_app_launch_frame, AppLaunchFrame, APP_LAUNCH_BADGE_SIZE, APP_LAUNCH_FULL_H,
-    APP_LAUNCH_FULL_RADIUS, APP_LAUNCH_FULL_W, APP_LAUNCH_PULSE_H, APP_LAUNCH_PULSE_RADIUS,
-    APP_LAUNCH_PULSE_W,
+    APP_LAUNCH_FULL_W, APP_LAUNCH_PULSE_H, APP_LAUNCH_PULSE_W,
 };
 
 use crate::layout::RectF;

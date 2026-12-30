@@ -49,10 +49,6 @@ impl TempUnit {
     pub fn format(self, temp_c: i32) -> String {
         format!("{}°{}", self.convert(temp_c), self.as_str())
     }
-
-    pub fn format_short(self, temp_c: i32) -> String {
-        format!("{}°", self.convert(temp_c))
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

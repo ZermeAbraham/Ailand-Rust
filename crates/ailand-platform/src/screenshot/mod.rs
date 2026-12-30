@@ -83,10 +83,12 @@ pub(super) struct ShotOverlay {
     pub(super) panning_origin: Option<(f32, f32, f32, f32)>,
     pub(super) editor: ShotEditorModel,
     pub(super) status: String,
+    pub(super) last_paint: Option<std::time::Instant>,
 }
 
 impl ShotOverlay {
     pub(super) fn paint(&mut self) {
+        self.last_paint = Some(std::time::Instant::now());
         let (is_active, ocr_mode) = {
             let s = self.shared.borrow();
             (s.active_idx == self.monitor_idx, s.ocr_mode)
@@ -266,6 +268,7 @@ impl ScreenshotWindow {
                 panning_origin: None,
                 editor,
                 status: String::from("Clic: capturar pantalla · Arrastra: región · Ctrl+Rueda: zoom · C: gotero"),
+                last_paint: None,
             });
             ov.paint();
             unsafe {

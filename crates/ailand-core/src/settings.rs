@@ -41,6 +41,46 @@ impl SettingsSection {
     }
 }
 
+/// Lightweight `Copy` snapshot of module visibility flags (avoids cloning `AppSettings` per frame).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ModuleFlags {
+    pub clipboard: bool,
+    pub shelf: bool,
+    pub weather: bool,
+    pub gaming: bool,
+    pub discord: bool,
+}
+
+impl ModuleFlags {
+    pub const ALL_ON: Self = Self {
+        clipboard: true,
+        shelf: true,
+        weather: true,
+        gaming: true,
+        discord: true,
+    };
+
+    pub const fn from_settings(s: &AppSettings) -> Self {
+        Self {
+            clipboard: s.mod_clipboard,
+            shelf: s.mod_shelf,
+            weather: s.mod_weather,
+            gaming: s.mod_gaming,
+            discord: s.mod_discord,
+        }
+    }
+
+    pub const fn default_hub() -> Self {
+        Self {
+            clipboard: true,
+            shelf: true,
+            weather: true,
+            gaming: true,
+            discord: false,
+        }
+    }
+}
+
 /// Persistent application settings stored under `settings["app_settings"]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppSettings {

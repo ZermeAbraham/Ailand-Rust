@@ -20,8 +20,10 @@ pub use covers::decode_game_cover_wic;
 
 const LIBRARY_CACHE_TTL: Duration = Duration::from_secs(300);
 
-fn library_cache() -> &'static Mutex<Option<(Instant, Vec<GameEntry>)>> {
-    static CACHE: OnceLock<Mutex<Option<(Instant, Vec<GameEntry>)>>> = OnceLock::new();
+type LibraryCacheEntry = (Instant, Vec<GameEntry>);
+
+fn library_cache() -> &'static Mutex<Option<LibraryCacheEntry>> {
+    static CACHE: OnceLock<Mutex<Option<LibraryCacheEntry>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(None))
 }
 

@@ -112,10 +112,10 @@ impl AppState {
             .is_ok();
         }
         force_foreground_hwnd(self.hwnd);
-        // Clear any stale Esc press edge and arm fallback timer active ONLY during QuickAsk.
+        // Clear any stale Esc press edge and arm fallback timer ONLY if RegisterHotKey(Esc) failed.
         let esc_st = unsafe { GetAsyncKeyState(VK_ESCAPE as i32) as u16 };
         self.quick_ask_esc_prev_down = (esc_st & 0x8000) != 0;
-        self.set_quick_ask_esc_timer(true);
+        self.set_quick_ask_esc_timer(!self.quick_ask_esc_hotkey_ok);
     }
 
     pub(super) fn set_quick_ask_esc_timer(&mut self, active: bool) {

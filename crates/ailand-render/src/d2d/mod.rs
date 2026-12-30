@@ -7,7 +7,7 @@ mod formats;
 mod geometries;
 mod recovery;
 
-pub(crate) use brushes::BrushCache;
+pub(crate) use brushes::{BrushCache, LinearGradSpec, LinearSlot};
 use brushes::create_bitmap_brush;
 pub(crate) use formats::{measure_one_line, AlignedFormat, TextFormats};
 pub(crate) use geometries::VectorAssets;
@@ -32,7 +32,7 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_CREATE_DEVICE_SINGLETHREADED, D3D11_SDK_VERSION,
 };
 use windows::Win32::Graphics::DirectWrite::{
-    DWriteCreateFactory, IDWriteFactory, DWRITE_FACTORY_TYPE_SHARED,
+    DWriteCreateFactory, IDWriteFactory, IDWriteTextLayout, DWRITE_FACTORY_TYPE_SHARED,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_UNKNOWN,
@@ -71,6 +71,17 @@ pub(crate) struct CachedBitmap {
     pub brush: Option<ID2D1BitmapBrush>,
 }
 
+pub(crate) type QaBodyCache = (u64, usize, i32, IDWriteTextLayout, f32);
+
+pub fn fnv1a_64_str(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in s.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
 pub struct D2dContext {
     pub(crate) shared: SharedGraphics,
     pub swap_chain: IDXGISwapChain1,
@@ -82,8 +93,11 @@ pub struct D2dContext {
     pub(crate) artwork_cache: Option<CachedBitmap>,
     pub(crate) wash_cache: Option<CachedBitmap>,
     pub launch_icon_cache: Option<(u64, ID2D1Bitmap1)>,
-    pub game_cover_cache: Vec<(u64, ID2D1Bitmap1)>,
-    pub clip_thumb_cache: Vec<(i64, ID2D1Bitmap1)>,
+    pub(crate) game_cover_cache: Vec<CachedBitmap>,
+    pub(crate) clip_thumb_cache: Vec<CachedBitmap>,
+    pub(crate) qa_body_cache: Option<QaBodyCache>,
+    pub(crate) tab_widths: [Option<f32>; 5],
+    pub(crate) mag_bmp: Option<ID2D1Bitmap1>,
     target_bitmap: Option<ID2D1Bitmap1>,
     pub formats: TextFormats,
     width_px: u32,
@@ -155,6 +169,9 @@ impl D2dContext {
             launch_icon_cache: None,
             game_cover_cache: Vec::new(),
             clip_thumb_cache: Vec::new(),
+            qa_body_cache: None,
+            tab_widths: [None; 5],
+            mag_bmp: None,
             target_bitmap: None,
             formats: shared.formats.clone(),
             width_px: w,
@@ -169,7 +186,6 @@ impl D2dContext {
     pub fn backend_name(&self) -> &'static str { self.shared.active_backend }
 
     pub fn trim(&mut self) {
-        self.brushes.clear();
         if self.utf16_scratch.capacity() > 512 { self.utf16_scratch.shrink_to(128); }
         if self.text_scratch.capacity() > 512 { self.text_scratch.shrink_to(128); }
         unsafe { self.shared.d2d_device.ClearResources(0) };
@@ -193,11 +209,15 @@ impl D2dContext {
     pub fn sync_game_covers(&mut self, games: &[GameEntry]) {
         for g in games {
             let Some(ref art) = g.cover else { continue };
-            if self.game_cover_cache.iter().any(|(id, _)| *id == art.id) { continue; }
+            if self.game_cover_cache.iter().any(|cb| cb.id == art.id) { continue; }
             if self.game_cover_cache.len() >= 12 { self.game_cover_cache.remove(0); }
-            let mut slot = None;
-            sync_cached_pbgra(&self.dc, &mut slot, Some(art));
-            if let Some(pair) = slot { self.game_cover_cache.push(pair); }
+            if let Some(bmp) = upload_pbgra_bitmap(&self.dc, art) {
+                self.game_cover_cache.push(CachedBitmap {
+                    id: art.id,
+                    brush: create_bitmap_brush(&self.dc, &bmp),
+                    bmp,
+                });
+            }
         }
     }
 
@@ -207,11 +227,16 @@ impl D2dContext {
     }
 
     pub fn sync_clip_thumbs(&mut self, thumbs: &[(i64, MediaArtwork)]) {
-        self.clip_thumb_cache.retain(|(id, _)| thumbs.iter().any(|(tid, _)| tid == id));
+        self.clip_thumb_cache.retain(|cb| thumbs.iter().any(|(tid, _)| *tid as u64 == cb.id));
         for (id, art) in thumbs.iter().take(3) {
-            if self.clip_thumb_cache.iter().any(|(cid, _)| cid == id) { continue; }
+            let uid = *id as u64;
+            if self.clip_thumb_cache.iter().any(|cb| cb.id == uid) { continue; }
             if let Some(bmp) = upload_pbgra_bitmap(&self.dc, art) {
-                self.clip_thumb_cache.push((*id, bmp));
+                self.clip_thumb_cache.push(CachedBitmap {
+                    id: uid,
+                    brush: create_bitmap_brush(&self.dc, &bmp),
+                    bmp,
+                });
             }
         }
     }
@@ -221,32 +246,67 @@ impl D2dContext {
         self.clip_thumb_cache.shrink_to_fit();
     }
 
+    pub fn ensure_mag_bmp(&mut self) -> Option<&ID2D1Bitmap1> {
+        if self.mag_bmp.is_none() {
+            let props = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+                ..Default::default()
+            };
+            self.mag_bmp = unsafe {
+                self.dc
+                    .CreateBitmap(D2D_SIZE_U { width: 11, height: 11 }, None, 11 * 4, &props)
+                    .ok()
+            };
+        }
+        self.mag_bmp.as_ref()
+    }
+
     pub fn measure_compact_lyric_width(&mut self, line: &str) -> f32 {
         measure_one_line(&self.shared.dwrite, &mut self.utf16_scratch, line, &self.formats.lyric.leading)
     }
 
-    pub fn measure_compact_text_width(&mut self, top: &str, sub: &str) -> f32 {
-        measure_one_line(&self.shared.dwrite, &mut self.utf16_scratch, top, &self.formats.lyric.leading)
-            .max(measure_one_line(&self.shared.dwrite, &mut self.utf16_scratch, sub, &self.formats.sub.leading))
+    pub fn get_or_create_qa_body_layout(
+        &mut self,
+        text: &str,
+        max_w: f32,
+    ) -> Option<(&IDWriteTextLayout, f32)> {
+        let hash = fnv1a_64_str(text);
+        let len = text.len();
+        let w_key = (max_w * 10.0).round() as i32;
+        let hit = matches!(
+            &self.qa_body_cache,
+            Some((h, l, w, _, _)) if *h == hash && *l == len && *w == w_key
+        );
+        if !hit {
+            self.utf16_scratch.clear();
+            self.utf16_scratch.extend(text.encode_utf16());
+            let layout = unsafe {
+                self.shared.dwrite.CreateTextLayout(&self.utf16_scratch, &self.formats.label_wrap, max_w, 100_000.0).ok()?
+            };
+            let mut metrics = windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_METRICS::default();
+            let content_h = if unsafe { layout.GetMetrics(&mut metrics) }.is_ok() {
+                metrics.height
+            } else {
+                0.0
+            };
+            self.qa_body_cache = Some((hash, len, w_key, layout, content_h));
+        }
+        self.qa_body_cache.as_ref().map(|(_, _, _, l, h)| (l, *h))
     }
 
     pub fn measure_quick_ask_max_scroll(&mut self, text: &str, max_w: f32, viewport_h: f32) -> f32 {
         if text.is_empty() || max_w <= 1.0 {
             return 0.0;
         }
-        self.utf16_scratch.clear();
-        self.utf16_scratch.extend(text.encode_utf16());
-        let Ok(layout) = (unsafe {
-            self.shared.dwrite.CreateTextLayout(&self.utf16_scratch, &self.formats.label_wrap, max_w, 100_000.0)
-        }) else {
-            return 0.0;
-        };
-        let mut metrics = windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_METRICS::default();
-        if unsafe { layout.GetMetrics(&mut metrics) }.is_ok() {
-            (metrics.height - viewport_h).max(0.0)
-        } else {
-            0.0
-        }
+        self.get_or_create_qa_body_layout(text, max_w)
+            .map(|(_, h)| (h - viewport_h).max(0.0))
+            .unwrap_or(0.0)
     }
 
     fn attach_backbuffer(&mut self, dpi: f32) -> Result<()> {

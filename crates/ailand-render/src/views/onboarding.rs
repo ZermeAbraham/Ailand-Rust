@@ -1,6 +1,8 @@
 //! Generic first-run Onboarding view rendered INSIDE the island (`IslandState::Onboarding`).
 //! 3 concise steps: Theme picker → Privacy & OTP opt-in → Essential hotkeys. ZERO `dc.PushLayer`.
 
+use std::fmt::Write;
+
 use ailand_core::{theme_spec, ColorRgba, HotkeyAction, IslandModel, RectF, ThemeId, ThemeSpec};
 use windows::core::Result;
 use windows::Win32::Graphics::Direct2D::{ID2D1DeviceContext, ID2D1SolidColorBrush, D2D1_ELLIPSE};
@@ -73,6 +75,7 @@ pub(super) fn paint_onboarding(
     dc: &ID2D1DeviceContext,
     brush: &ID2D1SolidColorBrush,
     scratch: &mut Vec<u16>,
+    text_buf: &mut String,
     f: &crate::d2d::TextFormats,
     pill: RectF,
     model: &IslandModel,
@@ -155,24 +158,34 @@ pub(super) fn paint_onboarding(
         }
         _ => {
             let hk = &model.settings.hotkeys;
-            let k_qa = hk.get(HotkeyAction::QuickAsk).format_label();
-            let k_shot = hk.get(HotkeyAction::Screenshot).format_label();
-            let k_gb = format!("{} / Botón Home", hk.get(HotkeyAction::GameBar).format_label());
-            let k_od = format!(
-                "{} / {}",
-                hk.get(HotkeyAction::PasteOtp).format_label(),
-                hk.get(HotkeyAction::DiscordVoice).format_label()
-            );
-            let hints = [
-                (k_qa.as_str(), "Quick Ask (Gemini / Conversor / Apps)"),
-                (k_shot.as_str(), "Captura + Editor 1:1 + OCR + Pin"),
-                (k_gb.as_str(), "Game Bar integrada"),
-                (k_od.as_str(), "Pegar OTP / Discord Voz"),
-            ];
-            for (i, (k, v)) in hints.iter().enumerate() {
+            for i in 0..4usize {
+                text_buf.clear();
+                let desc = match i {
+                    0 => {
+                        let _ = write!(text_buf, "{}", hk.get(HotkeyAction::QuickAsk).format_label());
+                        "Quick Ask (Gemini / Conversor / Apps)"
+                    }
+                    1 => {
+                        let _ = write!(text_buf, "{}", hk.get(HotkeyAction::Screenshot).format_label());
+                        "Captura + Editor 1:1 + OCR + Pin"
+                    }
+                    2 => {
+                        let _ = write!(text_buf, "{} / Botón Home", hk.get(HotkeyAction::GameBar).format_label());
+                        "Game Bar integrada"
+                    }
+                    _ => {
+                        let _ = write!(
+                            text_buf,
+                            "{} / {}",
+                            hk.get(HotkeyAction::PasteOtp).format_label(),
+                            hk.get(HotkeyAction::DiscordVoice).format_label()
+                        );
+                        "Pegar OTP / Discord Voz"
+                    }
+                };
                 let y = pill.y + 64.0 + i as f32 * 26.0;
-                draw_text(dc, scratch, brush, accent.with_alpha(a), translucent, k, &f.tiny, RectF::new(pill.x + 18.0, y, 185.0, 20.0), DWRITE_TEXT_ALIGNMENT_LEADING)?;
-                draw_text(dc, scratch, brush, sec, translucent, v, &f.tiny, RectF::new(pill.x + 206.0, y, pill.w - 224.0, 20.0), DWRITE_TEXT_ALIGNMENT_LEADING)?;
+                draw_text(dc, scratch, brush, accent.with_alpha(a), translucent, text_buf, &f.tiny, RectF::new(pill.x + 18.0, y, 185.0, 20.0), DWRITE_TEXT_ALIGNMENT_LEADING)?;
+                draw_text(dc, scratch, brush, sec, translucent, desc, &f.tiny, RectF::new(pill.x + 206.0, y, pill.w - 224.0, 20.0), DWRITE_TEXT_ALIGNMENT_LEADING)?;
             }
         }
     }

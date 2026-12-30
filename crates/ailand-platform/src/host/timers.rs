@@ -26,8 +26,10 @@ const TIMER_DEVCHANGE: usize = 13;
 pub(super) const TIMER_QUICK_ASK_ESC: usize = 14;
 pub(super) const TIMER_DISCORD_EXIT_CHECK: usize = 15;
 pub(super) const TIMER_DISCORD_TOPMOST: usize = 16;
+const TIMER_IDLE_TRIM: usize = 17;
 
 const ANIM_INTERVAL_MS: u32 = 8;
+const IDLE_TRIM_DELAY_MS: u32 = 45_000; // One-shot idle trim after 45 s of inactivity
 const HOVER_OPEN_DELAY_MS: u32 = 260;
 const LEAVE_CLOSE_DELAY_MS: u32 = 240;
 const MEDIA_UI_FAST_MS: u32 = 33; // ~30 Hz for Aura reactive waves in Compact & Expanded
@@ -148,6 +150,27 @@ impl AppState {
         }
     }
 
+    pub(super) fn arm_idle_trim(&mut self) {
+        unsafe {
+            let _ = SetTimer(Some(self.hwnd), TIMER_IDLE_TRIM, IDLE_TRIM_DELAY_MS, None);
+        }
+        self.idle_trim_armed = true;
+    }
+
+    pub(super) fn cancel_idle_trim(&mut self) {
+        if self.idle_trim_armed {
+            unsafe { let _ = KillTimer(Some(self.hwnd), TIMER_IDLE_TRIM); }
+            self.idle_trim_armed = false;
+        }
+    }
+
+    pub(super) fn on_idle_trim_tick(&mut self) {
+        self.cancel_idle_trim();
+        if !self.anim_timer_active && !self.model.in_game_hidden {
+            self.trim_idle_resources();
+        }
+    }
+
     pub(super) fn set_gp_combo_timer(&mut self, active: bool) {
         if active && !self.gp_combo_armed {
             unsafe { let _ = SetTimer(Some(self.hwnd), TIMER_GP_COMBO, GP_COMBO_INTERVAL_MS, None); }
@@ -184,15 +207,25 @@ impl AppState {
         let waves = self.model.settings.audio_reactive_waves;
         match self.model.state {
             IslandState::Peek => if waves { MEDIA_UI_PEEK_MS } else { MEDIA_UI_IDLE_MS },
-            IslandState::Compact | IslandState::Expanded => {
+            IslandState::Compact => {
                 if waves && self.model.theme.supports_album_aura() { MEDIA_UI_FAST_MS } else { MEDIA_UI_LYRIC_MS }
+            }
+            IslandState::Expanded => {
+                if self.model.active_tab == HubTab::Home && waves && self.model.theme.supports_album_aura() {
+                    MEDIA_UI_FAST_MS
+                } else {
+                    MEDIA_UI_LYRIC_MS
+                }
             }
             _ => MEDIA_UI_LYRIC_MS,
         }
     }
 
     pub(super) fn sync_media_timer(&mut self) {
+        let expanded_non_home = self.model.state == IslandState::Expanded
+            && self.model.active_tab != HubTab::Home;
         let want = !self.model.in_game_hidden
+            && !expanded_non_home
             && self.model.media.has_media
             && self.model.media.is_playing
             && !matches!(self.model.state, IslandState::GameBar | IslandState::QuickAsk);
@@ -246,7 +279,6 @@ impl AppState {
                 }
             }
         }
-        let mut should_trim = false;
         if !still_animating {
             if !self.model.hovered || matches!(self.model.state, IslandState::GameBar | IslandState::QuickAsk) {
                 let needed = self.model.required_stage_mode();
@@ -254,22 +286,19 @@ impl AppState {
                     self.ensure_stage_mode(needed);
                 }
             }
-            should_trim = true;
-        }
-        if should_trim {
-            self.trim_idle_resources();
             self.refresh_telemetry();
+            self.arm_idle_trim();
         }
         self.render_now(true);
-        if should_trim {
-            self.render.trim_idle();
-        }
         self.sync_anim_timer();
         self.sync_media_timer();
     }
 
     pub(super) fn on_minute_tick(&mut self) {
         self.check_incognito_expiry();
+        if self.gamepad.as_ref().is_some_and(ailand_gaming::GamepadInput::has_any_connected) {
+            self.check_gamepad_battery_readings();
+        }
         let (text, ms) = local_time_hhmm();
         self.model.clock_text = text.clone();
         self.model.gamebar.clock_text = text;
@@ -308,6 +337,7 @@ impl AppState {
             TIMER_QUICK_ASK_ESC => self.on_quick_ask_esc_tick(),
             TIMER_DISCORD_EXIT_CHECK => self.on_discord_exit_check_tick(),
             TIMER_DISCORD_TOPMOST => self.on_discord_topmost_tick(),
+            TIMER_IDLE_TRIM => self.on_idle_trim_tick(),
             TIMER_SHOT_DELAY => {
                 self.shot_delay_armed = false;
                 let _ = unsafe { KillTimer(Some(self.hwnd), TIMER_SHOT_DELAY) };
@@ -371,6 +401,7 @@ impl AppState {
             TIMER_CLIP_DEBOUNCE, TIMER_DRAG_OPEN, TIMER_OLED_SHIFT, TIMER_GP_COMBO,
             TIMER_GAMEBAR_INPUT, TIMER_FG_DEBOUNCE, TIMER_SHOT_DELAY, TIMER_DEVCHANGE,
             TIMER_QUICK_ASK_ESC, TIMER_DISCORD_EXIT_CHECK, TIMER_DISCORD_TOPMOST,
+            TIMER_IDLE_TRIM,
         ] {
             let _ = unsafe { KillTimer(Some(self.hwnd), tid) };
         }

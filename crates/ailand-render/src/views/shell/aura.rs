@@ -5,7 +5,7 @@ use ailand_core::{ColorRgba, IslandModel, IslandState, RectF, ThemeId, ThemeSpec
 use windows::core::Result;
 use windows::Win32::Graphics::Direct2D::{ID2D1DeviceContext, ID2D1SolidColorBrush};
 
-use crate::d2d::{BrushCache, CachedBitmap};
+use crate::d2d::{BrushCache, CachedBitmap, LinearGradSpec, LinearSlot};
 use crate::draw::{paint_rounded_bitmap, paint_rounded_bitmap_cached, rounded_rect, set_color};
 
 const AURA_MIN_OPACITY: f32 = 0.22;
@@ -27,13 +27,16 @@ pub(super) fn paint_glass_sheen(
     }
     brushes.fill_linear_vertical(
         dc,
-        false,
-        pill,
-        radius,
-        top_col,
-        ColorRgba::new(1.0, 1.0, 1.0, 0.0),
-        bottom_col,
-        false,
+        LinearGradSpec {
+            slot: LinearSlot::Sheen,
+            rect: pill,
+            radius,
+            top: top_col,
+            mid: ColorRgba::new(1.0, 1.0, 1.0, 0.0),
+            bottom: bottom_col,
+            opacity: 1.0,
+            stroke_only: false,
+        },
     )
 }
 
@@ -155,13 +158,16 @@ pub(super) fn paint_reactive_album_aura(
         // Subtle dark top veil to preserve crisp white lyric legibility over vivid album colors.
         brushes.fill_linear_vertical(
             dc,
-            false,
-            RectF::new(pill.x, pill.y, pill.w, h * 0.62),
-            radius,
-            ColorRgba::new(0.027, 0.035, 0.055, 0.56),
-            ColorRgba::new(0.031, 0.039, 0.062, 0.24),
-            ColorRgba::new(0.0, 0.0, 0.0, 0.0),
-            false,
+            LinearGradSpec {
+                slot: LinearSlot::Veil,
+                rect: RectF::new(pill.x, pill.y, pill.w, h * 0.62),
+                radius,
+                top: ColorRgba::new(0.027, 0.035, 0.055, 0.56),
+                mid: ColorRgba::new(0.031, 0.039, 0.062, 0.24),
+                bottom: ColorRgba::new(0.0, 0.0, 0.0, 0.0),
+                opacity: 1.0,
+                stroke_only: false,
+            },
         )?;
     } else {
         // Expanded hub: diffused primary, secondary & subtle mid wash breathing with music
@@ -270,25 +276,29 @@ pub(super) fn paint_double_rim(
                 a.r * 0.5 + 0.5,
                 a.g * 0.5 + 0.5,
                 a.b * 0.5 + 0.5,
-                theme.border_top.a,
+                1.0,
             )
         })
-        .unwrap_or(theme.border_top);
+        .unwrap_or_else(|| theme.border_top.with_alpha(1.0));
     let edge_boost = if aura_override.is_some() {
         (aura_bass * 0.75 + aura_high * 0.25) * intensity * 0.38
     } else {
         0.0
     };
-    let top_col = base_top.with_alpha((base_top.a + hover * 0.06 + edge_boost).clamp(0.0, 0.58));
+    let rim_opacity = (theme.border_top.a + hover * 0.06 + edge_boost).clamp(0.0, 0.58);
+    let bottom_rel = (theme.border_bottom.a / rim_opacity.max(0.01)).clamp(0.0, 1.0);
     let inner = RectF::new(pill.x + 0.5, pill.y + 0.5, pill.w - 1.0, pill.h - 1.0);
     brushes.fill_linear_vertical(
         dc,
-        true,
-        inner,
-        (radius - 0.5).max(0.0),
-        top_col,
-        top_col.with_alpha(top_col.a * 0.42),
-        theme.border_bottom,
-        true,
+        LinearGradSpec {
+            slot: LinearSlot::Rim,
+            rect: inner,
+            radius: (radius - 0.5).max(0.0),
+            top: base_top,
+            mid: base_top.with_alpha(0.42),
+            bottom: theme.border_bottom.with_alpha(bottom_rel),
+            opacity: rim_opacity,
+            stroke_only: true,
+        },
     )
 }

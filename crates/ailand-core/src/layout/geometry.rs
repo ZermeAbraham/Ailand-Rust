@@ -1,6 +1,6 @@
 //! Pill dimensions, explicit `StageMode` bounds, and rounded-rect containment helpers.
 
-use crate::app_launch::{APP_LAUNCH_FULL_H, APP_LAUNCH_FULL_RADIUS, APP_LAUNCH_FULL_W};
+use crate::app_launch::{APP_LAUNCH_FULL_H, APP_LAUNCH_FULL_W};
 use crate::gaming::{GAMEBAR_H, GAMEBAR_RADIUS, GAMEBAR_W};
 use crate::state::IslandState;
 
@@ -125,7 +125,7 @@ pub const fn state_pill_size_with_media(state: IslandState, has_media: bool) -> 
         IslandState::QuickAsk => (QUICK_ASK_W, QUICK_ASK_H, QUICK_ASK_RADIUS),
         IslandState::GameBar => (GAMEBAR_W, GAMEBAR_H, GAMEBAR_RADIUS),
         IslandState::Toast => (TOAST_W, TOAST_H, TOAST_RADIUS),
-        IslandState::AppLaunch => (APP_LAUNCH_FULL_W, APP_LAUNCH_FULL_H, APP_LAUNCH_FULL_RADIUS),
+        IslandState::AppLaunch => (APP_LAUNCH_FULL_W, APP_LAUNCH_FULL_H, APP_LAUNCH_FULL_H * 0.5),
     }
 }
 
@@ -156,36 +156,6 @@ pub const fn stage_size_for_mode(mode: StageMode) -> (f32, f32) {
             GAMEBAR_W + OVERSHOOT_PAD * 2.0 + SHADOW_MARGIN * 2.0,
             GAMEBAR_H + OVERSHOOT_PAD * 2.0 + SHADOW_MARGIN * 2.0 + TOP_MARGIN,
         ),
-    }
-}
-
-pub const fn stage_size_dip(state: IslandState, settled: bool) -> (f32, f32) {
-    if matches!(state, IslandState::GameBar) {
-        return stage_size_for_mode(StageMode::GameBarStage);
-    }
-    if matches!(state, IslandState::QuickAsk) {
-        return stage_size_for_mode(StageMode::QuickAskStage);
-    }
-    if !settled
-        || matches!(
-            state,
-            IslandState::Expanded
-                | IslandState::Onboarding
-                | IslandState::Toast
-                | IslandState::AppLaunch
-        )
-    {
-        return stage_size_for_mode(StageMode::FullStage);
-    }
-    match state {
-        IslandState::Peek => stage_size_for_mode(StageMode::TightPeek),
-        IslandState::Compact => stage_size_for_mode(StageMode::TightCompact),
-        IslandState::Expanded
-        | IslandState::Onboarding
-        | IslandState::Toast
-        | IslandState::AppLaunch => stage_size_for_mode(StageMode::FullStage),
-        IslandState::QuickAsk => stage_size_for_mode(StageMode::QuickAskStage),
-        IslandState::GameBar => stage_size_for_mode(StageMode::GameBarStage),
     }
 }
 
@@ -282,35 +252,6 @@ pub fn compute_stage_bounds_for_mode(
     let x = raw_x.clamp(min_x, max_x);
     let y = screen.top;
     (x, y, phys_w.max(1), phys_h.max(1))
-}
-
-pub fn compute_stage_bounds(
-    state: IslandState,
-    settled: bool,
-    screen: ScreenRect,
-    dpi_scale: f32,
-    x_offset_dip: f32,
-) -> (i32, i32, i32, i32) {
-    let mode = if state == IslandState::GameBar {
-        StageMode::GameBarStage
-    } else if state == IslandState::QuickAsk {
-        StageMode::QuickAskStage
-    } else if !settled
-        || matches!(
-            state,
-            IslandState::Expanded
-                | IslandState::Onboarding
-                | IslandState::Toast
-                | IslandState::AppLaunch
-        )
-    {
-        StageMode::FullStage
-    } else if state == IslandState::Peek {
-        StageMode::TightPeek
-    } else {
-        StageMode::TightCompact
-    };
-    compute_stage_bounds_for_mode(mode, screen, dpi_scale, x_offset_dip)
 }
 
 pub fn rounded_rect_contains(rect: RectF, radius: f32, px: f32, py: f32) -> bool {

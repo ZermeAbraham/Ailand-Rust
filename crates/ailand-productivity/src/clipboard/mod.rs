@@ -7,7 +7,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use ailand_core::{sha256_hex, ClipboardFilter, ClipboardItem, ClipboardItemKind};
+use ailand_core::{sha256_hex, ClipboardFilter, ClipboardItem, ClipboardItemKind, Sha256Hasher};
 use ailand_storage::{unix_now_sec, Storage};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
@@ -184,8 +184,13 @@ impl ClipboardService {
                 let _com = ComGuard::init_mta();
                 let (w, h, bgra) = decode_dib_to_bgra(&raw_dib)?;
                 let (dw, dh, scaled) = maybe_downscale_bgra(w, h, bgra, MAX_IMAGE_DIM);
-                let raw_hex = sha256_hex(&scaled);
-                let digest = sha256_hex(format!("{dw}x{dh}:{raw_hex}").as_bytes());
+                let mut hasher = Sha256Hasher::new();
+                hasher.update(&dw.to_le_bytes());
+                hasher.update(b"x");
+                hasher.update(&dh.to_le_bytes());
+                hasher.update(b":");
+                hasher.update(&scaled);
+                let digest = hasher.finalize_hex();
                 if ignore_hash == Some(digest.as_str()) {
                     return None;
                 }

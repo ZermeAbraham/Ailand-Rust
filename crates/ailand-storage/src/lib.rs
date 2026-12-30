@@ -325,13 +325,74 @@ mod tests {
             let storage = Storage::open_path(db_path.clone()).expect("init");
             storage.set_setting("hello", "world");
         }
-        std::fs::copy(&db_path, dir.join("cache.db.bak.v1")).unwrap();
+        std::fs::copy(&db_path, dir.join(format!("cache.db.bak.v{CURRENT_SCHEMA_VERSION}"))).unwrap();
         std::fs::write(&db_path, b"not a sqlite database at all!").unwrap();
 
         let recovered = Storage::open_path(db_path.clone()).expect("recover");
         assert_eq!(recovered.get_setting("hello").as_deref(), Some("world"));
-        assert!(!dir.join("cache.db.bak.v1-wal").exists());
+        assert!(!dir.join(format!("cache.db.bak.v{CURRENT_SCHEMA_VERSION}-wal")).exists());
         drop(recovered);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sqlite_busy_returns_none_without_corrupt_rename() {
+        let dir = temp_dir("busy");
+        let db_path = dir.join("cache.db");
+        {
+            let storage = Storage::open_path(db_path.clone()).expect("init");
+            storage.set_setting("keep", "safe");
+        }
+        let locker = WinSqlite::open_with_busy_timeout(&db_path, 50).expect("locker");
+        // Switch test DB to DELETE journal mode so BEGIN EXCLUSIVE blocks PRAGMA quick_check with SQLITE_BUSY.
+        assert!(locker.exec_sql("PRAGMA journal_mode=DELETE;"));
+        assert!(locker.exec_sql("BEGIN EXCLUSIVE;"));
+        let res = migrations::open_and_migrate_with_timeout(&db_path, 50);
+        assert!(res.is_none(), "expected None under SQLITE_BUSY lock");
+        assert!(db_path.exists(), "DB must not be moved aside on transient busy lock");
+        let corrupt_files = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .any(|e| e.file_name().to_string_lossy().contains(".corrupt."));
+        assert!(!corrupt_files, "must never rename locked DB to .corrupt.*");
+        assert!(locker.exec_sql("ROLLBACK;"));
+        drop(locker);
+
+        let reopened = Storage::open_path(db_path).expect("reopen after lock release");
+        assert_eq!(reopened.get_setting("keep").as_deref(), Some("safe"));
+        assert_eq!(reopened.schema_version(), CURRENT_SCHEMA_VERSION);
+        drop(reopened);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migration_v1_to_v2_adds_composite_clipboard_index() {
+        let dir = temp_dir("mig_v2");
+        let db_path = dir.join("cache.db");
+        {
+            let raw = WinSqlite::open(&db_path).expect("open");
+            assert!(raw.exec_sql(
+                "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL, note TEXT NOT NULL DEFAULT ''); \
+                 CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL); \
+                 CREATE TABLE lyrics_cache (track_key TEXT PRIMARY KEY, synced_lrc TEXT NOT NULL, updated_at INTEGER NOT NULL DEFAULT 0); \
+                 CREATE TABLE clipboard_items (id INTEGER PRIMARY KEY AUTOINCREMENT, item_type TEXT NOT NULL, content_text TEXT NOT NULL DEFAULT '', image_path TEXT NOT NULL DEFAULT '', content_hash TEXT NOT NULL, width INTEGER NOT NULL DEFAULT 0, height INTEGER NOT NULL DEFAULT 0, pinned INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL); \
+                 CREATE TABLE weather_cache (cache_key TEXT PRIMARY KEY, payload_json TEXT NOT NULL, updated_at INTEGER NOT NULL); \
+                 INSERT INTO clipboard_items (item_type, content_text, content_hash, created_at) VALUES ('text', 'hola', 'abc', 100); \
+                 PRAGMA user_version = 1;"
+            ));
+        }
+        let storage = Storage::open_path(db_path).expect("upgrade v1->v2");
+        assert_eq!(storage.schema_version(), 2);
+        assert_eq!(storage.list_clipboard_items(ClipboardFilter::Text).len(), 1);
+        assert!(dir.join("cache.db.bak.v1").exists());
+        let has_idx = {
+            let conn = storage.conn.lock().unwrap();
+            conn.query_i64(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_clip_type_order';",
+            )
+        };
+        assert_eq!(has_idx, Some(1));
+        drop(storage);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -60,7 +60,7 @@ impl AppState {
         if in_header || matches!(self.model.active_tab, HubTab::Home | HubTab::Weather) {
             if self.last_wheel.elapsed().as_millis() >= WHEEL_TAB_DEBOUNCE_MS {
                 self.last_wheel = Instant::now();
-                let tabs = visible_hub_tabs(&self.model.effective_settings());
+                let tabs = visible_hub_tabs(self.model.effective_modules());
                 if tabs.len() > 1 {
                     let cur_i = tabs
                         .iter()

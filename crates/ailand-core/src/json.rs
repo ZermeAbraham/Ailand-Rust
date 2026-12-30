@@ -351,6 +351,24 @@ mod tests {
     }
 
     #[test]
+    fn escapes_nested_structures_and_invalid_numbers() {
+        let raw = r#"{"msg":"a\"b\\c\nd\te\u0041","arr":[1,-2.5,1e2,{"ok":true,"n":null}]}"#;
+        let v = parse_json(raw).expect("parse nested");
+        let msg = v.get("msg").and_then(JsonValue::as_str).unwrap();
+        assert_eq!(msg, "a\"b\\c\nd\teA");
+        let escaped = json_escape(msg);
+        let round = parse_json(&format!("\"{escaped}\"")).expect("round-trip");
+        assert_eq!(round.as_str(), Some(msg));
+
+        assert_eq!(v.get("arr").and_then(JsonValue::as_array).map(|a| a.len()), Some(4));
+        assert_eq!(parse_json("01"), None);
+        assert_eq!(parse_json("1."), None);
+        assert_eq!(parse_json("1e+"), None);
+        assert_eq!(parse_json(r#""bad\xescape""#), None);
+        assert_eq!(parse_json("{\"a\":1,}"), None);
+    }
+
+    #[test]
     fn rejects_excessive_nesting_depth() {
         let deep = "[".repeat(MAX_DEPTH + 2) + &"]".repeat(MAX_DEPTH + 2);
         assert_eq!(parse_json(&deep), None);

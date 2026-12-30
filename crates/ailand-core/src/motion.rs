@@ -233,4 +233,50 @@ mod tests {
         assert_eq!(s.value, 10.0);
         assert_eq!(s.velocity, 0.0);
     }
+
+    #[test]
+    fn spring_clamps_huge_dt_and_wakes_on_new_target() {
+        let mut s = Spring1D::new(0.0);
+        s.set_target(100.0);
+        s.step(10.0, SPRING_EXPAND); // must clamp to MAX_DT_SEC instead of exploding
+        assert!(s.value.is_finite() && s.value > 0.0 && s.value < 150.0);
+        assert!(s.velocity.is_finite());
+
+        s.snap(50.0);
+        assert!(s.is_settled(0.01, 0.01));
+        s.set_target(120.0);
+        assert!(!s.is_settled(0.1, 0.1));
+        for _ in 0..240 {
+            s.step(1.0 / 60.0, SPRING_COLLAPSE);
+        }
+        assert!(s.settle_if_close(0.2, 0.5));
+        assert_eq!(s.value, 120.0);
+        assert_eq!(s.velocity, 0.0);
+    }
+
+    #[test]
+    fn spring_rect_converges_and_rebases_cleanly() {
+        let start = PillGeometry { rect: RectF::new(100.0, 20.0, 150.0, 34.0), radius: 17.0 };
+        let goal = PillGeometry { rect: RectF::new(50.0, 24.0, 524.0, 198.0), radius: 24.0 };
+        let mut sr = SpringRect::from_geometry(start);
+        assert!(sr.is_settled());
+        sr.set_target(goal);
+        assert!(!sr.is_settled());
+        for _ in 0..300 {
+            if !sr.step(1.0 / 60.0, SPRING_EXPAND) {
+                break;
+            }
+        }
+        assert!(sr.is_settled());
+        let cur = sr.current();
+        assert!((cur.rect.w - 524.0).abs() < 0.25);
+        assert!((cur.rect.h - 198.0).abs() < 0.25);
+        assert!((cur.radius - 24.0).abs() < 0.25);
+
+        sr.snap(start);
+        let before = sr.cx.value;
+        sr.rebase_center_x(300.0, 500.0);
+        assert!((sr.cx.value - (before + 100.0)).abs() < 0.01);
+        assert!((sr.cx.target - (before + 100.0)).abs() < 0.01);
+    }
 }

@@ -22,8 +22,7 @@ pub mod theme;
 pub use app_launch::{
     classify_app_launch, compute_app_launch_frame, AppLaunchData, AppLaunchFrame, AppLaunchKind,
     AppLaunchSpec, AppLaunchStage, APP_LAUNCH_BADGE_SIZE, APP_LAUNCH_FULL_H,
-    APP_LAUNCH_FULL_RADIUS, APP_LAUNCH_FULL_W, APP_LAUNCH_PULSE_H, APP_LAUNCH_PULSE_RADIUS,
-    APP_LAUNCH_PULSE_W,
+    APP_LAUNCH_FULL_W, APP_LAUNCH_PULSE_H, APP_LAUNCH_PULSE_W,
 };
 pub use converter::{evaluate_quick_query, QuickCalcResult};
 pub use discord::{
@@ -48,11 +47,10 @@ pub use hotkeys::{
 };
 pub use json::{json_escape, parse_json, JsonValue};
 pub use layout::{
-    compute_compact_media_width, compute_stage_bounds, compute_stage_bounds_for_mode,
+    compute_compact_media_width, compute_stage_bounds_for_mode,
     compute_target_pill, compute_target_pill_in_mode, compute_target_pill_with_compact_w,
-    hit_test_expanded, hit_test_expanded_hub, hit_test_expanded_hub_ex,
-    hit_test_expanded_hub_full, hit_test_expanded_hub_with_settings, hover_pop_delta,
-    rounded_rect_contains, stage_size_dip, stage_size_for_mode, visible_hub_tabs, ClipboardLayout, ClipboardRowRects, ExpandedAction, ExpandedButtons,
+    hit_test_expanded_hub_full, hover_pop_delta,
+    rounded_rect_contains, stage_size_for_mode, visible_hub_tabs, ClipboardLayout, ClipboardRowRects, ExpandedAction, ExpandedButtons,
     ExpandedHeaderLayout, HubTab, PillGeometry, RectF, ScreenRect, ShelfLayout, ShelfTileRects,
     StageMode, WeatherLayout, COMPACT_H, COMPACT_MEDIA_H, COMPACT_MEDIA_MAX_W, COMPACT_MEDIA_MIN_W,
     COMPACT_MEDIA_RADIUS, COMPACT_MEDIA_W, COMPACT_RADIUS, COMPACT_W, EXPANDED_H, EXPANDED_RADIUS,
@@ -80,7 +78,7 @@ pub use screenshot::{
     bake_commands_into_pbgra, ShotCmd, ShotEditorModel, ShotTool, SHOT_COLORS, SHOT_MAX_UNDO,
     SHOT_STROKES,
 };
-pub use settings::{AppSettings, SettingsSection};
+pub use settings::{AppSettings, ModuleFlags, SettingsSection};
 pub use smooth::{
     extract_wpn_toast_texts, normalize_game_key, parse_guard_state_json, parse_smooth_config_toml,
     GuardEventKind, GuardStatePayload, SmoothConfigSnapshot,

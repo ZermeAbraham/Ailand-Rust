@@ -6,11 +6,9 @@ use super::{AppLaunchKind, AppLaunchStage};
 
 pub const APP_LAUNCH_FULL_W: f32 = 310.0;
 pub const APP_LAUNCH_FULL_H: f32 = 52.0;
-pub const APP_LAUNCH_FULL_RADIUS: f32 = 26.0;
 pub const APP_LAUNCH_BADGE_SIZE: f32 = 52.0;
 pub const APP_LAUNCH_PULSE_W: f32 = 248.0;
 pub const APP_LAUNCH_PULSE_H: f32 = 44.0;
-pub const APP_LAUNCH_PULSE_RADIUS: f32 = 22.0;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AppLaunchFrame {

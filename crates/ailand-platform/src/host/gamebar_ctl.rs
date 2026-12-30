@@ -105,12 +105,16 @@ impl AppState {
         }
         self.sync_discord_tab_visibility();
         self.sync_media_timer();
+        self.sync_gp_combo_timer();
         self.set_gamebar_input_timer(true);
         self.haptic(HapticPattern::Open);
     }
 
     pub(super) fn on_exiting_gamebar(&mut self) {
         self.set_gamebar_input_timer(false);
+        if let Some(ref svc) = self.discord_service {
+            svc.send(ailand_gaming::DiscordCmd::SetTabVisible(false));
+        }
         self.gamebar_was_active = false;
         self.gamebar_ignore_deactivate_until = None;
         self.model.release_gamebar_resources();
@@ -128,7 +132,8 @@ impl AppState {
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
             );
         }
-        self.trim_idle_resources();
+        self.sync_gp_combo_timer();
+        self.arm_idle_trim();
     }
 
     pub(super) fn close_gamebar(&mut self) {

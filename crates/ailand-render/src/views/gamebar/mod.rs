@@ -6,15 +6,13 @@ mod cards;
 
 use ailand_core::{ColorRgba, DiscordModel, GameBarHover, GameBarModel, GameBarTab, RectF, ThemeSpec};
 use windows::core::Result;
-use windows::Win32::Graphics::Direct2D::{
-    ID2D1Bitmap1, ID2D1DeviceContext, ID2D1SolidColorBrush, D2D1_ELLIPSE,
-};
+use windows::Win32::Graphics::Direct2D::{ID2D1DeviceContext, ID2D1SolidColorBrush, D2D1_ELLIPSE};
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_TRAILING,
 };
 use windows_numerics::Vector2;
 
-use crate::d2d::{BrushCache, TextFormats};
+use crate::d2d::{BrushCache, CachedBitmap, TextFormats};
 use crate::draw::{draw_text, rounded_rect, set_color, to_d2d_rect};
 
 pub(super) const CAROUSEL_INNER_PAD: f32 = 22.0;
@@ -169,11 +167,12 @@ pub(super) fn paint_gamebar(
     pill_radius: f32,
     model: &GameBarModel,
     discord: &DiscordModel,
-    discord_target_label: &str,
+    discord_target_guild: &str,
+    discord_target_channel: &str,
     theme: ThemeSpec,
     translucent: bool,
     alpha: f32,
-    cover_cache: &[(u64, ID2D1Bitmap1)],
+    cover_cache: &[CachedBitmap],
 ) -> Result<()> {
     let accent = if model.active_tab == GameBarTab::Games {
         model
@@ -275,8 +274,8 @@ pub(super) fn paint_gamebar(
                 _ => None,
             };
             super::discord::paint_gamebar_discord(
-                dc, brush, scratch, f, pill, discord, discord_target_label, model.discord_focus,
-                hover_idx, alpha, prim, sec,
+                dc, brush, scratch, text_buf, f, pill, discord, discord_target_guild,
+                discord_target_channel, model.discord_focus, hover_idx, alpha, prim, sec,
             )?;
         }
     }

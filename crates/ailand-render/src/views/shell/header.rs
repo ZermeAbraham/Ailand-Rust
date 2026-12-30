@@ -1,6 +1,6 @@
 //! Borderless expanded hub header with dynamic text tabs and icon buttons.
 
-use ailand_core::{ColorRgba, ExpandedAction, ExpandedHeaderLayout, IslandModel, RectF};
+use ailand_core::{ColorRgba, ExpandedAction, ExpandedHeaderLayout, HubTab, IslandModel, RectF};
 use windows::core::Result;
 use windows::Win32::Graphics::Direct2D::{ID2D1DeviceContext, ID2D1SolidColorBrush, D2D1_ELLIPSE};
 use windows::Win32::Graphics::DirectWrite::{IDWriteFactory, DWRITE_TEXT_ALIGNMENT_LEADING};
@@ -9,12 +9,23 @@ use windows_numerics::Vector2;
 use crate::d2d::{measure_one_line, TextFormats};
 use crate::draw::{draw_text, rounded_rect, set_color};
 
+fn tab_cache_idx(tab: HubTab) -> usize {
+    match tab {
+        HubTab::Home => 0,
+        HubTab::Clipboard => 1,
+        HubTab::Shelf => 2,
+        HubTab::Weather => 3,
+        HubTab::Discord => 4,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(in crate::views) fn paint_expanded_header(
     dc: &ID2D1DeviceContext,
     dwrite: &IDWriteFactory,
     brush: &ID2D1SolidColorBrush,
     scratch: &mut Vec<u16>,
+    tab_widths: &mut [Option<f32>; 5],
     formats: &TextFormats,
     pill: RectF,
     model: &IslandModel,
@@ -23,8 +34,8 @@ pub(in crate::views) fn paint_expanded_header(
     prim_col: ColorRgba,
     sec_col: ColorRgba,
 ) -> Result<()> {
-    let eff_settings = model.effective_settings();
-    let header = ExpandedHeaderLayout::for_pill_with_settings(pill, &eff_settings);
+    let modules = model.effective_modules();
+    let header = ExpandedHeaderLayout::for_pill_with_modules(pill, modules);
     for &(tab, rect) in header.active_tabs() {
         let active = model.active_tab == tab;
         let hovered = model.hovered_action == Some(ExpandedAction::SelectTab(tab));
@@ -40,7 +51,15 @@ pub(in crate::views) fn paint_expanded_header(
             DWRITE_TEXT_ALIGNMENT_LEADING,
         )?;
         if active {
-            let text_w = measure_one_line(dwrite, scratch, tab.label(), &formats.label.leading);
+            let idx = tab_cache_idx(tab);
+            let text_w = match tab_widths[idx] {
+                Some(w) => w,
+                None => {
+                    let w = measure_one_line(dwrite, scratch, tab.label(), &formats.label.leading);
+                    tab_widths[idx] = Some(w);
+                    w
+                }
+            };
             let dot_x = rect.x + (text_w * 0.5).min(rect.w * 0.5);
             unsafe {
                 dc.FillEllipse(

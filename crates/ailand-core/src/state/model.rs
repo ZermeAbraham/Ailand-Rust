@@ -247,16 +247,13 @@ impl IslandModel {
         self.settings.mod_notifications && !self.smooth_lite_active
     }
 
-    /// Returns a copy of settings with only Smooth-Lite shadowed modules masked off
-    /// (preserves `mod_shelf`, `mod_gaming`, `mod_discord`, and `mod_otp` untouched).
-    pub fn effective_settings(&self) -> AppSettings {
-        let mut s = self.settings.clone();
+    pub fn effective_modules(&self) -> crate::settings::ModuleFlags {
+        let mut m = crate::settings::ModuleFlags::from_settings(&self.settings);
         if self.smooth_lite_active {
-            s.mod_clipboard = false;
-            s.mod_weather = false;
-            s.mod_notifications = false;
+            m.clipboard = false;
+            m.weather = false;
         }
-        s
+        m
     }
 
     pub fn effective_accent(&self) -> ColorRgba {
@@ -289,26 +286,20 @@ impl IslandModel {
         (base + self.lyric_offset_ms as i64).max(0) as u64
     }
 
-    /// Returns `(prev_line, current_line, next_line)` for the inline expanded lyrics view.
-    pub fn surrounding_lyric_lines(&self) -> (Option<String>, Option<String>, Option<String>) {
+    /// Returns `(prev_line, current_line, next_line)` without heap allocations.
+    pub fn surrounding_lyric_lines(&self) -> (Option<&str>, Option<&str>, Option<&str>) {
         if self.media.lyrics.is_empty() {
             return (None, None, None);
         }
         let pos = self.lyric_position_ms();
-        let mut idx: Option<usize> = None;
-        for (i, line) in self.media.lyrics.iter().enumerate() {
-            if line.time_ms <= pos {
-                idx = Some(i);
-            } else {
-                break;
-            }
+        let next_idx = self.media.lyrics.partition_point(|l| l.time_ms <= pos);
+        if next_idx == 0 {
+            return (None, None, self.media.lyrics.first().map(|l| l.text.as_str()));
         }
-        let Some(cur) = idx else {
-            return (None, None, self.media.lyrics.first().map(|l| l.text.clone()));
-        };
-        let prev = cur.checked_sub(1).and_then(|i| self.media.lyrics.get(i)).map(|l| l.text.clone());
-        let curr = self.media.lyrics.get(cur).map(|l| l.text.clone());
-        let next = self.media.lyrics.get(cur + 1).map(|l| l.text.clone());
+        let cur = next_idx - 1;
+        let prev = cur.checked_sub(1).and_then(|i| self.media.lyrics.get(i)).map(|l| l.text.as_str());
+        let curr = self.media.lyrics.get(cur).map(|l| l.text.as_str());
+        let next = self.media.lyrics.get(cur + 1).map(|l| l.text.as_str());
         (prev, curr, next)
     }
 
@@ -348,13 +339,14 @@ impl IslandModel {
         } else {
             (0.0, 0.0, 0.0)
         };
-        let smooth = |cur: &mut f32, raw: f32, atk: f32, dec: f32| {
-            let alpha = if raw > *cur { atk } else { dec };
+        let smooth = |cur: &mut f32, raw: f32, tau_atk: f32, tau_dec: f32| {
+            let tau = if raw > *cur { tau_atk } else { tau_dec };
+            let alpha = 1.0 - (-dt / tau).exp();
             *cur += (raw - *cur) * alpha;
         };
-        smooth(&mut self.aura_bass, raw_b, 0.56, 0.14);
-        smooth(&mut self.aura_mid, raw_m, 0.40, 0.11);
-        smooth(&mut self.aura_high, raw_h, 0.34, 0.13);
+        smooth(&mut self.aura_bass, raw_b, 0.040, 0.22);
+        smooth(&mut self.aura_mid, raw_m, 0.065, 0.28);
+        smooth(&mut self.aura_high, raw_h, 0.080, 0.24);
         if self.media.has_media && self.media.is_playing {
             self.aura_phase = (self.aura_phase
                 + dt * (0.42 + self.aura_bass * 1.15 + self.aura_mid * 0.65))

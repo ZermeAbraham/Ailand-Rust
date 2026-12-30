@@ -12,7 +12,7 @@ use crate::motion::{
 };
 use crate::theme::{ColorRgba, ThemeId};
 
-use super::{IslandModel, IslandState, ToastData, ToastKind};
+use super::{FerroPhase, IslandModel, IslandState, ToastData, ToastKind, SPRING_FERRO};
 
 impl IslandModel {
     /// Returns the rendered pill geometry with elastic hover pop-up, OLED burn-in shift,
@@ -77,7 +77,10 @@ impl IslandModel {
                 _ => StageMode::FullStage,
             };
         }
-        if !self.pill_spring.is_settled() {
+        if !self.pill_spring.is_settled()
+            || (self.state == IslandState::Peek
+                && matches!(self.ferro.phase, FerroPhase::Retracting))
+        {
             if self.pill_spring.w.value > QUICK_ASK_W + 40.0
                 || self.pill_spring.h.value > QUICK_ASK_H + 30.0
             {
@@ -116,6 +119,7 @@ impl IslandModel {
         self.pill_spring.is_settled()
             && self.hover_spring.is_settled(0.004, 0.02)
             && self.hover_pop_spring.is_settled(0.004, 0.02)
+            && self.ferro.is_settled()
             && self.lyric_fade >= 0.999
             && !matches!(self.state, IslandState::Toast | IslandState::AppLaunch)
             && self.drop_burst_progress <= 0.0
@@ -193,21 +197,36 @@ impl IslandModel {
         );
         self.pill_spring.snap(target);
         self.hover_pop_spring.snap(0.0);
+        if next == IslandState::Peek {
+            self.ferro.snap_idle();
+        } else {
+            self.ferro.snap_floating();
+        }
     }
 
     pub fn transition_to(&mut self, next: IslandState) {
+        let prev = self.state;
         if next != IslandState::Toast {
             self.toast = None;
         }
         if next != IslandState::AppLaunch {
             self.app_launch = None;
         }
-        let params = match next {
-            IslandState::Expanded | IslandState::Onboarding | IslandState::QuickAsk => SPRING_EXPAND,
-            IslandState::GameBar => SPRING_GAMEBAR,
-            IslandState::Peek => SPRING_PEEK,
-            IslandState::Toast | IslandState::AppLaunch => SPRING_TOAST,
-            IslandState::Compact => SPRING_COLLAPSE,
+        let params = if prev == IslandState::Peek && next == IslandState::Compact {
+            self.ferro.begin_drop();
+            SPRING_FERRO
+        } else if next == IslandState::Peek {
+            self.ferro.begin_retract();
+            SPRING_FERRO
+        } else {
+            self.ferro.snap_floating();
+            match next {
+                IslandState::Expanded | IslandState::Onboarding | IslandState::QuickAsk => SPRING_EXPAND,
+                IslandState::GameBar => SPRING_GAMEBAR,
+                IslandState::Peek => SPRING_PEEK,
+                IslandState::Toast | IslandState::AppLaunch => SPRING_TOAST,
+                IslandState::Compact => SPRING_COLLAPSE,
+            }
         };
         self.active_spring = params;
         self.state = next;
@@ -425,6 +444,16 @@ impl IslandModel {
             false
         };
 
-        pill_active || hover_active || pop_active || gamebar_active || toast_active || burst_active || lyric_fade_active
+        let pill_y = self.pill_spring.current().rect.y;
+        let ferro_active = self.ferro.step(
+            clamped_dt,
+            pill_y,
+            (TOP_PAD_NORMAL * 0.72).max(10.0),
+            self.media.has_media && self.media.is_playing,
+            self.media.aura_palette,
+            self.effective_accent(),
+        );
+
+        pill_active || hover_active || pop_active || gamebar_active || toast_active || burst_active || lyric_fade_active || ferro_active
     }
 }

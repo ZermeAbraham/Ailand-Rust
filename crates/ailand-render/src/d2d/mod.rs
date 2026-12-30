@@ -7,7 +7,7 @@ mod formats;
 mod geometries;
 mod recovery;
 
-pub(crate) use brushes::{BrushCache, LinearGradSpec, LinearSlot};
+pub(crate) use brushes::{BrushCache, FilamentBrushSpec, LinearGradSpec, LinearSlot};
 use brushes::create_bitmap_brush;
 pub(crate) use formats::{measure_one_line, AlignedFormat, TextFormats};
 pub(crate) use geometries::VectorAssets;

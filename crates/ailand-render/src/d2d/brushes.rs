@@ -45,9 +45,23 @@ pub(crate) enum LinearSlot {
 }
 
 type LinearKey = (u32, u32, u32);
+type FilamentKey = (u32, u32, u32, i32);
+
+#[derive(Clone, Copy)]
+pub(crate) struct FilamentBrushSpec {
+    pub x0: f32,
+    pub x1: f32,
+    pub y: f32,
+    pub c1: ColorRgba,
+    pub core: ColorRgba,
+    pub c2: ColorRgba,
+    pub shift_pct: f32,
+    pub opacity: f32,
+}
 
 pub(crate) struct BrushCache {
     linears: [Option<(LinearKey, ID2D1LinearGradientBrush)>; 3],
+    filament: Option<(FilamentKey, ID2D1LinearGradientBrush)>,
     radials: Vec<(u32, ID2D1RadialGradientBrush)>,
 }
 
@@ -55,6 +69,7 @@ impl BrushCache {
     pub fn new() -> Self {
         Self {
             linears: [None, None, None],
+            filament: None,
             radials: Vec::with_capacity(MAX_RADIAL_SLOTS),
         }
     }
@@ -62,7 +77,55 @@ impl BrushCache {
     #[allow(dead_code)]
     pub fn clear(&mut self) {
         self.linears = [None, None, None];
+        self.filament = None;
         self.radials.clear();
+    }
+
+    /// Cached 5-stop horizontal aurora gradient for the OLED filament & ferrofluid neck rims.
+    pub fn get_or_create_filament_brush(
+        &mut self,
+        dc: &ID2D1DeviceContext,
+        spec: FilamentBrushSpec,
+    ) -> Result<&ID2D1LinearGradientBrush> {
+        let shift_i = (spec.shift_pct * 2.0).round() as i32;
+        let key = (
+            quantize_rgba(spec.c1.with_alpha(1.0)),
+            quantize_rgba(spec.core.with_alpha(1.0)),
+            quantize_rgba(spec.c2.with_alpha(1.0)),
+            shift_i,
+        );
+        let needs_create = !matches!(&self.filament, Some((k, _)) if *k == key);
+        if needs_create {
+            let s = shift_i as f32 * 0.005;
+            let p1 = (0.22 + s * 0.45).clamp(0.05, 0.42);
+            let p2 = (0.50 + s * 0.85).clamp(p1 + 0.06, 0.72);
+            let p3 = (0.78 + s * 0.45).clamp(p2 + 0.06, 0.95);
+            let stops = [
+                D2D1_GRADIENT_STOP { position: 0.0, color: to_d2d_color(spec.c1.with_alpha(0.0)) },
+                D2D1_GRADIENT_STOP { position: p1, color: to_d2d_color(spec.c1.with_alpha(0.85)) },
+                D2D1_GRADIENT_STOP { position: p2, color: to_d2d_color(spec.core.with_alpha(1.0)) },
+                D2D1_GRADIENT_STOP { position: p3, color: to_d2d_color(spec.c2.with_alpha(0.85)) },
+                D2D1_GRADIENT_STOP { position: 1.0, color: to_d2d_color(spec.c2.with_alpha(0.0)) },
+            ];
+            let coll = unsafe {
+                ID2D1RenderTarget::CreateGradientStopCollection(
+                    dc, &stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP,
+                )?
+            };
+            let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                startPoint: Vector2 { X: spec.x0, Y: spec.y },
+                endPoint: Vector2 { X: spec.x1, Y: spec.y },
+            };
+            let brush = unsafe { dc.CreateLinearGradientBrush(&props, None, &coll)? };
+            self.filament = Some((key, brush));
+        }
+        let (_, brush) = self.filament.as_ref().unwrap();
+        unsafe {
+            brush.SetStartPoint(Vector2 { X: spec.x0, Y: spec.y });
+            brush.SetEndPoint(Vector2 { X: spec.x1, Y: spec.y });
+            brush.SetOpacity(spec.opacity.clamp(0.0, 1.0));
+        }
+        Ok(brush)
     }
 
     pub fn fill_linear_vertical(

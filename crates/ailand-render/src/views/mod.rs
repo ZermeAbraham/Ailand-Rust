@@ -66,6 +66,17 @@ pub fn paint_frame(d2d: &mut D2dContext, model: &IslandModel) -> Result<()> {
     }
 
     let is_peek_visual = model.state == IslandState::Peek && pill.h <= 18.0;
+    if model.state == IslandState::Peek || model.ferro.has_visual_effect() {
+        peek::paint_oled_filament_and_ferrofluid(
+            &d2d.dc,
+            &d2d.shared.d2d_factory,
+            &d2d.solid_brush,
+            &mut d2d.brushes,
+            &d2d.shared.vectors.round_stroke,
+            pill,
+            model,
+        );
+    }
     if !is_peek_visual {
         shell::paint_shell_chrome(
             &d2d.dc,
@@ -83,10 +94,7 @@ pub fn paint_frame(d2d: &mut D2dContext, model: &IslandModel) -> Result<()> {
     }
 
     match model.state {
-        IslandState::Peek => {
-            let peek_alpha = ((22.0 - pill.h) / 10.0).clamp(0.0, 1.0);
-            peek::paint_peek(&d2d.dc, &d2d.solid_brush, &mut d2d.brushes, pill, r, model, accent_col, hover, peek_alpha);
-        }
+        IslandState::Peek => {}
         IslandState::Compact => {
             let alpha = ((72.0 - pill.h) / 24.0).clamp(0.0, 1.0);
             if alpha > 0.04 && pill.w >= 110.0 && pill.h >= 24.0 {

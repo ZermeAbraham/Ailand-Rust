@@ -83,5 +83,8 @@ pub use smooth::{
     extract_wpn_toast_texts, normalize_game_key, parse_guard_state_json, parse_smooth_config_toml,
     GuardEventKind, GuardStatePayload, SmoothConfigSnapshot,
 };
-pub use state::{IslandModel, IslandState, QuickAskHit, QuickAskModel, ToastData, ToastKind};
+pub use state::{
+    AilandReactiveConfig, FerroPhase, FerrofluidState, IslandModel, IslandState, QuickAskHit,
+    QuickAskModel, ToastData, ToastKind, AILAND_REACTIVE_CONFIG, SPRING_FERRO,
+};
 pub use theme::{theme_spec, ColorRgba, ThemeId, ThemeSpec};

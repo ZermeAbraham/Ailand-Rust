@@ -216,12 +216,13 @@ impl RenderEngine {
     pub fn render(&mut self, model: &IslandModel, vsync: bool) -> Result<()> {
         let effective_theme_id = model.effective_theme_id();
         let spec = theme_spec(effective_theme_id);
+        let pill = model.current_pill();
+        let hide_blur_for_filament = model.state == ailand_core::IslandState::Peek && pill.rect.h <= 12.0;
         self.host.set_backdrop_theme(
-            effective_theme_id.uses_backdrop_blur(),
+            effective_theme_id.uses_backdrop_blur() && !hide_blur_for_filament,
             spec.blur_sigma,
             spec.blur_saturation,
         )?;
-        let pill = model.current_pill();
         self.host.update_clip(pill.rect, pill.radius, self.dpi_scale)?;
         views::paint_frame(&mut self.d2d, model)?;
         self.d2d.present(vsync)

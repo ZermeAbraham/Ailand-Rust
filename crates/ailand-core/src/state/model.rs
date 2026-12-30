@@ -83,6 +83,7 @@ pub struct IslandModel {
     pub smart_peek_active: bool,
     pub manual_peek: bool,
     pub peek_hover_wake: bool,
+    pub ferro: super::FerrofluidState,
     pub(super) active_spring: SpringParams,
 }
 
@@ -164,6 +165,7 @@ impl IslandModel {
             smart_peek_active: false,
             manual_peek: false,
             peek_hover_wake: false,
+            ferro: super::FerrofluidState::new_floating(),
             active_spring: SPRING_COLLAPSE,
         }
     }

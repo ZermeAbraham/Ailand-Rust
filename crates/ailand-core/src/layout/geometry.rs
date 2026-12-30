@@ -24,11 +24,11 @@ pub const EXPANDED_W: f32 = 524.0;
 pub const EXPANDED_H: f32 = 198.0;
 pub const EXPANDED_RADIUS: f32 = 24.0;
 
-pub const PEEK_W: f32 = 96.0;
-pub const PEEK_MEDIA_W: f32 = 132.0;
-pub const PEEK_H: f32 = 7.0;
-pub const PEEK_MEDIA_H: f32 = 8.0;
-pub const PEEK_RADIUS: f32 = 3.5;
+pub const PEEK_W: f32 = 108.0;
+pub const PEEK_MEDIA_W: f32 = 124.0;
+pub const PEEK_H: f32 = 6.0;
+pub const PEEK_MEDIA_H: f32 = 6.0;
+pub const PEEK_RADIUS: f32 = 3.0;
 
 pub const TOAST_W: f32 = 396.0;
 pub const TOAST_H: f32 = 52.0;
@@ -135,7 +135,7 @@ pub const fn state_pill_size(state: IslandState) -> (f32, f32, f32) {
 
 pub const fn stage_size_for_mode(mode: StageMode) -> (f32, f32) {
     match mode {
-        StageMode::TightPeek => (PEEK_MEDIA_W + 44.0, 26.0),
+        StageMode::TightPeek => (220.0, 44.0),
         StageMode::TightCompact => (
             COMPACT_W + 76.0 + HOVER_POP_W + SHADOW_MARGIN * 2.0,
             COMPACT_H + HOVER_POP_H + SHADOW_MARGIN * 2.0 + TOP_MARGIN,
@@ -194,7 +194,7 @@ pub fn compute_target_pill_with_compact_w(
         let r = ph * 0.5;
         let x = ((stage_w - pw) * 0.5).max(0.0);
         return PillGeometry {
-            rect: RectF::new(x, 2.0, pw, ph),
+            rect: RectF::new(x, 0.0, pw, ph),
             radius: r,
         };
     }

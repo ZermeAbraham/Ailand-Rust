@@ -1,6 +1,7 @@
 //! Pure state machine coordinating island modes, media, elastic springs, toasts,
 //! integrated Quick Ask, integrated Game Bar, and telemetry.
 
+pub mod ferrofluid;
 mod model;
 mod transitions;
 
@@ -10,6 +11,9 @@ mod tests;
 use crate::converter::QuickCalcResult;
 use crate::theme::ColorRgba;
 
+pub use ferrofluid::{
+    AilandReactiveConfig, FerroPhase, FerrofluidState, AILAND_REACTIVE_CONFIG, SPRING_FERRO,
+};
 pub use model::IslandModel;
 
 /// Visual state of the Dynamic Island.

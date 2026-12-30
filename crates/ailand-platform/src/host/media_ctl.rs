@@ -72,6 +72,17 @@ impl AppState {
         self.sync_compact_media_width();
         self.sync_media_visualizer_state();
         self.sync_media_timer();
+        if self.model.state == IslandState::Peek {
+            // Wake anim timer so filament color transitions smoothly (play <-> pause / track change).
+            let _ = self.model.ferro.step(
+                0.001,
+                self.model.pill_spring.current().rect.y,
+                10.0,
+                self.model.media.has_media && self.model.media.is_playing,
+                self.model.media.aura_palette,
+                self.model.effective_accent(),
+            );
+        }
         self.sync_anim_timer();
         if !self.model.in_game_hidden {
             self.refresh_telemetry();

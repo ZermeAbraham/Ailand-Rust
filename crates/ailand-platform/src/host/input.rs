@@ -50,6 +50,12 @@ impl AppState {
         )
     }
 
+    pub(super) fn peek_hitbox_rect(&self) -> RectF {
+        let (hw, hh) = ailand_core::AILAND_REACTIVE_CONFIG.hitbox_size;
+        let x = ((self.model.stage_w_dip - hw) * 0.5).max(0.0);
+        RectF::new(x, 0.0, hw, hh)
+    }
+
     pub(super) fn hit_test_window_client(&self, px: f32, py: f32) -> bool {
         if self.model.in_game_hidden {
             return false;
@@ -57,10 +63,10 @@ impl AppState {
         if self.model.drag_active {
             return true;
         }
-        let pill = self.model.current_pill();
         if self.model.state == IslandState::Peek {
-            return RectF::new(pill.rect.x - 10.0, 0.0, pill.rect.w + 20.0, 12.0).contains(px, py);
+            return self.peek_hitbox_rect().contains(px, py);
         }
+        let pill = self.model.current_pill();
         if rounded_rect_contains(pill.rect, pill.radius, px, py) {
             return true;
         }
@@ -268,13 +274,21 @@ impl AppState {
 
         let pill = self.model.current_pill();
         if self.model.state == IslandState::Peek {
-            let wake_zone = RectF::new(pill.rect.x - 14.0, 0.0, pill.rect.w + 28.0, 16.0);
-            if wake_zone.contains(px, py) {
-                self.peek_wake_until = Some(Instant::now() + Duration::from_millis(600));
-                self.model.peek_hover_wake = true;
-                self.model.set_hovered(true);
-                self.transition_to(IslandState::Compact);
-                self.arm_hover_open();
+            if self.peek_hitbox_rect().contains(px, py) {
+                if !self.peek_dwell_armed {
+                    self.model.ferro.begin_tension();
+                    self.arm_peek_dwell();
+                    self.sync_anim_timer();
+                    self.render_now(false);
+                    self.apply_cursor();
+                }
+            } else if self.peek_dwell_armed
+                || self.model.ferro.phase == ailand_core::FerroPhase::Tension
+            {
+                self.cancel_peek_dwell();
+                self.model.ferro.cancel_tension();
+                self.sync_anim_timer();
+                self.render_now(false);
                 self.apply_cursor();
             }
             return None;
@@ -373,6 +387,12 @@ impl AppState {
 
     pub(super) fn on_mouse_leave(&mut self) {
         self.tracking_leave = false;
+        if self.peek_dwell_armed || self.model.ferro.phase == ailand_core::FerroPhase::Tension {
+            self.cancel_peek_dwell();
+            self.model.ferro.cancel_tension();
+            self.sync_anim_timer();
+            self.render_now(false);
+        }
         if self.model.state == IslandState::GameBar
             && (self.model.gamebar.hover_close
                 || self.model.gamebar.hover_tab.is_some()

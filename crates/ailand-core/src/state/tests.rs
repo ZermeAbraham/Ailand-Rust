@@ -314,7 +314,7 @@ fn oled_shift_is_unified_and_clamped_in_tight_peek() {
     model.snap_to_state(IslandState::Peek);
     model.oled_shift_dip = (1.5, -3.0);
     let geom = model.current_pill();
-    assert!(geom.rect.y >= 2.0 - 0.01, "negative oy must be clamped in TightPeek: {:?}", geom.rect);
+    assert!(geom.rect.y >= 0.0, "negative oy must be clamped in TightPeek: {:?}", geom.rect);
 }
 
 #[test]

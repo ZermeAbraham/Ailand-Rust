@@ -27,9 +27,11 @@ pub(super) const TIMER_QUICK_ASK_ESC: usize = 14;
 pub(super) const TIMER_DISCORD_EXIT_CHECK: usize = 15;
 pub(super) const TIMER_DISCORD_TOPMOST: usize = 16;
 const TIMER_IDLE_TRIM: usize = 17;
+const TIMER_PEEK_DWELL: usize = 18;
 
 const ANIM_INTERVAL_MS: u32 = 8;
 const IDLE_TRIM_DELAY_MS: u32 = 45_000; // One-shot idle trim after 45 s of inactivity
+const PEEK_DWELL_MS: u32 = ailand_core::AILAND_REACTIVE_CONFIG.dwell_time_ms as u32;
 const HOVER_OPEN_DELAY_MS: u32 = 260;
 const LEAVE_CLOSE_DELAY_MS: u32 = 240;
 const MEDIA_UI_FAST_MS: u32 = 33; // ~30 Hz for Aura reactive waves in Compact & Expanded
@@ -147,6 +149,32 @@ impl AppState {
         if self.fg_debounce_armed {
             unsafe { let _ = KillTimer(Some(self.hwnd), TIMER_FG_DEBOUNCE); }
             self.fg_debounce_armed = false;
+        }
+    }
+
+    pub(super) fn arm_peek_dwell(&mut self) {
+        if !self.peek_dwell_armed {
+            unsafe { let _ = SetTimer(Some(self.hwnd), TIMER_PEEK_DWELL, PEEK_DWELL_MS, None); }
+            self.peek_dwell_armed = true;
+        }
+    }
+
+    pub(super) fn cancel_peek_dwell(&mut self) {
+        if self.peek_dwell_armed {
+            unsafe { let _ = KillTimer(Some(self.hwnd), TIMER_PEEK_DWELL); }
+            self.peek_dwell_armed = false;
+        }
+    }
+
+    pub(super) fn on_peek_dwell_tick(&mut self) {
+        self.cancel_peek_dwell();
+        if self.model.state == IslandState::Peek && self.tracking_leave {
+            self.peek_wake_until = Some(Instant::now() + std::time::Duration::from_millis(600));
+            self.model.peek_hover_wake = true;
+            self.model.set_hovered(true);
+            self.transition_to(IslandState::Compact);
+            self.arm_hover_open();
+            self.apply_cursor();
         }
     }
 
@@ -338,6 +366,7 @@ impl AppState {
             TIMER_DISCORD_EXIT_CHECK => self.on_discord_exit_check_tick(),
             TIMER_DISCORD_TOPMOST => self.on_discord_topmost_tick(),
             TIMER_IDLE_TRIM => self.on_idle_trim_tick(),
+            TIMER_PEEK_DWELL => self.on_peek_dwell_tick(),
             TIMER_SHOT_DELAY => {
                 self.shot_delay_armed = false;
                 let _ = unsafe { KillTimer(Some(self.hwnd), TIMER_SHOT_DELAY) };
@@ -401,7 +430,7 @@ impl AppState {
             TIMER_CLIP_DEBOUNCE, TIMER_DRAG_OPEN, TIMER_OLED_SHIFT, TIMER_GP_COMBO,
             TIMER_GAMEBAR_INPUT, TIMER_FG_DEBOUNCE, TIMER_SHOT_DELAY, TIMER_DEVCHANGE,
             TIMER_QUICK_ASK_ESC, TIMER_DISCORD_EXIT_CHECK, TIMER_DISCORD_TOPMOST,
-            TIMER_IDLE_TRIM,
+            TIMER_IDLE_TRIM, TIMER_PEEK_DWELL,
         ] {
             let _ = unsafe { KillTimer(Some(self.hwnd), tid) };
         }

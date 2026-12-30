@@ -353,7 +353,16 @@ impl AppState {
                         (self.model.quick_ask.selected_hit + 1).min(max_i);
                     self.render_now(false);
                 } else if !self.model.quick_ask.ai_text.is_empty() {
-                    self.model.quick_ask.ai_scroll = (self.model.quick_ask.ai_scroll + 28.0).min(1200.0);
+                    let pill = self.model.current_pill().rect;
+                    let top_y = if self.model.quick_ask.calc.is_some() { pill.y + 116.0 } else { pill.y + 59.0 };
+                    let inner_w = (pill.w - 32.0 - 34.0).max(16.0);
+                    let inner_h = (pill.bottom() - top_y - 44.0 - 20.0).max(16.0);
+                    let max_scroll = self.render.measure_quick_ask_max_scroll(
+                        &self.model.quick_ask.ai_text,
+                        inner_w,
+                        inner_h,
+                    );
+                    self.model.quick_ask.ai_scroll = (self.model.quick_ask.ai_scroll + 28.0).min(max_scroll);
                     self.render_now(false);
                 }
             }

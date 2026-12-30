@@ -2,7 +2,7 @@
 
 use std::fmt::Write;
 
-use ailand_core::{ColorRgba, GameBarModel, RectF, GAMEBAR_RADIUS};
+use ailand_core::{ColorRgba, GameBarHover, GameBarModel, RectF};
 use windows::core::Result;
 use windows::Win32::Graphics::Direct2D::{
     ID2D1Bitmap1, ID2D1DeviceContext, ID2D1SolidColorBrush, D2D1_ELLIPSE,
@@ -44,6 +44,7 @@ pub(super) fn paint_utilities_tab(
     text_buf: &mut String,
     f: &TextFormats,
     pill: RectF,
+    pill_radius: f32,
     model: &GameBarModel,
     accent: ColorRgba,
     alpha: f32,
@@ -55,6 +56,8 @@ pub(super) fn paint_utilities_tab(
     let pop = model.focus_pop_spring.value;
     let tv_focused = model.utility_focus == 0;
     let pl_focused = model.utility_focus == 1;
+    let tv_hovered = model.hover_item == GameBarHover::Utility(0);
+    let pl_hovered = model.hover_item == GameBarHover::Utility(1);
 
     let tv_draw = if tv_focused {
         let d = 3.0 * pop;
@@ -64,22 +67,23 @@ pub(super) fn paint_utilities_tab(
     };
     if tv_focused {
         let _ = brushes.fill_soft_spot(
-            dc, pill, GAMEBAR_RADIUS, tv_draw.center_x(), tv_draw.center_y(), 160.0, 95.0, accent,
+            dc, pill, pill_radius, tv_draw.center_x(), tv_draw.center_y(), 160.0, 95.0, accent,
             0.25 * alpha,
         );
     }
     unsafe {
+        let fill_a = if tv_focused && tv_hovered { 0.14 } else if tv_focused || tv_hovered { 0.10 } else { 0.05 };
         dc.FillRoundedRectangle(
             &rounded_rect(tv_draw, 18.0),
-            set_color(brush, ColorRgba::new(1.0, 1.0, 1.0, (if tv_focused { 0.10 } else { 0.05 }) * alpha)),
+            set_color(brush, ColorRgba::new(1.0, 1.0, 1.0, fill_a * alpha)),
         );
         dc.DrawRoundedRectangle(
             &rounded_rect(tv_draw, 18.0),
             set_color(
                 brush,
-                if tv_focused { prim.with_alpha(0.75 * alpha) } else { ColorRgba::new(1.0, 1.0, 1.0, 0.10 * alpha) },
+                if tv_focused { prim.with_alpha(0.75 * alpha) } else if tv_hovered { prim.with_alpha(0.45 * alpha) } else { ColorRgba::new(1.0, 1.0, 1.0, 0.10 * alpha) },
             ),
-            if tv_focused { 1.6 } else { 0.8 },
+            if tv_focused { 1.6 } else if tv_hovered { 1.2 } else { 0.8 },
             None,
         );
     }
@@ -112,22 +116,23 @@ pub(super) fn paint_utilities_tab(
     };
     if pl_focused {
         let _ = brushes.fill_soft_spot(
-            dc, pill, GAMEBAR_RADIUS, pl_draw.center_x(), pl_draw.center_y(), 160.0, 95.0, accent,
+            dc, pill, pill_radius, pl_draw.center_x(), pl_draw.center_y(), 160.0, 95.0, accent,
             0.25 * alpha,
         );
     }
     unsafe {
+        let fill_a = if pl_focused && pl_hovered { 0.14 } else if pl_focused || pl_hovered { 0.10 } else { 0.05 };
         dc.FillRoundedRectangle(
             &rounded_rect(pl_draw, 18.0),
-            set_color(brush, ColorRgba::new(1.0, 1.0, 1.0, (if pl_focused { 0.10 } else { 0.05 }) * alpha)),
+            set_color(brush, ColorRgba::new(1.0, 1.0, 1.0, fill_a * alpha)),
         );
         dc.DrawRoundedRectangle(
             &rounded_rect(pl_draw, 18.0),
             set_color(
                 brush,
-                if pl_focused { prim.with_alpha(0.75 * alpha) } else { ColorRgba::new(1.0, 1.0, 1.0, 0.10 * alpha) },
+                if pl_focused { prim.with_alpha(0.75 * alpha) } else if pl_hovered { prim.with_alpha(0.45 * alpha) } else { ColorRgba::new(1.0, 1.0, 1.0, 0.10 * alpha) },
             ),
-            if pl_focused { 1.6 } else { 0.8 },
+            if pl_focused { 1.6 } else if pl_hovered { 1.2 } else { 0.8 },
             None,
         );
     }
@@ -147,6 +152,7 @@ pub(super) fn paint_games_carousel(
     text_buf: &mut String,
     f: &TextFormats,
     pill: RectF,
+    pill_radius: f32,
     model: &GameBarModel,
     accent: ColorRgba,
     alpha: f32,
@@ -189,7 +195,8 @@ pub(super) fn paint_games_carousel(
     for slot in &slots[..n] {
         let Some((i, card, scale, dist, is_center, edge_fade)) = *slot else { continue };
         let g = &model.games[i];
-        let opacity = (1.0 - dist * 0.24).clamp(0.32, 1.0) * edge_fade * alpha;
+        let is_hovered = model.hover_item == GameBarHover::Game(i);
+        let opacity = ((1.0 - dist * 0.24).clamp(0.32, 1.0) + if is_hovered { 0.14 } else { 0.0 }).clamp(0.0, 1.0) * edge_fade * alpha;
         if opacity <= 0.02 {
             continue;
         }
@@ -197,7 +204,7 @@ pub(super) fn paint_games_carousel(
         if is_center {
             let c_acc = g.accent.unwrap_or(accent);
             let _ = brushes.fill_soft_spot(
-                dc, pill, GAMEBAR_RADIUS, card.center_x(), card.center_y() + 4.0,
+                dc, pill, pill_radius, card.center_x(), card.center_y() + 4.0,
                 card.w * 0.92, card.h * 0.68, c_acc, 0.36 * alpha,
             );
         }
@@ -231,11 +238,13 @@ pub(super) fn paint_games_carousel(
                     brush,
                     if is_center {
                         prim.with_alpha(0.92 * opacity)
+                    } else if is_hovered {
+                        prim.with_alpha(0.68 * opacity)
                     } else {
                         ColorRgba::new(1.0, 1.0, 1.0, 0.14 * opacity)
                     },
                 ),
-                if is_center { 1.8 } else { 0.8 },
+                if is_center { 1.8 } else if is_hovered { 1.4 } else { 0.8 },
                 None,
             );
         }

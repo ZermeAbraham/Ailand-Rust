@@ -1,7 +1,7 @@
 //! Generic first-run Onboarding view rendered INSIDE the island (`IslandState::Onboarding`).
 //! 3 concise steps: Theme picker → Privacy & OTP opt-in → Essential hotkeys. ZERO `dc.PushLayer`.
 
-use ailand_core::{theme_spec, ColorRgba, IslandModel, RectF, ThemeId, ThemeSpec};
+use ailand_core::{theme_spec, ColorRgba, HotkeyAction, IslandModel, RectF, ThemeId, ThemeSpec};
 use windows::core::Result;
 use windows::Win32::Graphics::Direct2D::{ID2D1DeviceContext, ID2D1SolidColorBrush, D2D1_ELLIPSE};
 use windows::Win32::Graphics::DirectWrite::{
@@ -154,11 +154,20 @@ pub(super) fn paint_onboarding(
             }
         }
         _ => {
+            let hk = &model.settings.hotkeys;
+            let k_qa = hk.get(HotkeyAction::QuickAsk).format_label();
+            let k_shot = hk.get(HotkeyAction::Screenshot).format_label();
+            let k_gb = format!("{} / Botón Home", hk.get(HotkeyAction::GameBar).format_label());
+            let k_od = format!(
+                "{} / {}",
+                hk.get(HotkeyAction::PasteOtp).format_label(),
+                hk.get(HotkeyAction::DiscordVoice).format_label()
+            );
             let hints = [
-                ("Ctrl + Alt + Espacio", "Quick Ask (Gemini / Conversor / Apps)"),
-                ("Ctrl + Alt + P", "Captura + Editor 1:1 + OCR + Pin"),
-                ("Ctrl + Alt + G / Botón Home", "Game Bar integrada"),
-                ("Ctrl + Alt + O / D", "Pegar OTP / Discord Voz"),
+                (k_qa.as_str(), "Quick Ask (Gemini / Conversor / Apps)"),
+                (k_shot.as_str(), "Captura + Editor 1:1 + OCR + Pin"),
+                (k_gb.as_str(), "Game Bar integrada"),
+                (k_od.as_str(), "Pegar OTP / Discord Voz"),
             ];
             for (i, (k, v)) in hints.iter().enumerate() {
                 let y = pill.y + 64.0 + i as f32 * 26.0;

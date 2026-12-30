@@ -18,8 +18,19 @@ impl AppState {
             if !self.model.quick_ask.ai_text.is_empty() || !self.model.quick_ask.ai_error.is_empty()
             {
                 let d = if step_up { -36.0 } else { 36.0 };
+                let pill = self.model.current_pill().rect;
+                let top_y = if self.model.quick_ask.calc.is_some() { pill.y + 116.0 } else { pill.y + 59.0 };
+                let body_h = pill.bottom() - top_y - 44.0;
+                let inner_w = (pill.w - 32.0 - 34.0).max(16.0);
+                let inner_h = (body_h - 20.0).max(16.0);
+                let msg = if !self.model.quick_ask.ai_error.is_empty() {
+                    self.model.quick_ask.ai_error.as_str()
+                } else {
+                    self.model.quick_ask.ai_text.as_str()
+                };
+                let max_scroll = self.render.measure_quick_ask_max_scroll(msg, inner_w, inner_h);
                 self.model.quick_ask.ai_scroll =
-                    (self.model.quick_ask.ai_scroll + d).clamp(0.0, 1600.0);
+                    (self.model.quick_ask.ai_scroll + d).clamp(0.0, max_scroll);
                 self.render_now(false);
             }
             return;

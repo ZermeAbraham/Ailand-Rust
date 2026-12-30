@@ -3,12 +3,19 @@
 use ailand_core::{RectF, ShotCmd};
 use ailand_productivity::encode_bgra_to_png;
 use ailand_render::ShotAction;
+use windows::Win32::Foundation::HWND;
 
 use super::capture::sample_magnifier;
 use super::export::{crop_and_bake_pbgra, unique_screenshot_path, write_pbgra_to_clipboard_dib};
 use super::{ScreenshotEvent, ShotOverlay};
 
 const MAX_CROP_UNDO: usize = 4;
+
+pub(super) enum ShotActOutcome {
+    Continue,
+    CloseAll,
+    FocusMonitor(HWND),
+}
 
 impl ShotOverlay {
     pub(super) fn commit_text_edit(&mut self) {
@@ -48,20 +55,20 @@ impl ShotOverlay {
         }
     }
 
-    /// Returns `true` when the whole session should be dismissed AFTER dropping `&mut ShotOverlay`.
-    pub(super) fn run_action(&mut self, act: ShotAction) -> bool {
+    /// Runs an editor or preselect action and returns how `wndproc` should proceed.
+    pub(super) fn run_action(&mut self, act: ShotAction) -> ShotActOutcome {
         self.commit_text_edit();
         match act {
             ShotAction::CaptureFullScreen => {
                 self.emit_full_monitor_save(RectF::new(0.0, 0.0, self.width_dip, self.height_dip));
-                true
+                ShotActOutcome::CloseAll
             }
             ShotAction::PickColor => {
                 let mag = self.magnifier.clone().unwrap_or_else(|| {
                     sample_magnifier(&self.bg_art, self.scale, self.width_dip * 0.5, self.height_dip * 0.5)
                 });
                 self.shared.borrow().emit(ScreenshotEvent::ColorPicked { hex: mag.hex, rgb: mag.center_rgb });
-                true
+                ShotActOutcome::CloseAll
             }
             ShotAction::ToggleOcrMode => {
                 {
@@ -69,14 +76,25 @@ impl ShotOverlay {
                     s.ocr_mode = !s.ocr_mode;
                 }
                 self.paint();
-                false
+                ShotActOutcome::Continue
             }
-            ShotAction::NextMonitor => false,
+            ShotAction::NextMonitor => {
+                let target = {
+                    let mut s = self.shared.borrow_mut();
+                    if s.hwnds.len() <= 1 {
+                        return ShotActOutcome::Continue;
+                    }
+                    s.active_idx = (s.active_idx + 1) % s.hwnds.len();
+                    s.hwnds[s.active_idx]
+                };
+                self.paint();
+                ShotActOutcome::FocusMonitor(target)
+            }
             ShotAction::Tool(t) => {
                 self.editor.tool = t;
                 self.status = format!("Herramienta: {t:?}");
                 self.paint();
-                false
+                ShotActOutcome::Continue
             }
             ShotAction::ApplyCrop => {
                 if let Some(sel) = self.selection {
@@ -94,11 +112,11 @@ impl ShotOverlay {
                     }
                 }
                 self.paint();
-                false
+                ShotActOutcome::Continue
             }
-            ShotAction::Stroke(i) => { self.editor.stroke_idx = i; self.paint(); false }
-            ShotAction::Color(i) => { self.editor.color_idx = i; self.paint(); false }
-            ShotAction::ResetZoom => { self.editor.reset_zoom(); self.paint(); false }
+            ShotAction::Stroke(i) => { self.editor.stroke_idx = i; self.paint(); ShotActOutcome::Continue }
+            ShotAction::Color(i) => { self.editor.color_idx = i; self.paint(); ShotActOutcome::Continue }
+            ShotAction::ResetZoom => { self.editor.reset_zoom(); self.paint(); ShotActOutcome::Continue }
             ShotAction::Undo => {
                 if !self.editor.undo() {
                     if let Some(prev_sel) = self.crop_undo_stack.pop() {
@@ -107,41 +125,43 @@ impl ShotOverlay {
                     }
                 }
                 self.paint();
-                false
+                ShotActOutcome::Continue
             }
-            ShotAction::Redo => { self.editor.redo(); self.paint(); false }
+            ShotAction::Redo => { self.editor.redo(); self.paint(); ShotActOutcome::Continue }
             ShotAction::Ocr => {
                 let (w, h, buf) = self.export_current();
                 self.shared.borrow().emit(ScreenshotEvent::OcrRequest { width: w, height: h, pbgra: buf });
-                true
+                ShotActOutcome::CloseAll
             }
             ShotAction::Pin => {
                 let (w, h, buf) = self.export_current();
                 self.shared.borrow().emit(ScreenshotEvent::PinImage { width: w, height: h, pbgra: buf });
-                true
+                ShotActOutcome::CloseAll
             }
             ShotAction::Copy => {
                 let (w, h, buf) = self.export_current();
                 let _ = write_pbgra_to_clipboard_dib(self.hwnd, w, h, &buf);
                 self.shared.borrow().emit(ScreenshotEvent::CopiedImage);
-                true
+                ShotActOutcome::CloseAll
             }
             ShotAction::ToShelf => {
                 let (w, h, buf) = self.export_current();
                 if let Some(png) = encode_bgra_to_png(w, h, &buf) {
                     self.shared.borrow().emit(ScreenshotEvent::SendToShelf(png));
                 }
-                true
+                ShotActOutcome::CloseAll
             }
             ShotAction::OpenPaint => {
                 let (w, h, buf) = self.export_current();
-                if let Some(png) = encode_bgra_to_png(w, h, &buf) {
-                    let path = unique_screenshot_path();
-                    if std::fs::write(&path, &png).is_ok() {
-                        let _ = std::process::Command::new("mspaint.exe").arg(&path).spawn();
+                std::thread::spawn(move || {
+                    if let Some(png) = encode_bgra_to_png(w, h, &buf) {
+                        let path = unique_screenshot_path();
+                        if std::fs::write(&path, &png).is_ok() {
+                            let _ = std::process::Command::new("mspaint.exe").arg(&path).spawn();
+                        }
                     }
-                }
-                true
+                });
+                ShotActOutcome::CloseAll
             }
             ShotAction::Save => {
                 let (w, h, buf) = self.export_current();
@@ -151,9 +171,9 @@ impl ShotOverlay {
                 } else {
                     self.shared.borrow().emit(ScreenshotEvent::CopiedImage);
                 }
-                true
+                ShotActOutcome::CloseAll
             }
-            ShotAction::Cancel => true,
+            ShotAction::Cancel => ShotActOutcome::CloseAll,
         }
     }
 }

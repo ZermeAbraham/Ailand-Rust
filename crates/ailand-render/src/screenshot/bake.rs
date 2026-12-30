@@ -104,7 +104,7 @@ pub fn bake_text_and_steps_into_pbgra(w_px: u32, h_px: u32, pbgra: &mut [u8], cm
                     radius,
                     ..
                 } => {
-                    let font_sz = (radius * 1.15).clamp(11.0, 48.0);
+                    let font_sz = (radius * 1.15).clamp(11.0, 96.0);
                     if let Ok(fmt) = dwrite.CreateTextFormat(
                         w!("Segoe UI"),
                         None,
@@ -112,7 +112,7 @@ pub fn bake_text_and_steps_into_pbgra(w_px: u32, h_px: u32, pbgra: &mut [u8], cm
                         DWRITE_FONT_STYLE_NORMAL,
                         DWRITE_FONT_STRETCH_NORMAL,
                         font_sz,
-                        w!("es-ES"),
+                        w!(""),
                     ) {
                         let _ = fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
                         let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
@@ -152,7 +152,7 @@ pub fn bake_text_and_steps_into_pbgra(w_px: u32, h_px: u32, pbgra: &mut [u8], cm
                         DWRITE_FONT_STYLE_NORMAL,
                         DWRITE_FONT_STRETCH_NORMAL,
                         size.clamp(10.0, 96.0),
-                        w!("es-ES"),
+                        w!(""),
                     ) {
                         let _ = fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
                         let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);

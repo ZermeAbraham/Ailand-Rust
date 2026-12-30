@@ -1,17 +1,18 @@
 //! Borderless expanded hub header with dynamic text tabs and icon buttons.
 
-use ailand_core::{ColorRgba, ExpandedAction, ExpandedHeaderLayout, HubTab, IslandModel, RectF};
+use ailand_core::{ColorRgba, ExpandedAction, ExpandedHeaderLayout, IslandModel, RectF};
 use windows::core::Result;
 use windows::Win32::Graphics::Direct2D::{ID2D1DeviceContext, ID2D1SolidColorBrush, D2D1_ELLIPSE};
-use windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_ALIGNMENT_LEADING;
+use windows::Win32::Graphics::DirectWrite::{IDWriteFactory, DWRITE_TEXT_ALIGNMENT_LEADING};
 use windows_numerics::Vector2;
 
-use crate::d2d::TextFormats;
+use crate::d2d::{measure_one_line, TextFormats};
 use crate::draw::{draw_text, rounded_rect, set_color};
 
 #[allow(clippy::too_many_arguments)]
 pub(in crate::views) fn paint_expanded_header(
     dc: &ID2D1DeviceContext,
+    dwrite: &IDWriteFactory,
     brush: &ID2D1SolidColorBrush,
     scratch: &mut Vec<u16>,
     formats: &TextFormats,
@@ -39,13 +40,8 @@ pub(in crate::views) fn paint_expanded_header(
             DWRITE_TEXT_ALIGNMENT_LEADING,
         )?;
         if active {
-            let dot_x = match tab {
-                HubTab::Home => rect.x + 16.0,
-                HubTab::Clipboard => rect.x + 36.0,
-                HubTab::Shelf => rect.x + 21.0,
-                HubTab::Weather => rect.x + 16.0,
-                HubTab::Discord => rect.x + 22.0,
-            };
+            let text_w = measure_one_line(dwrite, scratch, tab.label(), &formats.label.leading);
+            let dot_x = rect.x + (text_w * 0.5).min(rect.w * 0.5);
             unsafe {
                 dc.FillEllipse(
                     &D2D1_ELLIPSE {

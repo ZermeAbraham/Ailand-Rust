@@ -1,13 +1,16 @@
 //! Direct3D 11 + Direct2D + DirectWrite shared device, composition swapchain, and brush cache.
 
+use std::marker::PhantomData;
+
 mod brushes;
 mod formats;
+mod geometries;
 mod recovery;
 
 pub(crate) use brushes::BrushCache;
 use brushes::create_bitmap_brush;
-pub(crate) use formats::TextFormats;
-use formats::measure_one_line;
+pub(crate) use formats::{measure_one_line, AlignedFormat, TextFormats};
+pub(crate) use geometries::VectorAssets;
 pub use recovery::is_device_lost_error;
 
 use ailand_core::{GameEntry, MediaArtwork};
@@ -53,11 +56,13 @@ pub struct SharedGraphics {
     pub(crate) d3d_device: ID3D11Device,
     pub(crate) dxgi_device3: Option<IDXGIDevice3>,
     pub(crate) active_backend: &'static str,
-    pub(crate) _d2d_factory: ID2D1Factory1,
+    pub(crate) d2d_factory: ID2D1Factory1,
     pub(crate) d2d_device: ID2D1Device,
     pub(crate) dwrite: IDWriteFactory,
     pub(crate) formats: TextFormats,
+    pub(crate) vectors: VectorAssets,
     pub(crate) compositor: windows::UI::Composition::Compositor,
+    pub(crate) _not_send_sync: PhantomData<*const ()>,
 }
 
 pub(crate) struct CachedBitmap {
@@ -98,17 +103,20 @@ impl D2dContext {
         let d2d_device = unsafe { d2d_factory.CreateDevice(&dxgi_device)? };
         let dwrite: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)? };
         let formats = TextFormats::new(&dwrite)?;
+        let vectors = VectorAssets::new(&d2d_factory)?;
         crate::compositor::ensure_thread_dispatcher()?;
         let compositor = windows::UI::Composition::Compositor::new()?;
         let shared = SharedGraphics {
             d3d_device,
             dxgi_device3,
             active_backend,
-            _d2d_factory: d2d_factory,
+            d2d_factory,
             d2d_device,
             dwrite,
             formats,
+            vectors,
             compositor,
+            _not_send_sync: PhantomData,
         };
         Self::new_shared(&shared, width_px, height_px, dpi)
     }
@@ -214,12 +222,31 @@ impl D2dContext {
     }
 
     pub fn measure_compact_lyric_width(&mut self, line: &str) -> f32 {
-        measure_one_line(&self.shared.dwrite, &mut self.utf16_scratch, line, &self.formats.lyric)
+        measure_one_line(&self.shared.dwrite, &mut self.utf16_scratch, line, &self.formats.lyric.leading)
     }
 
     pub fn measure_compact_text_width(&mut self, top: &str, sub: &str) -> f32 {
-        measure_one_line(&self.shared.dwrite, &mut self.utf16_scratch, top, &self.formats.lyric)
-            .max(measure_one_line(&self.shared.dwrite, &mut self.utf16_scratch, sub, &self.formats.sub))
+        measure_one_line(&self.shared.dwrite, &mut self.utf16_scratch, top, &self.formats.lyric.leading)
+            .max(measure_one_line(&self.shared.dwrite, &mut self.utf16_scratch, sub, &self.formats.sub.leading))
+    }
+
+    pub fn measure_quick_ask_max_scroll(&mut self, text: &str, max_w: f32, viewport_h: f32) -> f32 {
+        if text.is_empty() || max_w <= 1.0 {
+            return 0.0;
+        }
+        self.utf16_scratch.clear();
+        self.utf16_scratch.extend(text.encode_utf16());
+        let Ok(layout) = (unsafe {
+            self.shared.dwrite.CreateTextLayout(&self.utf16_scratch, &self.formats.label_wrap, max_w, 100_000.0)
+        }) else {
+            return 0.0;
+        };
+        let mut metrics = windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_METRICS::default();
+        if unsafe { layout.GetMetrics(&mut metrics) }.is_ok() {
+            (metrics.height - viewport_h).max(0.0)
+        } else {
+            0.0
+        }
     }
 
     fn attach_backbuffer(&mut self, dpi: f32) -> Result<()> {

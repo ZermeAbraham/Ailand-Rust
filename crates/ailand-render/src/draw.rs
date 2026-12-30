@@ -10,10 +10,11 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_EXTEND_MODE_CLAMP, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_ROUNDED_RECT,
 };
 use windows::Win32::Graphics::DirectWrite::{
-    IDWriteTextFormat, DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-    DWRITE_TEXT_ALIGNMENT,
+    DWRITE_MEASURING_MODE_NATURAL, DWRITE_TEXT_ALIGNMENT,
 };
 use windows_numerics::Matrix3x2;
+
+use crate::d2d::AlignedFormat;
 
 #[inline]
 pub(crate) fn to_d2d_color(c: ColorRgba) -> D2D1_COLOR_F {
@@ -60,20 +61,19 @@ pub(crate) fn draw_text(
     color: ColorRgba,
     translucent_shadow: bool,
     text: &str,
-    format: &IDWriteTextFormat,
+    format: &AlignedFormat,
     rect: RectF,
     align: DWRITE_TEXT_ALIGNMENT,
 ) -> Result<()> {
     scratch.clear();
     scratch.extend(text.encode_utf16());
+    let fmt = format.for_align(align);
     unsafe {
-        let _ = format.SetTextAlignment(align);
-        let _ = format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
         if translucent_shadow {
             let shadow_rect = RectF::new(rect.x, rect.y + 0.75, rect.w, rect.h);
             dc.DrawText(
                 scratch,
-                format,
+                fmt,
                 &to_d2d_rect(shadow_rect),
                 set_color(brush, ColorRgba::new(0.0, 0.0, 0.0, 0.36 * color.a)),
                 D2D1_DRAW_TEXT_OPTIONS_CLIP,
@@ -82,7 +82,7 @@ pub(crate) fn draw_text(
         }
         dc.DrawText(
             scratch,
-            format,
+            fmt,
             &to_d2d_rect(rect),
             set_color(brush, color),
             D2D1_DRAW_TEXT_OPTIONS_CLIP,

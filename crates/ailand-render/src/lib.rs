@@ -15,6 +15,7 @@ use ailand_core::{
 use windows::core::Result;
 use windows::Win32::Foundation::HWND;
 
+pub use crate::backdrop::is_windows_11_or_later;
 use crate::compositor::CompositionHost;
 pub use crate::d2d::{is_device_lost_error, RenderBackend, SharedGraphics};
 use crate::d2d::D2dContext;
@@ -24,7 +25,8 @@ pub use crate::screenshot::{
 };
 pub use crate::settings::{
     hit_test_settings, settings_close_rect, settings_min_rect, SettingsAction, SettingsTextField,
-    SettingsViewState, HOTKEY_VISIBLE_ROWS, INTEGRATIONS_TOTAL_ROWS, INTEGRATIONS_VISIBLE_ROWS,
+    SettingsViewState, DISPLAYS_VISIBLE_PROFILES, HOTKEY_VISIBLE_ROWS, INTEGRATIONS_TOTAL_ROWS,
+    INTEGRATIONS_VISIBLE_ROWS,
 };
 pub use crate::views::{
     hit_test_gamebar_in_pill, hit_test_onboarding_in_pill, hit_test_quick_ask_in_pill,
@@ -225,6 +227,10 @@ impl RenderEngine {
         self.d2d.measure_compact_text_width(top, sub)
     }
 
+    pub fn measure_quick_ask_max_scroll(&mut self, text: &str, max_w: f32, viewport_h: f32) -> f32 {
+        self.d2d.measure_quick_ask_max_scroll(text, max_w, viewport_h)
+    }
+
     pub fn resize(&mut self, width_px: u32, height_px: u32, dpi: f32) -> Result<()> {
         let (w, h) = (width_px.max(1), height_px.max(1));
         self.d2d.resize(w, h, dpi)?;
@@ -279,7 +285,7 @@ impl RenderEngine {
             0.0,
             self.dpi_scale,
         )?;
-        screenshot::paint_screenshot_frame(&mut self.d2d, st)?;
+        screenshot::paint_screenshot_frame(&mut self.d2d, bg, st)?;
         self.d2d.present(vsync)
     }
 

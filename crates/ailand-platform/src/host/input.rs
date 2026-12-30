@@ -5,8 +5,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ailand_core::{
-    hit_test_expanded_hub_full, rounded_rect_contains, DiscordStatus, ExpandedAction, HubTab,
-    IslandState, RectF, ShelfKind, ShelfLayout, SHELF_VISIBLE_TILES,
+    hit_test_expanded_hub_full, rounded_rect_contains, DiscordStatus, ExpandedAction,
+    GameBarHover, HubTab, IslandState, RectF, ShelfKind, ShelfLayout, SHELF_VISIBLE_TILES,
 };
 use ailand_productivity::ShelfService;
 use ailand_render::{
@@ -291,9 +291,23 @@ impl AppState {
             let hit = hit_test_gamebar_in_pill(pill.rect, &self.model.gamebar, px, py);
             let new_close = hit == Some(GameBarHit::Close);
             let new_tab = match hit { Some(GameBarHit::Tab(t)) => Some(t), _ => None };
-            if new_close != self.model.gamebar.hover_close || new_tab != self.model.gamebar.hover_tab {
+            let new_item = match hit {
+                Some(GameBarHit::ToggleTvMode) => GameBarHover::Utility(0),
+                Some(GameBarHit::LaunchPlaynite) => GameBarHover::Utility(1),
+                Some(GameBarHit::GameCard(i)) => GameBarHover::Game(i),
+                Some(GameBarHit::DiscordJoinLeave) => GameBarHover::Discord(0),
+                Some(GameBarHit::DiscordMute) => GameBarHover::Discord(1),
+                Some(GameBarHit::DiscordDeaf) => GameBarHover::Discord(2),
+                Some(GameBarHit::DiscordCloseApp) => GameBarHover::Discord(3),
+                _ => GameBarHover::None,
+            };
+            if new_close != self.model.gamebar.hover_close
+                || new_tab != self.model.gamebar.hover_tab
+                || new_item != self.model.gamebar.hover_item
+            {
                 self.model.gamebar.hover_close = new_close;
                 self.model.gamebar.hover_tab = new_tab;
+                self.model.gamebar.hover_item = new_item;
                 self.render_now(false);
             }
             self.apply_cursor();
@@ -348,6 +362,16 @@ impl AppState {
 
     pub(super) fn on_mouse_leave(&mut self) {
         self.tracking_leave = false;
+        if self.model.state == IslandState::GameBar
+            && (self.model.gamebar.hover_close
+                || self.model.gamebar.hover_tab.is_some()
+                || self.model.gamebar.hover_item != GameBarHover::None)
+        {
+            self.model.gamebar.hover_close = false;
+            self.model.gamebar.hover_tab = None;
+            self.model.gamebar.hover_item = GameBarHover::None;
+            self.render_now(false);
+        }
         if !self.shelf_drag_captured {
             self.drag_candidate = None;
             self.drag_all_candidate = None;

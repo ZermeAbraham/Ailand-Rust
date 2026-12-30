@@ -118,22 +118,26 @@ impl ShotOverlay {
         if self.selection.is_none() {
             return (sx, sy);
         }
-        let z = self.editor.zoom.clamp(1.0, 4.0);
+        let z = self.editor.zoom.clamp(0.5, 4.0);
         ((sx - self.editor.pan.0) / z, (sy - self.editor.pan.1) / z)
     }
 
     pub(super) fn clamp_pan(&mut self) {
-        let z = self.editor.zoom.clamp(1.0, 4.0);
+        let z = self.editor.zoom.clamp(0.5, 4.0);
         self.editor.zoom = z;
-        if (z - 1.0).abs() < 0.01 {
+        if (z - 1.0).abs() < 0.02 {
             self.editor.zoom = 1.0;
             self.editor.pan = (0.0, 0.0);
             return;
         }
-        let min_x = self.width_dip * (1.0 - z) - 48.0;
-        let min_y = self.height_dip * (1.0 - z) - 48.0;
-        self.editor.pan.0 = self.editor.pan.0.clamp(min_x, 48.0);
-        self.editor.pan.1 = self.editor.pan.1.clamp(min_y, 48.0);
+        let span_x = self.width_dip * (1.0 - z);
+        let span_y = self.height_dip * (1.0 - z);
+        let lo_x = span_x.min(0.0) - 48.0;
+        let hi_x = span_x.max(0.0) + 48.0;
+        let lo_y = span_y.min(0.0) - 48.0;
+        let hi_y = span_y.max(0.0) + 48.0;
+        self.editor.pan.0 = self.editor.pan.0.clamp(lo_x, hi_x);
+        self.editor.pan.1 = self.editor.pan.1.clamp(lo_y, hi_y);
     }
 }
 

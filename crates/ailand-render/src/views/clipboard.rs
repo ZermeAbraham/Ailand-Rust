@@ -265,6 +265,28 @@ pub(super) fn paint_tab_clipboard_boxless(
             alpha,
         );
     }
+
+    let total = model.clipboard_items.len();
+    if total > CLIPBOARD_VISIBLE_ROWS {
+        let top = layout.rows[0].row_rect.y;
+        let bot = layout.rows[CLIPBOARD_VISIBLE_ROWS - 1].row_rect.bottom();
+        let track_h = (bot - top).max(16.0);
+        let max_scroll = (total - CLIPBOARD_VISIBLE_ROWS).max(1) as f32;
+        let frac = (model.clipboard_scroll as f32 / max_scroll).clamp(0.0, 1.0);
+        let thumb_h = ((CLIPBOARD_VISIBLE_ROWS as f32 / total as f32) * track_h).clamp(18.0, track_h);
+        let thumb_y = top + (track_h - thumb_h) * frac;
+        let tx = pill.right() - 10.0;
+        unsafe {
+            dc.FillRoundedRectangle(
+                &rounded_rect(RectF::new(tx, top, 3.0, track_h), 1.5),
+                set_color(brush, ColorRgba::new(1.0, 1.0, 1.0, 0.08 * alpha)),
+            );
+            dc.FillRoundedRectangle(
+                &rounded_rect(RectF::new(tx, thumb_y, 3.0, thumb_h), 1.5),
+                set_color(brush, ColorRgba::new(1.0, 1.0, 1.0, 0.34 * alpha)),
+            );
+        }
+    }
     Ok(())
 }
 

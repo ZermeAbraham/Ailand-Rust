@@ -1,13 +1,15 @@
 //! Native frameless Direct2D painter for the 7-section Ailand Settings Window (0 MB when closed).
 
 mod integrations;
+mod integrations_layout;
 mod layout;
 mod sections;
 
 pub use layout::{hit_test_settings, settings_close_rect, settings_min_rect};
 pub(super) use layout::{
-    general_row_rect, general_toggle_rect, hotkey_reset_rect, hotkey_row_rects, row_pill_rect,
-    row_rect, row_toggle_rect, settings_tab_rects,
+    appearance_theme_rect, display_profile_rects, displays_header_rects, general_row_rect,
+    general_toggle_rect, hotkey_reset_rect, hotkey_row_rects, row_pill_rect, row_rect,
+    row_toggle_rect, settings_tab_rects, system_update_btn_rect, toggle_hit_rect,
 };
 
 use ailand_core::{
@@ -21,15 +23,16 @@ use windows::Win32::Graphics::Direct2D::{
     ID2D1DeviceContext, ID2D1SolidColorBrush, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ELLIPSE,
 };
 use windows::Win32::Graphics::DirectWrite::{
-    IDWriteTextFormat, DWRITE_TEXT_ALIGNMENT, DWRITE_TEXT_ALIGNMENT_CENTER,
-    DWRITE_TEXT_ALIGNMENT_LEADING,
+    DWRITE_TEXT_ALIGNMENT, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
 };
 use windows_numerics::Vector2;
 
-use crate::d2d::D2dContext;
+use crate::d2d::{AlignedFormat, D2dContext};
 
+pub const DISPLAYS_VISIBLE_PROFILES: usize = 4;
 pub const HOTKEY_VISIBLE_ROWS: usize = 6;
-pub use integrations::{INTEGRATIONS_TOTAL_ROWS, INTEGRATIONS_VISIBLE_ROWS};
+pub const INTEGRATIONS_TOTAL_ROWS: usize = 17;
+pub const INTEGRATIONS_VISIBLE_ROWS: usize = 6;
 
 /// Editable inline text fields inside `SettingsSection::Integrations`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,6 +68,7 @@ pub struct SettingsViewState<'a> {
     pub gamepad_summary: &'a str,
     pub start_with_windows: bool,
     pub smooth_lite_active: bool,
+    pub displays_scroll: usize,
     pub hotkey_scroll: usize,
     pub integrations_scroll: usize,
     pub editing_field: Option<SettingsTextField>,
@@ -143,11 +147,37 @@ pub(super) fn text(
     brush: &ID2D1SolidColorBrush,
     c: ColorRgba,
     s: &str,
-    fmt: &IDWriteTextFormat,
+    fmt: &AlignedFormat,
     rect: RectF,
     align: DWRITE_TEXT_ALIGNMENT,
 ) {
     let _ = crate::draw::draw_text(dc, scratch, brush, c, false, s, fmt, rect, align);
+}
+
+pub(super) fn draw_btn_bg(
+    dc: &ID2D1DeviceContext,
+    brush: &ID2D1SolidColorBrush,
+    rect: RectF,
+    radius: f32,
+    base: ColorRgba,
+    hovered: bool,
+) {
+    let fill = if hovered {
+        base.with_alpha((base.a + 0.14).clamp(0.0, 0.85))
+    } else {
+        base
+    };
+    unsafe {
+        dc.FillRoundedRectangle(&rr(rect, radius), col(brush, fill));
+        if hovered {
+            dc.DrawRoundedRectangle(
+                &rr(rect, radius),
+                col(brush, ColorRgba::new(1.0, 1.0, 1.0, 0.28)),
+                0.9,
+                None,
+            );
+        }
+    }
 }
 
 pub(super) fn draw_toggle(
@@ -156,16 +186,51 @@ pub(super) fn draw_toggle(
     rect: RectF,
     on: bool,
     accent: ColorRgba,
+    hovered: bool,
 ) {
-    let track = if on { accent.with_alpha(0.92) } else { ColorRgba::new(1.0, 1.0, 1.0, 0.16) };
+    let track = if on {
+        accent.with_alpha(if hovered { 1.0 } else { 0.90 })
+    } else {
+        ColorRgba::new(1.0, 1.0, 1.0, if hovered { 0.26 } else { 0.16 })
+    };
     unsafe {
         dc.FillRoundedRectangle(&rr(rect, rect.h * 0.5), col(brush, track));
+        if hovered {
+            dc.DrawRoundedRectangle(
+                &rr(rect, rect.h * 0.5),
+                col(brush, ColorRgba::new(1.0, 1.0, 1.0, 0.42)),
+                0.9,
+                None,
+            );
+        }
         let kr = rect.h * 0.5 - 3.0;
         let kx = if on { rect.right() - 3.0 - kr } else { rect.x + 3.0 + kr };
         dc.FillEllipse(
             &D2D1_ELLIPSE { point: Vector2 { X: kx, Y: rect.center_y() }, radiusX: kr, radiusY: kr },
             col(brush, ColorRgba::new(1.0, 1.0, 1.0, 0.98)),
         );
+    }
+}
+
+pub(super) fn draw_scrollbar(
+    dc: &ID2D1DeviceContext,
+    brush: &ID2D1SolidColorBrush,
+    track: RectF,
+    scroll: usize,
+    visible: usize,
+    total: usize,
+) {
+    if total <= visible || visible == 0 {
+        return;
+    }
+    let max_scroll = (total - visible).max(1) as f32;
+    let frac = (scroll as f32 / max_scroll).clamp(0.0, 1.0);
+    let thumb_h = ((visible as f32 / total as f32) * track.h).clamp(24.0, track.h);
+    let thumb_y = track.y + (track.h - thumb_h) * frac;
+    let thumb = RectF::new(track.x, thumb_y, track.w, thumb_h);
+    unsafe {
+        dc.FillRoundedRectangle(&rr(track, track.w * 0.5), col(brush, ColorRgba::new(1.0, 1.0, 1.0, 0.08)));
+        dc.FillRoundedRectangle(&rr(thumb, track.w * 0.5), col(brush, ColorRgba::new(1.0, 1.0, 1.0, 0.34)));
     }
 }
 
@@ -177,6 +242,7 @@ pub(super) fn draw_sep(dc: &ID2D1DeviceContext, brush: &ID2D1SolidColorBrush, x:
 
 pub fn paint_settings_frame(d2d: &mut D2dContext, st: &SettingsViewState<'_>) -> Result<()> {
     let dc = &d2d.dc;
+    let dwrite = &d2d.shared.dwrite;
     let brush = &d2d.solid_brush;
     let scratch = &mut d2d.utf16_scratch;
     let f = &d2d.formats;
@@ -223,6 +289,9 @@ pub fn paint_settings_frame(d2d: &mut D2dContext, st: &SettingsViewState<'_>) ->
     for (sec_id, r) in settings_tab_rects() {
         let active = st.section == sec_id;
         let hov = st.hover_id == Some(SettingsAction::SelectSection(sec_id));
+        if hov && !active {
+            unsafe { dc.FillRoundedRectangle(&rr(r, 8.0), col(brush, ColorRgba::new(1.0, 1.0, 1.0, 0.06))); }
+        }
         text(
             dc,
             scratch,
@@ -241,7 +310,7 @@ pub fn paint_settings_frame(d2d: &mut D2dContext, st: &SettingsViewState<'_>) ->
     }
     draw_sep(dc, brush, 24.0, 92.0, SETTINGS_WIN_W - 48.0);
 
-    sections::paint_active_section(dc, brush, scratch, f, st, accent, prim, sec, muted);
+    sections::paint_active_section(dc, dwrite, brush, scratch, f, st, accent, prim, sec, muted);
 
     draw_sep(dc, brush, 24.0, SETTINGS_WIN_H - 42.0, SETTINGS_WIN_W - 48.0);
     let foot = if st.status_message.is_empty() {

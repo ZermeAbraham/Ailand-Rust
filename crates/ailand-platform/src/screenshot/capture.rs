@@ -29,6 +29,10 @@ pub fn capture_screen_pbgra(screen: ScreenRect) -> Option<(u32, u32, Vec<u8>)> {
             return None;
         }
         let hdc_mem = CreateCompatibleDC(Some(hdc_screen));
+        if hdc_mem.0.is_null() {
+            ReleaseDC(None, hdc_screen);
+            return None;
+        }
         let bmi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: size_of::<BITMAPINFOHEADER>() as u32,

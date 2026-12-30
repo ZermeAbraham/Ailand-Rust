@@ -7,7 +7,9 @@ use ailand_core::{
     wmo_to_icon, ColorRgba, ExpandedAction, IslandModel, RectF, WeatherLayout,
 };
 use windows::core::Result;
-use windows::Win32::Graphics::Direct2D::{ID2D1DeviceContext, ID2D1SolidColorBrush};
+use windows::Win32::Graphics::Direct2D::{
+    ID2D1DeviceContext, ID2D1PathGeometry, ID2D1SolidColorBrush,
+};
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
 };
@@ -19,6 +21,7 @@ use super::{draw_text, rounded_rect, set_color, to_d2d_rect};
 pub(super) fn paint_tab_weather_boxless(
     dc: &ID2D1DeviceContext,
     brush: &ID2D1SolidColorBrush,
+    moon_geom: &ID2D1PathGeometry,
     scratch: &mut Vec<u16>,
     text_buf: &mut String,
     formats: &crate::d2d::TextFormats,
@@ -109,6 +112,7 @@ pub(super) fn paint_tab_weather_boxless(
     paint_weather_icon(
         dc,
         brush,
+        moon_geom,
         layout.hero_rect.x + 22.0,
         layout.hero_rect.center_y(),
         16.0,
@@ -198,6 +202,7 @@ pub(super) fn paint_tab_weather_boxless(
         paint_weather_icon(
             dc,
             brush,
+            moon_geom,
             rect.center_x(),
             rect.center_y() + 1.0,
             6.2,

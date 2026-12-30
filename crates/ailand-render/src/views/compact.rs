@@ -4,7 +4,9 @@ use std::fmt::Write;
 
 use ailand_core::{wmo_to_icon, ColorRgba, IslandModel, RectF, ThemeId, ThemeSpec};
 use windows::core::Result;
-use windows::Win32::Graphics::Direct2D::{ID2D1DeviceContext, ID2D1SolidColorBrush, D2D1_ELLIPSE};
+use windows::Win32::Graphics::Direct2D::{
+    ID2D1DeviceContext, ID2D1PathGeometry, ID2D1SolidColorBrush, D2D1_ELLIPSE,
+};
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
 };
@@ -21,6 +23,7 @@ use super::{draw_text, rounded_rect, set_color};
 pub(super) fn paint_compact_idle(
     dc: &ID2D1DeviceContext,
     brush: &ID2D1SolidColorBrush,
+    moon_geom: &ID2D1PathGeometry,
     scratch: &mut Vec<u16>,
     text_buf: &mut String,
     formats: &crate::d2d::TextFormats,
@@ -64,7 +67,7 @@ pub(super) fn paint_compact_idle(
 
     let has_weather = model.settings.mod_weather && model.weather.is_some();
     if let Some(w) = model.weather.as_ref().filter(|_| has_weather) {
-        let clock_rect = RectF::new(pill.x + 26.0, pill.y, pill.w - 78.0, pill.h);
+        let clock_rect = RectF::new(pill.x + 24.0, pill.y, (pill.w - 86.0).max(40.0), pill.h);
         draw_text(
             dc,
             scratch,
@@ -79,7 +82,8 @@ pub(super) fn paint_compact_idle(
         paint_weather_icon(
             dc,
             brush,
-            pill.right() - 42.0,
+            moon_geom,
+            pill.right() - 52.0,
             cy,
             6.5,
             wmo_to_icon(w.code, w.is_day),
@@ -95,7 +99,7 @@ pub(super) fn paint_compact_idle(
             translucent,
             text_buf,
             &formats.label,
-            RectF::new(pill.right() - 32.0, pill.y, 24.0, pill.h),
+            RectF::new(pill.right() - 42.0, pill.y, 34.0, pill.h),
             DWRITE_TEXT_ALIGNMENT_LEADING,
         )?;
     } else {

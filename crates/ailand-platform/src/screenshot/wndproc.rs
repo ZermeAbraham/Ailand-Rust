@@ -1,5 +1,6 @@
 //! Win32 message procedure for multi-monitor screenshot overlays, supporting
-//! 1-click capture, Shift+Click window capture, Ctrl+Wheel zoom, and Middle/Space-drag pan.
+//! 1-click capture, Shift+Click window capture, Ctrl+Wheel zoom (0.5..=4.0),
+//! Middle/Space-drag pan, safe `SetCapture`/`ReleaseCapture`, and `SetForegroundWindow`.
 
 use std::rc::Rc;
 
@@ -8,19 +9,24 @@ use ailand_render::{
     hit_test_screenshot_preselect, hit_test_screenshot_toolbar, ScreenshotViewState, ShotAction,
 };
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_SHIFT, VK_SPACE};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, ReleaseCapture, SetCapture, VK_CONTROL, VK_SHIFT, VK_SPACE,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DefWindowProcW, GetWindowLongPtrW, SetWindowLongPtrW, GWLP_USERDATA, WM_CHAR, WM_DESTROY,
-    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_RBUTTONUP,
+    DefWindowProcW, GetWindowLongPtrW, SetForegroundWindow, SetWindowLongPtrW, GWLP_USERDATA,
+    WM_CANCELMODE, WM_CHAR, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
+    WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONUP,
 };
 
+use super::actions::ShotActOutcome;
 use super::capture::sample_magnifier;
 use super::{
     dismiss_all_overlays, dismiss_sibling_overlays, ScreenshotEvent, SessionShared, ShotOverlay,
 };
 
+const WM_CAPTURECHANGED_MSG: u32 = 0x0215;
 const VK_BACK: usize = 0x08;
+const VK_TAB: usize = 0x09;
 const VK_RETURN: usize = 0x0D;
 const VK_ESCAPE: usize = 0x1B;
 const VK_0: usize = 0x30;
@@ -69,22 +75,44 @@ pub(super) unsafe extern "system" fn shot_wnd_proc(
         None,
         CloseAll(Rc<std::cell::RefCell<SessionShared>>),
         CloseSiblings(Rc<std::cell::RefCell<SessionShared>>, HWND),
-        RepaintSibling(HWND),
+        SwitchMonitor { old: Option<HWND>, new: HWND },
     }
+
+    let outcome_to_post = |shared: &Rc<std::cell::RefCell<SessionShared>>, out: ShotActOutcome| -> PostAct {
+        match out {
+            ShotActOutcome::Continue => PostAct::None,
+            ShotActOutcome::CloseAll => PostAct::CloseAll(Rc::clone(shared)),
+            ShotActOutcome::FocusMonitor(target) => PostAct::SwitchMonitor { old: None, new: target },
+        }
+    };
 
     let (handled, post_act) = {
         let st = unsafe { &mut *ptr };
         match msg {
+            WM_CAPTURECHANGED_MSG | WM_CANCELMODE => {
+                st.panning_origin = None;
+                st.dragging_sel = None;
+                st.drag_origin = None;
+                st.tool_drag_origin = None;
+                if let Some(cmd) = st.editor.active_cmd.take() {
+                    st.editor.push_cmd(cmd);
+                    st.paint();
+                }
+                (true, PostAct::None)
+            }
             WM_MBUTTONDOWN => {
                 if st.selection.is_some() {
                     let sx = (lparam.0 & 0xFFFF) as i16 as f32 / st.scale;
                     let sy = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / st.scale;
                     st.panning_origin = Some((sx, sy, st.editor.pan.0, st.editor.pan.1));
+                    unsafe { SetCapture(hwnd); }
                 }
                 (true, PostAct::None)
             }
             WM_MBUTTONUP => {
-                st.panning_origin = None;
+                if st.panning_origin.take().is_some() {
+                    unsafe { let _ = ReleaseCapture(); }
+                }
                 (true, PostAct::None)
             }
             WM_LBUTTONDOWN => {
@@ -110,20 +138,24 @@ pub(super) unsafe extern "system" fn shot_wnd_proc(
                 if let Some(act) = hit_test_screenshot_preselect(&view, sx, sy)
                     .or_else(|| hit_test_screenshot_toolbar(&view, sx, sy))
                 {
-                    let close = st.run_action(act);
-                    (true, if close { PostAct::CloseAll(Rc::clone(&st.shared)) } else { PostAct::None })
+                    let out = st.run_action(act);
+                    let post = outcome_to_post(&st.shared, out);
+                    (true, post)
                 } else {
                     let space_held = unsafe { (GetKeyState(VK_SPACE.0 as i32) as u16) & 0x8000 != 0 };
                     if space_held && st.selection.is_some() {
                         st.panning_origin = Some((sx, sy, st.editor.pan.0, st.editor.pan.1));
+                        unsafe { SetCapture(hwnd); }
                         return LRESULT(0);
                     }
                     let (px, py) = st.screen_to_canvas(sx, sy);
+                    let mut began_drag = false;
                     match st.editor.tool {
                         ShotTool::Select => {
                             st.drag_origin = Some((px, py));
                             st.dragging_sel = Some((px, py));
                             st.selection = Some(RectF::new(px, py, 0.0, 0.0));
+                            began_drag = true;
                         }
                         ShotTool::Step => st.editor.push_cmd(ShotCmd::Step {
                             x: px, y: py, number: st.editor.next_step,
@@ -131,18 +163,36 @@ pub(super) unsafe extern "system" fn shot_wnd_proc(
                             radius: 11.0 + st.editor.stroke_idx as f32 * 2.0,
                         }),
                         ShotTool::Text => { st.commit_text_edit(); st.editor.text_editing = Some((px, py, String::new())); }
-                        ShotTool::Pen => st.editor.active_cmd = Some(ShotCmd::Pen { points: vec![(px, py)], color: st.editor.active_color_hex(), width: st.editor.active_stroke_w() }),
-                        ShotTool::Highlight => st.editor.active_cmd = Some(ShotCmd::Highlight { points: vec![(px, py)], color: st.editor.active_color_hex(), width: st.editor.active_stroke_w() }),
-                        ShotTool::Arrow => st.editor.active_cmd = Some(ShotCmd::Arrow { x0: px, y0: py, x1: px, y1: py, color: st.editor.active_color_hex(), width: st.editor.active_stroke_w() }),
+                        ShotTool::Pen => {
+                            st.editor.active_cmd = Some(ShotCmd::Pen { points: vec![(px, py)], color: st.editor.active_color_hex(), width: st.editor.active_stroke_w() });
+                            began_drag = true;
+                        }
+                        ShotTool::Highlight => {
+                            st.editor.active_cmd = Some(ShotCmd::Highlight { points: vec![(px, py)], color: st.editor.active_color_hex(), width: st.editor.active_stroke_w() });
+                            began_drag = true;
+                        }
+                        ShotTool::Arrow => {
+                            st.editor.active_cmd = Some(ShotCmd::Arrow { x0: px, y0: py, x1: px, y1: py, color: st.editor.active_color_hex(), width: st.editor.active_stroke_w() });
+                            began_drag = true;
+                        }
                         ShotTool::Rect => {
                             st.tool_drag_origin = Some((px, py));
                             st.editor.active_cmd = Some(ShotCmd::Rect { rect: RectF::new(px, py, 0.0, 0.0), color: st.editor.active_color_hex(), width: st.editor.active_stroke_w() });
+                            began_drag = true;
                         }
                         ShotTool::Blur => {
                             st.tool_drag_origin = Some((px, py));
                             st.editor.active_cmd = Some(ShotCmd::Blur { rect: RectF::new(px, py, 0.0, 0.0), block_size: 12 });
+                            began_drag = true;
                         }
-                        ShotTool::Crop => { st.dragging_sel = Some((px, py)); st.editor.crop_rect = Some(RectF::new(px, py, 0.0, 0.0)); }
+                        ShotTool::Crop => {
+                            st.dragging_sel = Some((px, py));
+                            st.editor.crop_rect = Some(RectF::new(px, py, 0.0, 0.0));
+                            began_drag = true;
+                        }
+                    }
+                    if began_drag {
+                        unsafe { SetCapture(hwnd); }
                     }
                     st.paint();
                     (true, PostAct::None)
@@ -157,12 +207,12 @@ pub(super) unsafe extern "system" fn shot_wnd_proc(
                     st.paint();
                     return LRESULT(0);
                 }
-                let prev_hwnd = {
+                let switched_old = {
                     let mut s = st.shared.borrow_mut();
                     if s.active_idx != st.monitor_idx && st.selection.is_none() {
                         let old = s.hwnds.get(s.active_idx).copied();
                         s.active_idx = st.monitor_idx;
-                        old
+                        Some(old)
                     } else {
                         None
                     }
@@ -188,9 +238,14 @@ pub(super) unsafe extern "system" fn shot_wnd_proc(
                     st.hovered_window = st.window_rects.iter().copied().find(|r| r.contains(px, py));
                 }
                 st.paint();
-                (true, prev_hwnd.map_or(PostAct::None, PostAct::RepaintSibling))
+                let post = match switched_old {
+                    Some(old) => PostAct::SwitchMonitor { old, new: hwnd },
+                    None => PostAct::None,
+                };
+                (true, post)
             }
             WM_LBUTTONUP => {
+                unsafe { let _ = ReleaseCapture(); }
                 if st.panning_origin.take().is_some() {
                     return LRESULT(0);
                 }
@@ -231,9 +286,9 @@ pub(super) unsafe extern "system" fn shot_wnd_proc(
                     && unsafe { (GetKeyState(VK_CONTROL.0 as i32) as u16) & 0x8000 != 0 }
                 {
                     let delta = ((wparam.0 >> 16) & 0xFFFF) as u16 as i16;
-                    let old_z = st.editor.zoom.clamp(1.0, 4.0);
+                    let old_z = st.editor.zoom.clamp(0.5, 4.0);
                     let factor = if delta > 0 { 1.15 } else { 1.0 / 1.15 };
-                    let new_z = (old_z * factor).clamp(1.0, 4.0);
+                    let new_z = (old_z * factor).clamp(0.5, 4.0);
                     let cx = st.width_dip * 0.5;
                     let cy = st.height_dip * 0.5;
                     let ratio = new_z / old_z;
@@ -267,8 +322,9 @@ pub(super) unsafe extern "system" fn shot_wnd_proc(
                     }
                     (true, PostAct::None)
                 } else {
-                    let close = match wparam.0 {
-                        VK_ESCAPE => true,
+                    let out = match wparam.0 {
+                        VK_ESCAPE => ShotActOutcome::CloseAll,
+                        VK_TAB if !ctrl && st.selection.is_none() => st.run_action(ShotAction::NextMonitor),
                         VK_F if !ctrl => st.run_action(ShotAction::CaptureFullScreen),
                         VK_T if !ctrl => st.run_action(ShotAction::ToggleOcrMode),
                         VK_C if !ctrl && st.selection.is_none() => st.run_action(ShotAction::PickColor),
@@ -284,11 +340,12 @@ pub(super) unsafe extern "system" fn shot_wnd_proc(
                             if let Some(t) = ShotTool::from_digit_key(vk) {
                                 st.run_action(ShotAction::Tool(t))
                             } else {
-                                false
+                                ShotActOutcome::Continue
                             }
                         }
                     };
-                    (true, if close { PostAct::CloseAll(Rc::clone(&st.shared)) } else { PostAct::None })
+                    let post = outcome_to_post(&st.shared, out);
+                    (true, post)
                 }
             }
             WM_RBUTTONUP => (true, PostAct::CloseAll(Rc::clone(&st.shared))),
@@ -299,7 +356,13 @@ pub(super) unsafe extern "system" fn shot_wnd_proc(
     match post_act {
         PostAct::CloseAll(shared) => dismiss_all_overlays(&shared),
         PostAct::CloseSiblings(shared, keep) => dismiss_sibling_overlays(&shared, keep),
-        PostAct::RepaintSibling(old) => ShotOverlay::repaint_sibling(old),
+        PostAct::SwitchMonitor { old, new } => {
+            if let Some(o) = old {
+                ShotOverlay::repaint_sibling(o);
+            }
+            ShotOverlay::repaint_sibling(new);
+            unsafe { let _ = SetForegroundWindow(new); }
+        }
         PostAct::None => {}
     }
     if handled {

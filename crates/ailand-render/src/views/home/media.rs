@@ -11,11 +11,10 @@ use windows::Win32::Graphics::DirectWrite::{
 };
 use windows_numerics::Vector2;
 
-use crate::d2d::{BrushCache, CachedBitmap, TextFormats};
+use crate::d2d::{BrushCache, CachedBitmap, TextFormats, VectorAssets};
 use crate::draw::{draw_text, paint_rounded_bitmap, paint_rounded_bitmap_cached, rounded_rect, set_color};
 
 use super::controls::paint_minimal_media_btn;
-use super::widgets::paint_recent_clip_pill;
 
 fn fmt_mm_ss(out: &mut String, ms: u64) {
     out.clear();
@@ -30,10 +29,12 @@ pub(super) fn paint_home_media(
     dc: &ID2D1DeviceContext,
     brush: &ID2D1SolidColorBrush,
     brushes: &mut BrushCache,
+    vectors: &VectorAssets,
     scratch: &mut Vec<u16>,
     text_buf: &mut String,
     formats: &TextFormats,
     pill: RectF,
+    pill_radius: f32,
     btns: &ExpandedButtons,
     model: &IslandModel,
     accent_col: ColorRgba,
@@ -130,7 +131,7 @@ pub(super) fn paint_home_media(
 
     // Soft atmospheric aura glow directly behind album cover (NO grey card!)
     brushes.fill_soft_spot(
-        dc, pill, 24.0, btns.cover_rect.center_x(), btns.cover_rect.center_y(), 66.0, 66.0, accent_col, 0.34 * alpha,
+        dc, pill, pill_radius, btns.cover_rect.center_x(), btns.cover_rect.center_y(), 66.0, 66.0, accent_col, 0.34 * alpha,
     )?;
 
     if let Some(cb) = artwork {
@@ -274,6 +275,7 @@ pub(super) fn paint_home_media(
     paint_minimal_media_btn(
         dc,
         brush,
+        vectors,
         btns.media_prev,
         ExpandedAction::MediaPrev,
         model.media.is_playing,
@@ -283,6 +285,7 @@ pub(super) fn paint_home_media(
     paint_minimal_media_btn(
         dc,
         brush,
+        vectors,
         btns.media_play,
         ExpandedAction::MediaPlayPause,
         model.media.is_playing,
@@ -292,6 +295,7 @@ pub(super) fn paint_home_media(
     paint_minimal_media_btn(
         dc,
         brush,
+        vectors,
         btns.media_next,
         ExpandedAction::MediaNext,
         model.media.is_playing,
@@ -325,68 +329,5 @@ pub(super) fn paint_home_media(
         btns.lyrics_btn,
         DWRITE_TEXT_ALIGNMENT_CENTER,
     )?;
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn paint_home_idle_left(
-    dc: &ID2D1DeviceContext,
-    brush: &ID2D1SolidColorBrush,
-    scratch: &mut Vec<u16>,
-    text_buf: &mut String,
-    formats: &TextFormats,
-    pill: RectF,
-    btns: &ExpandedButtons,
-    model: &IslandModel,
-    translucent: bool,
-    alpha: f32,
-    prim_col: ColorRgba,
-    sec_col: ColorRgba,
-) -> Result<()> {
-    draw_text(
-        dc,
-        scratch,
-        brush,
-        prim_col,
-        translucent,
-        &model.clock_text,
-        &formats.idle_clock,
-        RectF::new(pill.x + 20.0, pill.y + 62.0, 160.0, 36.0),
-        DWRITE_TEXT_ALIGNMENT_LEADING,
-    )?;
-    text_buf.clear();
-    let status = if model.media.has_media { "Pausado" } else { "Sin reproducción" };
-    let _ = write!(text_buf, "{status} · {}", model.theme.label());
-    draw_text(
-        dc,
-        scratch,
-        brush,
-        sec_col,
-        translucent,
-        text_buf,
-        &formats.sub,
-        RectF::new(pill.x + 20.0, pill.y + 98.0, 240.0, 20.0),
-        DWRITE_TEXT_ALIGNMENT_LEADING,
-    )?;
-    if let Some(ref clip) = model.recent_clip {
-        let idle_clip = RectF::new(
-            pill.x + 18.0,
-            pill.bottom() - 48.0,
-            btns.divider_x - 16.0 - (pill.x + 18.0),
-            26.0,
-        );
-        paint_recent_clip_pill(
-            dc,
-            brush,
-            scratch,
-            text_buf,
-            formats,
-            idle_clip,
-            &clip.preview_line(),
-            alpha,
-            prim_col,
-            sec_col,
-        );
-    }
     Ok(())
 }

@@ -1,6 +1,7 @@
 //! Modular 1:1 Screenshot Editor overlay layout & hit-testing (zero `dc.PushLayer`).
 
 mod bake;
+mod draw_cmds;
 mod painter;
 
 use ailand_core::{RectF, ShotEditorModel, ShotTool, SHOT_COLORS, SHOT_STROKES};
@@ -99,7 +100,7 @@ pub(super) fn compute_preselect_bar(
 }
 
 pub fn hit_test_screenshot_preselect(st: &ScreenshotViewState<'_>, px: f32, py: f32) -> Option<ShotAction> {
-    if st.selection.is_some() {
+    if st.selection.is_some() || !st.is_active_monitor {
         return None;
     }
     let bar = compute_preselect_bar(st.width_dip, st.ocr_mode, st.monitor_idx, st.monitor_count);
@@ -111,6 +112,7 @@ pub fn hit_test_screenshot_preselect(st: &ScreenshotViewState<'_>, px: f32, py: 
 
 pub(super) struct ToolbarLayout {
     pub container: RectF,
+    pub placed_above: bool,
     pub row1_tools: Vec<(ShotAction, &'static str, RectF)>,
     pub apply_crop: Option<RectF>,
     pub strokes: [(ShotAction, &'static str, RectF); 3],
@@ -153,11 +155,23 @@ pub(super) fn compute_toolbar_layout(
     let row2_w: f32 = r2_defs.iter().map(|i| i.2).sum::<f32>() + gap * 9.0 + pad * 2.0;
     let total_w = row1_w.max(row2_w);
     let bar_h = 70.0;
-    let bar_x = (sel.center_x() - total_w * 0.5).clamp(8.0, (screen_w - total_w - 8.0).max(8.0));
-    let bar_y = if sel.bottom() + bar_h + 14.0 <= screen_h {
-        sel.bottom() + 8.0
+
+    let zoom = ed.zoom.clamp(0.5, 4.0);
+    let (pan_x, pan_y) = ed.pan;
+    let vis = RectF::new(
+        sel.x * zoom + pan_x,
+        sel.y * zoom + pan_y,
+        sel.w * zoom,
+        sel.h * zoom,
+    );
+    let bar_x = (vis.center_x() - total_w * 0.5).clamp(8.0, (screen_w - total_w - 8.0).max(8.0));
+    let (bar_y, placed_above) = if vis.bottom() + bar_h + 14.0 <= screen_h {
+        ((vis.bottom() + 8.0).max(8.0), false)
     } else {
-        (sel.y - bar_h - 8.0).max(8.0)
+        (
+            (vis.y - bar_h - 8.0).clamp(8.0, (screen_h - bar_h - 8.0).max(8.0)),
+            true,
+        )
     };
 
     let y1 = bar_y + 7.0;
@@ -197,6 +211,7 @@ pub(super) fn compute_toolbar_layout(
 
     ToolbarLayout {
         container: RectF::new(bar_x, bar_y, total_w, bar_h),
+        placed_above,
         row1_tools,
         apply_crop,
         strokes,
@@ -220,4 +235,57 @@ pub fn hit_test_screenshot_toolbar(st: &ScreenshotViewState<'_>, px: f32, py: f3
     for (act, _, r) in &tb.colors { if r.contains(px, py) { return Some(*act); } }
     for (act, _, r, en) in &tb.row2 { if *en && r.contains(px, py) { return Some(*act); } }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preselect_hit_test_ignores_inactive_monitor() {
+        let ed = ShotEditorModel::new();
+        let bar = compute_preselect_bar(1920.0, false, 0, 2);
+        let btn = bar.buttons[0].2;
+        let inactive = ScreenshotViewState {
+            width_dip: 1920.0,
+            height_dip: 1080.0,
+            selection: None,
+            editor: &ed,
+            status: "",
+            hovered_window: None,
+            ocr_mode: false,
+            monitor_idx: 1,
+            monitor_count: 2,
+            is_active_monitor: false,
+            magnifier: None,
+        };
+        assert_eq!(hit_test_screenshot_preselect(&inactive, btn.center_x(), btn.center_y()), None);
+        let active = ScreenshotViewState { is_active_monitor: true, ..inactive };
+        assert_eq!(
+            hit_test_screenshot_preselect(&active, btn.center_x(), btn.center_y()),
+            Some(ShotAction::CaptureFullScreen)
+        );
+    }
+
+    #[test]
+    fn toolbar_follows_zoom_pan_and_flips_above_near_bottom() {
+        let mut ed = ShotEditorModel::new();
+        let sel = RectF::new(100.0, 100.0, 200.0, 120.0);
+        let base = compute_toolbar_layout(sel, 1920.0, 1080.0, &ed);
+        assert!(!base.placed_above);
+
+        ed.zoom = 2.0;
+        ed.pan = (40.0, 60.0);
+        let zoomed = compute_toolbar_layout(sel, 1920.0, 1080.0, &ed);
+        // vis.bottom() = (100 + 120) * 2 + 60 = 500 -> bar_y = 508
+        assert!((zoomed.container.y - 508.0).abs() < 0.5);
+        assert!(!zoomed.placed_above);
+
+        ed.zoom = 1.0;
+        ed.pan = (0.0, 0.0);
+        let bottom_sel = RectF::new(200.0, 820.0, 300.0, 240.0);
+        let above = compute_toolbar_layout(bottom_sel, 1920.0, 1080.0, &ed);
+        assert!(above.placed_above);
+        assert!(above.container.bottom() <= bottom_sel.y);
+    }
 }

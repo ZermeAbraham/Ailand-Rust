@@ -88,6 +88,16 @@ impl GameBarTab {
     }
 }
 
+/// Hovered interactive card inside `IslandState::GameBar`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GameBarHover {
+    #[default]
+    None,
+    Utility(usize),
+    Game(usize),
+    Discord(usize),
+}
+
 #[derive(Debug, Clone)]
 pub struct GameBarModel {
     pub active_tab: GameBarTab,
@@ -106,6 +116,7 @@ pub struct GameBarModel {
     pub focus_pop_spring: Spring1D,
     pub hover_close: bool,
     pub hover_tab: Option<GameBarTab>,
+    pub hover_item: GameBarHover,
 }
 
 impl Default for GameBarModel {
@@ -133,6 +144,7 @@ impl GameBarModel {
             focus_pop_spring: Spring1D::new(1.0),
             hover_close: false,
             hover_tab: None,
+            hover_item: GameBarHover::None,
         }
     }
 
@@ -149,6 +161,7 @@ impl GameBarModel {
         let cur = tabs.iter().position(|&t| t == self.active_tab).unwrap_or(0) as i32;
         let next = (cur + delta).rem_euclid(tabs.len() as i32) as usize;
         self.active_tab = tabs[next];
+        self.hover_item = GameBarHover::None;
         self.pulse_focus();
     }
 

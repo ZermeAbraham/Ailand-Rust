@@ -1,15 +1,17 @@
-//! Minimalist Home media transport buttons.
+//! Minimalist Home media transport buttons using smooth `ID2D1PathGeometry` triangles.
 
 use ailand_core::{ColorRgba, ExpandedAction, RectF};
 use windows::Win32::Graphics::Direct2D::{ID2D1DeviceContext, ID2D1SolidColorBrush, D2D1_ELLIPSE};
-use windows_numerics::Vector2;
+use windows_numerics::{Matrix3x2, Vector2};
 
-use crate::draw::{rounded_rect, set_color, to_d2d_rect};
+use crate::d2d::VectorAssets;
+use crate::draw::{rounded_rect, set_color};
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn paint_minimal_media_btn(
     dc: &ID2D1DeviceContext,
     brush: &ID2D1SolidColorBrush,
+    vectors: &VectorAssets,
     rect: RectF,
     kind: ExpandedAction,
     is_playing: bool,
@@ -50,6 +52,7 @@ pub(super) fn paint_minimal_media_btn(
     };
     let cx = rect.center_x();
     let cy = rect.center_y();
+    let xlate = Matrix3x2 { M11: 1.0, M12: 0.0, M21: 0.0, M22: 1.0, M31: cx, M32: cy };
     unsafe {
         match kind {
             ExpandedAction::MediaPlayPause if is_playing => {
@@ -57,27 +60,22 @@ pub(super) fn paint_minimal_media_btn(
                 dc.FillRoundedRectangle(&rounded_rect(RectF::new(cx + 1.6, cy - 5.4, 2.8, 10.8), 1.0), fg);
             }
             ExpandedAction::MediaPlayPause => {
-                for k in 0..5 {
-                    let t = k as f32 / 4.0;
-                    let h = 11.2 * (1.0 - t * 0.80);
-                    dc.FillRectangle(&to_d2d_rect(RectF::new(cx - 3.6 + t * 7.2, cy - h * 0.5, 2.0, h)), fg);
-                }
+                let xform = Matrix3x2 { M11: 1.0, M12: 0.0, M21: 0.0, M22: 1.0, M31: cx + 0.6, M32: cy };
+                dc.SetTransform(&xform);
+                dc.FillGeometry(&vectors.play_tri, fg, None);
+                dc.SetTransform(&Matrix3x2::identity());
             }
             ExpandedAction::MediaPrev => {
                 dc.FillRoundedRectangle(&rounded_rect(RectF::new(cx - 5.0, cy - 4.5, 2.0, 9.0), 0.8), fg);
-                for k in 0..4 {
-                    let t = k as f32 / 3.0;
-                    let h = 8.4 * (1.0 - t * 0.78);
-                    dc.FillRectangle(&to_d2d_rect(RectF::new(cx + 3.0 - t * 5.2, cy - h * 0.5, 1.8, h)), fg);
-                }
+                dc.SetTransform(&xlate);
+                dc.FillGeometry(&vectors.prev_tri, fg, None);
+                dc.SetTransform(&Matrix3x2::identity());
             }
             ExpandedAction::MediaNext => {
                 dc.FillRoundedRectangle(&rounded_rect(RectF::new(cx + 3.0, cy - 4.5, 2.0, 9.0), 0.8), fg);
-                for k in 0..4 {
-                    let t = k as f32 / 3.0;
-                    let h = 8.4 * (1.0 - t * 0.78);
-                    dc.FillRectangle(&to_d2d_rect(RectF::new(cx - 4.8 + t * 5.2, cy - h * 0.5, 1.8, h)), fg);
-                }
+                dc.SetTransform(&xlate);
+                dc.FillGeometry(&vectors.next_tri, fg, None);
+                dc.SetTransform(&Matrix3x2::identity());
             }
             _ => {}
         }

@@ -1,7 +1,7 @@
 //! Direct2D painter for the 1:1 Screenshot Editor, window highlight, 11×11 magnifier /
 //! `#RRGGBB` eyedropper, OCR mode, and floating Pin windows (zero `dc.PushLayer`).
 
-use ailand_core::{ColorRgba, RectF, ShotCmd, ShotTool};
+use ailand_core::{ColorRgba, MediaArtwork, RectF, ShotTool};
 use windows::core::Result;
 use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
 use windows::Win32::Graphics::Direct2D::{
@@ -13,9 +13,10 @@ use windows::Win32::Graphics::DirectWrite::{
 };
 use windows_numerics::{Matrix3x2, Vector2};
 
-use crate::d2d::D2dContext;
+use crate::d2d::{AlignedFormat, D2dContext};
 use crate::draw::{rounded_rect as rr, set_color as col, to_d2d_rect as to_r};
 
+use super::draw_cmds::{draw_cmd, draw_shot_text};
 use super::{
     compute_preselect_bar, compute_toolbar_layout, MagnifierPatch, ScreenshotViewState, ShotAction,
 };
@@ -27,7 +28,7 @@ fn draw_txt(
     b: &ID2D1SolidColorBrush,
     c: ColorRgba,
     s: &str,
-    fmt: &windows::Win32::Graphics::DirectWrite::IDWriteTextFormat,
+    fmt: &AlignedFormat,
     r: RectF,
     center: bool,
 ) {
@@ -49,7 +50,7 @@ fn draw_magnifier(
     dc: &ID2D1DeviceContext,
     scratch: &mut Vec<u16>,
     b: &ID2D1SolidColorBrush,
-    fmt: &windows::Win32::Graphics::DirectWrite::IDWriteTextFormat,
+    fmt: &AlignedFormat,
     mag: &MagnifierPatch,
     screen_w: f32,
     screen_h: f32,
@@ -94,75 +95,15 @@ fn draw_magnifier(
     draw_txt(dc, scratch, b, ColorRgba::from_hex(0xFFFFFF, 0.98), &info, fmt, RectF::new(ox + 22.0, oy + box_sz + 1.0, total_w - 26.0, panel_h), false);
 }
 
-fn draw_cmd(
-    dc: &ID2D1DeviceContext,
-    scratch: &mut Vec<u16>,
-    b: &ID2D1SolidColorBrush,
-    fmt: &windows::Win32::Graphics::DirectWrite::IDWriteTextFormat,
-    cmd: &ShotCmd,
-) {
-    unsafe {
-        match cmd {
-            ShotCmd::Pen { points, color, width } => {
-                let c = ColorRgba::from_hex(*color, 0.98);
-                for pair in points.windows(2) {
-                    dc.DrawLine(Vector2 { X: pair[0].0, Y: pair[0].1 }, Vector2 { X: pair[1].0, Y: pair[1].1 }, col(b, c), *width, None);
-                }
-            }
-            ShotCmd::Highlight { points, color, width } => {
-                let c = ColorRgba::from_hex(*color, 0.34);
-                for pair in points.windows(2) {
-                    dc.DrawLine(Vector2 { X: pair[0].0, Y: pair[0].1 }, Vector2 { X: pair[1].0, Y: pair[1].1 }, col(b, c), *width * 3.0, None);
-                }
-            }
-            ShotCmd::Rect { rect, color, width } => {
-                dc.DrawRectangle(&to_r(*rect), col(b, ColorRgba::from_hex(*color, 0.96)), *width, None);
-            }
-            ShotCmd::Arrow { x0, y0, x1, y1, color, width } => {
-                let c = ColorRgba::from_hex(*color, 0.98);
-                dc.DrawLine(Vector2 { X: *x0, Y: *y0 }, Vector2 { X: *x1, Y: *y1 }, col(b, c), *width, None);
-                let ang = (y1 - y0).atan2(x1 - x0);
-                let len = (*width * 3.8).max(12.0);
-                dc.DrawLine(Vector2 { X: *x1, Y: *y1 }, Vector2 { X: x1 - len * (ang - 0.5).cos(), Y: y1 - len * (ang - 0.5).sin() }, col(b, c), *width, None);
-                dc.DrawLine(Vector2 { X: *x1, Y: *y1 }, Vector2 { X: x1 - len * (ang + 0.5).cos(), Y: y1 - len * (ang + 0.5).sin() }, col(b, c), *width, None);
-            }
-            ShotCmd::Blur { rect, block_size } => {
-                // Cap mosaic grid to <= ~144 rectangles so WARP stays silky smooth.
-                let adaptive = ((rect.w.max(1.0) * rect.h.max(1.0)) / 144.0).sqrt();
-                let bs = adaptive.max((*block_size).max(8) as f32).clamp(8.0, 28.0);
-                let mut py = rect.y;
-                let mut row = 0u32;
-                while py < rect.bottom() {
-                    let bh = bs.min(rect.bottom() - py);
-                    let mut px = rect.x;
-                    let mut col_i = 0u32;
-                    while px < rect.right() {
-                        let bw = bs.min(rect.right() - px);
-                        let shade = if (row + col_i).is_multiple_of(2) { 0.42 } else { 0.58 };
-                        dc.FillRectangle(&to_r(RectF::new(px, py, bw, bh)), col(b, ColorRgba::from_hex(0x1E222E, shade)));
-                        px += bs;
-                        col_i += 1;
-                    }
-                    py += bs;
-                    row += 1;
-                }
-                dc.DrawRectangle(&to_r(*rect), col(b, ColorRgba::new(1.0, 1.0, 1.0, 0.35)), 1.0, None);
-            }
-            ShotCmd::Step { x, y, number, color, radius } => {
-                let ell = D2D1_ELLIPSE { point: Vector2 { X: *x, Y: *y }, radiusX: *radius, radiusY: *radius };
-                dc.FillEllipse(&ell, col(b, ColorRgba::from_hex(*color, 0.98)));
-                dc.DrawEllipse(&ell, col(b, ColorRgba::new(1.0, 1.0, 1.0, 0.95)), 1.4, None);
-                draw_txt(dc, scratch, b, ColorRgba::new(1.0, 1.0, 1.0, 1.0), &number.to_string(), fmt, RectF::new(x - radius, y - radius, radius * 2.0, radius * 2.0), true);
-            }
-            ShotCmd::Text { x, y, text, color, .. } => {
-                draw_txt(dc, scratch, b, ColorRgba::from_hex(*color, 0.99), text, fmt, RectF::new(*x, *y - 11.0, 380.0, 24.0), false);
-            }
-        }
-    }
-}
-
-pub fn paint_screenshot_frame(d2d: &mut D2dContext, st: &ScreenshotViewState<'_>) -> Result<()> {
+pub fn paint_screenshot_frame(
+    d2d: &mut D2dContext,
+    bg_art: Option<&MediaArtwork>,
+    st: &ScreenshotViewState<'_>,
+) -> Result<()> {
     let dc = &d2d.dc;
+    let factory = &d2d.shared.d2d_factory;
+    let dwrite = &d2d.shared.dwrite;
+    let stroke = &d2d.shared.vectors.round_stroke;
     let brush = &d2d.solid_brush;
     let scratch = &mut d2d.utf16_scratch;
     let f = &d2d.formats;
@@ -183,7 +124,6 @@ pub fn paint_screenshot_frame(d2d: &mut D2dContext, st: &ScreenshotViewState<'_>
                     dc.Clear(Some(&D2D1_COLOR_F { r: 0.06, g: 0.07, b: 0.10, a: 1.0 }));
                 }
                 if st.is_active_monitor {
-                    // Subtle active-monitor border + dim so moving cursor immediately shows target screen.
                     if let Some(win_r) = st.hovered_window {
                         draw_outer_dim(dc, brush, st.width_dip, st.height_dip, win_r, dim.with_alpha(0.38));
                         dc.DrawRectangle(&to_r(win_r), col(brush, accent.with_alpha(0.65)), 1.6, None);
@@ -217,12 +157,11 @@ pub fn paint_screenshot_frame(d2d: &mut D2dContext, st: &ScreenshotViewState<'_>
                         draw_magnifier(dc, scratch, brush, &f.tiny, mag, st.width_dip, st.height_dip, None, accent);
                     }
                 } else {
-                    // Inactive monitor gently dimmed; moving cursor onto it activates it instantly!
                     dc.FillRectangle(&to_r(RectF::new(0.0, 0.0, st.width_dip, st.height_dip)), col(brush, dim.with_alpha(0.58)));
                 }
             }
             Some(sel) => {
-                let zoom = st.editor.zoom.clamp(1.0, 4.0);
+                let zoom = st.editor.zoom.clamp(0.5, 4.0);
                 let (pan_x, pan_y) = st.editor.pan;
                 let has_xform = (zoom - 1.0).abs() > 0.001 || pan_x.abs() > 0.1 || pan_y.abs() > 0.1;
                 dc.Clear(Some(&D2D1_COLOR_F { r: 0.04, g: 0.05, b: 0.07, a: 1.0 }));
@@ -235,11 +174,29 @@ pub fn paint_screenshot_frame(d2d: &mut D2dContext, st: &ScreenshotViewState<'_>
                 }
                 draw_outer_dim(dc, brush, st.width_dip, st.height_dip, sel, dim);
                 dc.DrawRectangle(&to_r(sel), col(brush, if st.ocr_mode { accent } else { ColorRgba::new(1.0, 1.0, 1.0, 0.90) }), 1.4 / zoom, None);
-                for cmd in &st.editor.undo_stack { draw_cmd(dc, scratch, brush, &f.label, cmd); }
-                if let Some(ref active) = st.editor.active_cmd { draw_cmd(dc, scratch, brush, &f.label, active); }
-                if let Some((tx, ty, ref txt)) = st.editor.text_editing {
-                    draw_txt(dc, scratch, brush, ColorRgba::from_hex(st.editor.active_color_hex(), 1.0), &format!("{txt}▏"), &f.label, RectF::new(tx, ty - 11.0, 380.0, 24.0), false);
+
+                // Clip annotations cleanly to `sel` without `PushLayer`.
+                let has_clip = sel.w >= 1.0 && sel.h >= 1.0;
+                if has_clip {
+                    dc.PushAxisAlignedClip(&to_r(sel), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
                 }
+                for cmd in &st.editor.undo_stack {
+                    draw_cmd(dc, factory, dwrite, stroke, scratch, brush, bg_art, st.width_dip, st.height_dip, cmd);
+                }
+                if let Some(ref active) = st.editor.active_cmd {
+                    draw_cmd(dc, factory, dwrite, stroke, scratch, brush, bg_art, st.width_dip, st.height_dip, active);
+                }
+                if let Some((tx, ty, ref txt)) = st.editor.text_editing {
+                    let edit_sz = 14.0 + st.editor.stroke_idx as f32 * 3.0;
+                    draw_shot_text(
+                        dc, dwrite, scratch, brush, tx, ty, &format!("{txt}▏"),
+                        st.editor.active_color_hex(), edit_sz, st.width_dip, st.height_dip,
+                    );
+                }
+                if has_clip {
+                    dc.PopAxisAlignedClip();
+                }
+
                 if let Some(cr) = st.editor.crop_rect {
                     dc.DrawRectangle(&to_r(cr), col(brush, ColorRgba::from_hex(0x38BDF8, 0.98)), 1.6 / zoom, None);
                 }
@@ -287,7 +244,12 @@ pub fn paint_screenshot_frame(d2d: &mut D2dContext, st: &ScreenshotViewState<'_>
                         draw_txt(dc, scratch, brush, if *enabled { prim } else { muted }, lbl, &f.tiny, *r, true);
                     }
                     if !st.status.is_empty() && st.editor.tool != ShotTool::Select {
-                        let sr = RectF::new(tb.container.x, (tb.container.bottom() + 4.0).min(st.height_dip - 22.0), tb.container.w, 18.0);
+                        let sy = if tb.placed_above || tb.container.bottom() + 24.0 > st.height_dip {
+                            (tb.container.y - 22.0).max(4.0)
+                        } else {
+                            tb.container.bottom() + 4.0
+                        };
+                        let sr = RectF::new(tb.container.x, sy, tb.container.w, 18.0);
                         draw_txt(dc, scratch, brush, prim, st.status, &f.tiny, sr, true);
                     }
                 }

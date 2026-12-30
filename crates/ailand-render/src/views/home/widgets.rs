@@ -5,7 +5,9 @@ use std::fmt::Write;
 
 use ailand_core::{wmo_to_icon, ColorRgba, ExpandedAction, ExpandedButtons, IslandModel, RectF};
 use windows::core::Result;
-use windows::Win32::Graphics::Direct2D::{ID2D1DeviceContext, ID2D1SolidColorBrush};
+use windows::Win32::Graphics::Direct2D::{
+    ID2D1DeviceContext, ID2D1PathGeometry, ID2D1SolidColorBrush,
+};
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
 };
@@ -18,6 +20,7 @@ use crate::views::weather_icon::paint_weather_icon;
 pub(super) fn paint_home_right_pane(
     dc: &ID2D1DeviceContext,
     brush: &ID2D1SolidColorBrush,
+    moon_geom: &ID2D1PathGeometry,
     scratch: &mut Vec<u16>,
     text_buf: &mut String,
     formats: &TextFormats,
@@ -33,6 +36,7 @@ pub(super) fn paint_home_right_pane(
             paint_weather_icon(
                 dc,
                 brush,
+                moon_geom,
                 btns.weather_box.x + 14.0,
                 btns.weather_box.center_y(),
                 9.5,
@@ -49,7 +53,7 @@ pub(super) fn paint_home_right_pane(
                 translucent,
                 text_buf,
                 &formats.weather_hero,
-                RectF::new(btns.weather_box.x + 32.0, btns.weather_box.y, 56.0, btns.weather_box.h),
+                RectF::new(btns.weather_box.x + 28.0, btns.weather_box.y, 56.0, btns.weather_box.h),
                 DWRITE_TEXT_ALIGNMENT_LEADING,
             )?;
             draw_text(
@@ -61,9 +65,9 @@ pub(super) fn paint_home_right_pane(
                 &w.city,
                 &formats.tiny,
                 RectF::new(
-                    btns.weather_box.x + 78.0,
+                    btns.weather_box.x + 88.0,
                     btns.weather_box.y,
-                    btns.weather_box.w - 80.0,
+                    (btns.weather_box.w - 90.0).max(24.0),
                     btns.weather_box.h,
                 ),
                 DWRITE_TEXT_ALIGNMENT_TRAILING,
@@ -95,7 +99,11 @@ pub(super) fn paint_home_right_pane(
         )?;
     }
 
-    let show_top_pill = !model.media.has_media || model.settings.mod_shelf;
+    let show_top_pill = if model.media.has_media {
+        model.settings.mod_shelf
+    } else {
+        model.settings.mod_gaming
+    };
     if show_top_pill {
         let top_hov = model.hovered_action
             == Some(if model.media.has_media {
@@ -151,6 +159,7 @@ pub(super) fn paint_home_right_pane(
                     formats,
                     btns.right_pill_bottom,
                     &clip.preview_line(),
+                    model.settings.mod_shelf,
                     alpha,
                     prim_col,
                     sec_col,
@@ -230,6 +239,7 @@ pub(super) fn paint_recent_clip_pill(
     formats: &TextFormats,
     rect: RectF,
     preview: &str,
+    show_shelf: bool,
     alpha: f32,
     prim: ColorRgba,
     sec: ColorRgba,
@@ -242,6 +252,7 @@ pub(super) fn paint_recent_clip_pill(
     }
     text_buf.clear();
     let _ = write!(text_buf, "Clip: {preview}");
+    let text_right_pad = if show_shelf { 72.0 } else { 36.0 };
     let _ = draw_text(
         dc,
         scratch,
@@ -250,17 +261,19 @@ pub(super) fn paint_recent_clip_pill(
         false,
         text_buf,
         &formats.tiny,
-        RectF::new(rect.x + 10.0, rect.y, rect.w - 72.0, rect.h),
+        RectF::new(rect.x + 10.0, rect.y, (rect.w - text_right_pad).max(40.0), rect.h),
         DWRITE_TEXT_ALIGNMENT_LEADING,
     );
     let close_r = RectF::new(rect.right() - 22.0, rect.center_y() - 9.0, 18.0, 18.0);
-    let shelf_r = RectF::new(close_r.x - 36.0, rect.center_y() - 9.0, 34.0, 18.0);
-    unsafe {
-        dc.FillRoundedRectangle(
-            &rounded_rect(shelf_r, 6.0),
-            set_color(brush, ColorRgba::new(1.0, 1.0, 1.0, 0.10 * alpha)),
-        );
+    if show_shelf {
+        let shelf_r = RectF::new(close_r.x - 36.0, rect.center_y() - 9.0, 34.0, 18.0);
+        unsafe {
+            dc.FillRoundedRectangle(
+                &rounded_rect(shelf_r, 6.0),
+                set_color(brush, ColorRgba::new(1.0, 1.0, 1.0, 0.10 * alpha)),
+            );
+        }
+        let _ = draw_text(dc, scratch, brush, sec, false, "+Est", &formats.tiny, shelf_r, DWRITE_TEXT_ALIGNMENT_CENTER);
     }
-    let _ = draw_text(dc, scratch, brush, sec, false, "+Est", &formats.tiny, shelf_r, DWRITE_TEXT_ALIGNMENT_CENTER);
     let _ = draw_text(dc, scratch, brush, sec, false, "×", &formats.sub, close_r, DWRITE_TEXT_ALIGNMENT_CENTER);
 }

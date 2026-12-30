@@ -69,6 +69,7 @@ pub(super) struct SettingsWinState {
     pub(super) gamepad_summary: String,
     pub(super) start_with_windows: bool,
     pub(super) smooth_lite_active: bool,
+    pub(super) displays_scroll: usize,
     pub(super) hotkey_scroll: usize,
     pub(super) integrations_scroll: usize,
     pub(super) editing_field: Option<SettingsTextField>,
@@ -104,6 +105,7 @@ impl SettingsWinState {
             gamepad_summary: &self.gamepad_summary,
             start_with_windows: self.start_with_windows,
             smooth_lite_active: self.smooth_lite_active,
+            displays_scroll: self.displays_scroll,
             hotkey_scroll: self.hotkey_scroll,
             integrations_scroll: self.integrations_scroll,
             editing_field: self.editing_field,
@@ -245,14 +247,16 @@ impl SettingsWindow {
                 None,
             )?
         };
-        let use_hb = BOOL::from(true);
-        unsafe {
-            let _ = DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_USE_HOSTBACKDROPBRUSH,
-                (&use_hb as *const BOOL).cast(),
-                std::mem::size_of::<BOOL>() as u32,
-            );
+        if ailand_render::is_windows_11_or_later() {
+            let use_hb = BOOL::from(true);
+            unsafe {
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_USE_HOSTBACKDROPBRUSH,
+                    (&use_hb as *const BOOL).cast(),
+                    std::mem::size_of::<BOOL>() as u32,
+                );
+            }
         }
 
         let render = match RenderEngine::new_shared(
@@ -285,6 +289,7 @@ impl SettingsWindow {
             gamepad_summary: init.gamepad_summary,
             start_with_windows: init.start_with_windows,
             smooth_lite_active: init.smooth_lite_active,
+            displays_scroll: 0,
             hotkey_scroll: 0,
             integrations_scroll: 0,
             editing_field: None,
@@ -317,6 +322,8 @@ impl SettingsWindow {
                 st.settings = data.settings;
                 st.island_monitor_label = data.island_monitor_label;
                 st.profiles = data.profiles;
+                let max_disp = st.profiles.len().saturating_sub(ailand_render::DISPLAYS_VISIBLE_PROFILES);
+                st.displays_scroll = st.displays_scroll.min(max_disp);
                 st.displays = list_displays();
                 st.playnite_found = find_playnite_exe(&st.settings.playnite_path).is_some();
                 st.discord_online = is_discord_ipc_available();

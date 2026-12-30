@@ -1,14 +1,18 @@
 //! Shared vector weather icons used by `compact`, `home`, and `weather`.
 
 use ailand_core::{ColorRgba, RectF, WeatherIcon};
-use windows::Win32::Graphics::Direct2D::{ID2D1DeviceContext, ID2D1SolidColorBrush, D2D1_ELLIPSE};
-use windows_numerics::Vector2;
+use windows::Win32::Graphics::Direct2D::{
+    ID2D1DeviceContext, ID2D1PathGeometry, ID2D1SolidColorBrush, D2D1_ELLIPSE,
+};
+use windows_numerics::{Matrix3x2, Vector2};
 
 use super::{rounded_rect, set_color};
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn paint_weather_icon(
     dc: &ID2D1DeviceContext,
     brush: &ID2D1SolidColorBrush,
+    moon_geom: &ID2D1PathGeometry,
     cx: f32,
     cy: f32,
     r: f32,
@@ -45,22 +49,10 @@ pub(super) fn paint_weather_icon(
             }
         }
         WeatherIcon::Moon => unsafe {
-            dc.FillEllipse(
-                &D2D1_ELLIPSE {
-                    point: Vector2 { X: cx, Y: cy },
-                    radiusX: r * 0.62,
-                    radiusY: r * 0.62,
-                },
-                set_color(brush, moon_col),
-            );
-            dc.FillEllipse(
-                &D2D1_ELLIPSE {
-                    point: Vector2 { X: cx + r * 0.28, Y: cy - r * 0.18 },
-                    radiusX: r * 0.48,
-                    radiusY: r * 0.48,
-                },
-                set_color(brush, ColorRgba::new(0.05, 0.06, 0.10, 0.88 * alpha)),
-            );
+            let xform = Matrix3x2 { M11: r, M12: 0.0, M21: 0.0, M22: r, M31: cx, M32: cy };
+            dc.SetTransform(&xform);
+            dc.FillGeometry(moon_geom, set_color(brush, moon_col), None);
+            dc.SetTransform(&Matrix3x2::identity());
         },
         WeatherIcon::Partly => {
             unsafe {

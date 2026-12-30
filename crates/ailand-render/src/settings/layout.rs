@@ -1,8 +1,17 @@
-//! Layout rectangles and hit-testing for the native 7-section Ailand Settings window.
+//! Shared layout rectangles and strict hit-testing for the native 7-section Settings window.
+//! All interactive rects are defined once here so painter and hit-tester cannot drift.
 
 use ailand_core::{HotkeyAction, RectF, SettingsSection, ThemeId, SETTINGS_WIN_H, SETTINGS_WIN_W};
 
-use super::{integrations, SettingsAction, HOTKEY_VISIBLE_ROWS};
+use super::{integrations_layout, SettingsAction, DISPLAYS_VISIBLE_PROFILES, HOTKEY_VISIBLE_ROWS};
+
+pub(crate) struct DisplayProfileRects {
+    pub row: RectF,
+    pub apply: RectF,
+    pub tv: RectF,
+    pub desktop: RectF,
+    pub delete: RectF,
+}
 
 pub fn settings_tab_rects() -> [(SettingsSection, RectF); 7] {
     let widths = [52.0, 68.0, 62.0, 58.0, 82.0, 48.0, 56.0];
@@ -24,29 +33,66 @@ pub fn settings_min_rect() -> RectF {
     RectF::new(SETTINGS_WIN_W - 76.0, 14.0, 28.0, 28.0)
 }
 
+#[inline]
 pub(crate) fn row_rect(idx: usize) -> RectF {
     RectF::new(24.0, 106.0 + idx as f32 * 52.0, SETTINGS_WIN_W - 48.0, 48.0)
 }
 
+#[inline]
 pub(crate) fn general_row_rect(idx: usize) -> RectF {
     RectF::new(24.0, 99.0 + idx as f32 * 47.0, SETTINGS_WIN_W - 48.0, 44.0)
 }
 
+#[inline]
 pub(crate) fn general_toggle_rect(idx: usize) -> RectF {
     let r = general_row_rect(idx);
     RectF::new(r.right() - 40.0, r.center_y() - 10.0, 38.0, 20.0)
 }
 
+#[inline]
 pub(crate) fn row_toggle_rect(idx: usize) -> RectF {
     let r = row_rect(idx);
     RectF::new(r.right() - 40.0, r.center_y() - 10.0, 38.0, 20.0)
 }
 
+#[inline]
+pub(crate) fn toggle_hit_rect(r: RectF) -> RectF {
+    RectF::new(r.x - 3.0, r.y - 3.0, r.w + 6.0, r.h + 6.0)
+}
+
+#[inline]
 pub(crate) fn row_pill_rect(idx: usize, w: f32) -> RectF {
     let r = row_rect(idx);
     RectF::new(r.right() - w, r.center_y() - 12.0, w, 24.0)
 }
 
+#[inline]
+pub(crate) fn appearance_theme_rect(idx: usize) -> RectF {
+    let tw = (SETTINGS_WIN_W - 48.0 - 24.0) / 3.0;
+    RectF::new(24.0 + idx as f32 * (tw + 12.0), 116.0, tw, 86.0)
+}
+
+#[inline]
+pub(crate) fn displays_header_rects() -> (RectF, RectF, RectF, RectF) {
+    (
+        RectF::new(24.0, 104.0, 148.0, 28.0),
+        RectF::new(182.0, 104.0, 184.0, 28.0),
+        RectF::new(24.0, 138.0, 210.0, 26.0),
+        RectF::new(244.0, 138.0, 122.0, 26.0),
+    )
+}
+
+#[inline]
+pub(crate) fn display_profile_rects(vis_idx: usize) -> DisplayProfileRects {
+    let row = RectF::new(24.0, 176.0 + vis_idx as f32 * 50.0, SETTINGS_WIN_W - 48.0, 44.0);
+    let delete = RectF::new(row.right() - 26.0, row.center_y() - 12.0, 24.0, 24.0);
+    let desktop = RectF::new(delete.x - 74.0, row.center_y() - 12.0, 68.0, 24.0);
+    let tv = RectF::new(desktop.x - 48.0, row.center_y() - 12.0, 42.0, 24.0);
+    let apply = RectF::new(tv.x - 66.0, row.center_y() - 12.0, 60.0, 24.0);
+    DisplayProfileRects { row, apply, tv, desktop, delete }
+}
+
+#[inline]
 pub(crate) fn hotkey_row_rects(vis_idx: usize) -> (RectF, RectF, RectF) {
     let r = row_rect(vis_idx);
     let clr = RectF::new(r.right() - 26.0, r.center_y() - 12.0, 24.0, 24.0);
@@ -54,13 +100,21 @@ pub(crate) fn hotkey_row_rects(vis_idx: usize) -> (RectF, RectF, RectF) {
     (r, pill, clr)
 }
 
+#[inline]
 pub(crate) fn hotkey_reset_rect() -> RectF {
     RectF::new(SETTINGS_WIN_W - 24.0 - 188.0, SETTINGS_WIN_H - 76.0, 188.0, 26.0)
 }
 
+#[inline]
+pub(crate) fn system_update_btn_rect() -> RectF {
+    RectF::new(24.0, SETTINGS_WIN_H - 78.0, 174.0, 26.0)
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn hit_test_settings(
     section: SettingsSection,
     profile_count: usize,
+    displays_scroll: usize,
     hotkey_scroll: usize,
     integrations_scroll: usize,
     px: f32,
@@ -79,61 +133,75 @@ pub fn hit_test_settings(
     }
     match section {
         SettingsSection::General => {
-            if general_row_rect(0).contains(px, py) { return Some(SettingsAction::ToggleHoverOpen); }
-            if general_row_rect(1).contains(px, py) { return Some(SettingsAction::ToggleAutoClose); }
-            if general_row_rect(2).contains(px, py) { return Some(SettingsAction::ToggleSmartBrowserPeek); }
-            if general_row_rect(3).contains(px, py) { return Some(SettingsAction::ToggleOledCare); }
-            if general_row_rect(4).contains(px, py) { return Some(SettingsAction::ToggleGameHide); }
-            if general_row_rect(5).contains(px, py) { return Some(SettingsAction::ToggleAppLaunchAnimations); }
-            if general_row_rect(6).contains(px, py) { return Some(SettingsAction::ToggleHaptics); }
+            let acts = [
+                SettingsAction::ToggleHoverOpen,
+                SettingsAction::ToggleAutoClose,
+                SettingsAction::ToggleSmartBrowserPeek,
+                SettingsAction::ToggleOledCare,
+                SettingsAction::ToggleGameHide,
+                SettingsAction::ToggleAppLaunchAnimations,
+                SettingsAction::ToggleHaptics,
+            ];
+            for (i, act) in acts.into_iter().enumerate() {
+                if toggle_hit_rect(general_toggle_rect(i)).contains(px, py) {
+                    return Some(act);
+                }
+            }
         }
         SettingsSection::Appearance => {
-            let tw = (SETTINGS_WIN_W - 48.0 - 24.0) / 3.0;
             for (i, id) in ThemeId::ALL.into_iter().enumerate() {
-                if RectF::new(24.0 + i as f32 * (tw + 12.0), 116.0, tw, 86.0).contains(px, py) {
+                if appearance_theme_rect(i).contains(px, py) {
                     return Some(SettingsAction::SetTheme(id));
                 }
             }
-            if row_rect(2).contains(px, py) { return Some(SettingsAction::ToggleShowLyrics); }
-            if row_rect(3).contains(px, py) { return Some(SettingsAction::ToggleAudioWaves); }
-            if row_rect(4).contains(px, py) { return Some(SettingsAction::CycleAuraIntensity); }
-            if row_rect(5).contains(px, py) { return Some(SettingsAction::CycleClipImages); }
+            if toggle_hit_rect(row_toggle_rect(2)).contains(px, py) {
+                return Some(SettingsAction::ToggleShowLyrics);
+            }
+            if toggle_hit_rect(row_toggle_rect(3)).contains(px, py) {
+                return Some(SettingsAction::ToggleAudioWaves);
+            }
+            if row_pill_rect(4, 62.0).contains(px, py) {
+                return Some(SettingsAction::CycleAuraIntensity);
+            }
+            if row_pill_rect(5, 62.0).contains(px, py) {
+                return Some(SettingsAction::CycleClipImages);
+            }
         }
         SettingsSection::Displays => {
-            if RectF::new(24.0, 104.0, 148.0, 28.0).contains(px, py) {
-                return Some(SettingsAction::ToggleHdrAll);
-            }
-            if RectF::new(182.0, 104.0, 184.0, 28.0).contains(px, py) {
-                return Some(SettingsAction::CaptureProfile);
-            }
-            if RectF::new(24.0, 138.0, 210.0, 26.0).contains(px, py) {
-                return Some(SettingsAction::CycleIslandMonitor);
-            }
-            if RectF::new(244.0, 138.0, 122.0, 26.0).contains(px, py) {
-                return Some(SettingsAction::RecenterIsland);
-            }
-            for i in 0..profile_count.min(4) {
-                let pr = RectF::new(24.0, 176.0 + i as f32 * 50.0, SETTINGS_WIN_W - 48.0, 44.0);
-                let del_r = RectF::new(pr.right() - 26.0, pr.center_y() - 12.0, 24.0, 24.0);
-                let desk_r = RectF::new(del_r.x - 74.0, pr.center_y() - 12.0, 68.0, 24.0);
-                let tv_r = RectF::new(desk_r.x - 48.0, pr.center_y() - 12.0, 42.0, 24.0);
-                let app_r = RectF::new(tv_r.x - 66.0, pr.center_y() - 12.0, 60.0, 24.0);
-                if del_r.contains(px, py) { return Some(SettingsAction::DeleteProfile(i)); }
-                if desk_r.contains(px, py) { return Some(SettingsAction::SetDesktopProfile(i)); }
-                if tv_r.contains(px, py) { return Some(SettingsAction::SetTvProfile(i)); }
-                if app_r.contains(px, py) { return Some(SettingsAction::ApplyProfile(i)); }
+            let (hdr_r, cap_r, mon_r, rec_r) = displays_header_rects();
+            if hdr_r.contains(px, py) { return Some(SettingsAction::ToggleHdrAll); }
+            if cap_r.contains(px, py) { return Some(SettingsAction::CaptureProfile); }
+            if mon_r.contains(px, py) { return Some(SettingsAction::CycleIslandMonitor); }
+            if rec_r.contains(px, py) { return Some(SettingsAction::RecenterIsland); }
+            let sc = displays_scroll.min(profile_count.saturating_sub(DISPLAYS_VISIBLE_PROFILES));
+            let vis_n = profile_count.saturating_sub(sc).min(DISPLAYS_VISIBLE_PROFILES);
+            for vis in 0..vis_n {
+                let real_idx = sc + vis;
+                let pr = display_profile_rects(vis);
+                if pr.delete.contains(px, py) { return Some(SettingsAction::DeleteProfile(real_idx)); }
+                if pr.desktop.contains(px, py) { return Some(SettingsAction::SetDesktopProfile(real_idx)); }
+                if pr.tv.contains(px, py) { return Some(SettingsAction::SetTvProfile(real_idx)); }
+                if pr.apply.contains(px, py) { return Some(SettingsAction::ApplyProfile(real_idx)); }
             }
         }
         SettingsSection::Modules => {
-            if row_rect(0).contains(px, py) { return Some(SettingsAction::ToggleModClipboard); }
-            if row_rect(1).contains(px, py) { return Some(SettingsAction::ToggleModShelf); }
-            if row_rect(2).contains(px, py) { return Some(SettingsAction::ToggleModWeather); }
-            if row_rect(3).contains(px, py) { return Some(SettingsAction::ToggleModGaming); }
-            if row_rect(4).contains(px, py) { return Some(SettingsAction::CycleClipTexts); }
-            if row_rect(5).contains(px, py) { return Some(SettingsAction::ToggleModDiscord); }
+            let acts = [
+                SettingsAction::ToggleModClipboard,
+                SettingsAction::ToggleModShelf,
+                SettingsAction::ToggleModWeather,
+                SettingsAction::ToggleModGaming,
+            ];
+            for (i, act) in acts.into_iter().enumerate() {
+                if toggle_hit_rect(row_toggle_rect(i)).contains(px, py) {
+                    return Some(act);
+                }
+            }
+            if row_pill_rect(4, 62.0).contains(px, py) {
+                return Some(SettingsAction::CycleClipTexts);
+            }
         }
         SettingsSection::Integrations => {
-            return integrations::hit_test_integrations(integrations_scroll, px, py);
+            return integrations_layout::hit_test_integrations(integrations_scroll, px, py);
         }
         SettingsSection::Hotkeys => {
             if hotkey_reset_rect().contains(px, py) {
@@ -151,14 +219,72 @@ pub fn hit_test_settings(
             }
         }
         SettingsSection::System => {
-            if general_row_rect(0).contains(px, py) {
+            if toggle_hit_rect(general_toggle_rect(0)).contains(px, py) {
                 return Some(SettingsAction::ToggleStartWithWindows);
             }
-            let upd_btn = RectF::new(24.0, SETTINGS_WIN_H - 78.0, 174.0, 26.0);
-            if upd_btn.contains(px, py) {
+            if system_update_btn_rect().contains(px, py) {
                 return Some(SettingsAction::CheckUpdates);
             }
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_companion_button_by_1px_never_toggles_module() {
+        for (row, btn) in [
+            (0, integrations_layout::integ_notif_recheck_rect(0)),
+            (1, integrations_layout::integ_otp_test_rect(1)),
+            (4, integrations_layout::integ_imap_prov_rect(4)),
+        ] {
+            let hit = hit_test_settings(
+                SettingsSection::Integrations,
+                0,
+                0,
+                0,
+                0,
+                btn.x - 1.0,
+                btn.center_y(),
+            );
+            assert_eq!(hit, None, "row {row} toggled on 1px miss");
+            let tog = toggle_hit_rect(row_toggle_rect(row));
+            assert!(hit_test_settings(
+                SettingsSection::Integrations,
+                0,
+                0,
+                0,
+                0,
+                tog.center_x(),
+                tog.center_y(),
+            )
+            .is_some());
+        }
+    }
+
+    #[test]
+    fn modules_has_no_duplicate_discord_toggle() {
+        let tog5 = row_toggle_rect(5);
+        assert_eq!(
+            hit_test_settings(SettingsSection::Modules, 0, 0, 0, 0, tog5.center_x(), tog5.center_y()),
+            None
+        );
+    }
+
+    #[test]
+    fn displays_scroll_maps_visual_rows_to_real_profile_indices() {
+        let pr0 = display_profile_rects(0);
+        let pr3 = display_profile_rects(3);
+        assert_eq!(
+            hit_test_settings(SettingsSection::Displays, 6, 2, 0, 0, pr0.apply.center_x(), pr0.apply.center_y()),
+            Some(SettingsAction::ApplyProfile(2))
+        );
+        assert_eq!(
+            hit_test_settings(SettingsSection::Displays, 6, 2, 0, 0, pr3.apply.center_x(), pr3.apply.center_y()),
+            Some(SettingsAction::ApplyProfile(5))
+        );
+    }
 }

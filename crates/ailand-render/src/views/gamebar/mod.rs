@@ -4,7 +4,7 @@
 
 mod cards;
 
-use ailand_core::{ColorRgba, DiscordModel, GameBarModel, GameBarTab, RectF, ThemeSpec, GAMEBAR_RADIUS};
+use ailand_core::{ColorRgba, DiscordModel, GameBarHover, GameBarModel, GameBarTab, RectF, ThemeSpec};
 use windows::core::Result;
 use windows::Win32::Graphics::Direct2D::{
     ID2D1Bitmap1, ID2D1DeviceContext, ID2D1SolidColorBrush, D2D1_ELLIPSE,
@@ -166,6 +166,7 @@ pub(super) fn paint_gamebar(
     text_buf: &mut String,
     f: &TextFormats,
     pill: RectF,
+    pill_radius: f32,
     model: &GameBarModel,
     discord: &DiscordModel,
     discord_target_label: &str,
@@ -190,7 +191,7 @@ pub(super) fn paint_gamebar(
     let _ = brushes.fill_soft_spot(
         dc,
         pill,
-        GAMEBAR_RADIUS,
+        pill_radius,
         pill.center_x(),
         pill.y + 138.0,
         240.0,
@@ -258,20 +259,24 @@ pub(super) fn paint_gamebar(
     match model.active_tab {
         GameBarTab::Utilities => {
             cards::paint_utilities_tab(
-                dc, brush, brushes, scratch, text_buf, f, pill, model, accent, alpha, prim, sec,
-                translucent,
+                dc, brush, brushes, scratch, text_buf, f, pill, pill_radius, model, accent, alpha,
+                prim, sec, translucent,
             )?;
         }
         GameBarTab::Games => {
             cards::paint_games_carousel(
-                dc, brush, brushes, scratch, text_buf, f, pill, model, accent, alpha, prim, sec,
-                translucent, cover_cache,
+                dc, brush, brushes, scratch, text_buf, f, pill, pill_radius, model, accent, alpha,
+                prim, sec, translucent, cover_cache,
             )?;
         }
         GameBarTab::Discord => {
+            let hover_idx = match model.hover_item {
+                GameBarHover::Discord(i) => Some(i),
+                _ => None,
+            };
             super::discord::paint_gamebar_discord(
                 dc, brush, scratch, f, pill, discord, discord_target_label, model.discord_focus,
-                alpha, prim, sec,
+                hover_idx, alpha, prim, sec,
             )?;
         }
     }

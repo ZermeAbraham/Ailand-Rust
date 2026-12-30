@@ -5,8 +5,8 @@ use std::cell::RefCell;
 use ailand_core::{HotkeyAction, SettingsSection, SETTINGS_WIN_H, SETTINGS_WIN_W};
 use ailand_gaming::{find_playnite_exe, is_discord_ipc_available, list_displays, read_clipboard_text_win32};
 use ailand_render::{
-    hit_test_settings, SettingsAction, HOTKEY_VISIBLE_ROWS, INTEGRATIONS_TOTAL_ROWS,
-    INTEGRATIONS_VISIBLE_ROWS,
+    hit_test_settings, SettingsAction, DISPLAYS_VISIBLE_PROFILES, HOTKEY_VISIBLE_ROWS,
+    INTEGRATIONS_TOTAL_ROWS, INTEGRATIONS_VISIBLE_ROWS,
 };
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -96,7 +96,7 @@ pub(super) unsafe extern "system" fn settings_wnd_proc(
                     let x = (lparam.0 & 0xFFFF) as i16 as f32 / st.scale;
                     let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / st.scale;
                     let hit = hit_test_settings(
-                        st.section, st.profiles.len(), st.hotkey_scroll, st.integrations_scroll, x, y,
+                        st.section, st.profiles.len(), st.displays_scroll, st.hotkey_scroll, st.integrations_scroll, x, y,
                     );
                     if hit != st.hover_id {
                         st.hover_id = hit;
@@ -113,7 +113,15 @@ pub(super) unsafe extern "system" fn settings_wnd_proc(
                 }
                 WM_MOUSEWHEEL => {
                     let delta = ((wparam.0 >> 16) & 0xFFFF) as u16 as i16;
-                    if st.section == SettingsSection::Hotkeys {
+                    if st.section == SettingsSection::Displays {
+                        let max_scroll = st.profiles.len().saturating_sub(DISPLAYS_VISIBLE_PROFILES);
+                        st.displays_scroll = if delta > 0 {
+                            st.displays_scroll.saturating_sub(1)
+                        } else {
+                            (st.displays_scroll + 1).min(max_scroll)
+                        };
+                        st.redraw();
+                    } else if st.section == SettingsSection::Hotkeys {
                         let max_scroll = HotkeyAction::ALL.len().saturating_sub(HOTKEY_VISIBLE_ROWS);
                         st.hotkey_scroll = if delta > 0 {
                             st.hotkey_scroll.saturating_sub(1)
@@ -137,7 +145,7 @@ pub(super) unsafe extern "system" fn settings_wnd_proc(
                     let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / st.scale;
                     if y < 52.0
                         && hit_test_settings(
-                            st.section, st.profiles.len(), st.hotkey_scroll, st.integrations_scroll, x, y,
+                            st.section, st.profiles.len(), st.displays_scroll, st.hotkey_scroll, st.integrations_scroll, x, y,
                         )
                         .is_none()
                     {
@@ -151,7 +159,7 @@ pub(super) unsafe extern "system" fn settings_wnd_proc(
                     let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / st.scale;
                     let mut post = PostAct::None;
                     if let Some(act) = hit_test_settings(
-                        st.section, st.profiles.len(), st.hotkey_scroll, st.integrations_scroll, x, y,
+                        st.section, st.profiles.len(), st.displays_scroll, st.hotkey_scroll, st.integrations_scroll, x, y,
                     ) {
                         match act {
                             SettingsAction::Close => {

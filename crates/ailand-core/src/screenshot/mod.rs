@@ -1,6 +1,10 @@
-//! Pure vector model and PBGRA rasterizer for the 1:1 Screenshot Editor.
+//! Pure vector model for the 1:1 Screenshot Editor.
 //! Supports 8 tools (`Pen`, `Highlight`, `Arrow`, `Rect`, `Blur`, `Crop`, `Step`, `Text`),
 //! 6 colors, 3 stroke widths, zoom/pan, and bounded Undo/Redo (zero OS dependencies).
+
+mod raster;
+
+pub use raster::bake_commands_into_pbgra;
 
 use crate::layout::RectF;
 
@@ -196,140 +200,7 @@ impl ShotEditorModel {
         self.active_cmd = None;
         self.text_editing = None;
         self.crop_rect = None;
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-#[inline]
-fn blend_px(buf: &mut [u8], w: u32, h: u32, x: i32, y: i32, b: u8, g: u8, r: u8, alpha: f32) {
-    if x < 0 || y < 0 || x >= w as i32 || y >= h as i32 {
-        return;
-    }
-    let idx = ((y as u32 * w + x as u32) * 4) as usize;
-    if idx + 3 >= buf.len() {
-        return;
-    }
-    let inv = 1.0 - alpha;
-    buf[idx] = (buf[idx] as f32 * inv + b as f32 * alpha).clamp(0.0, 255.0) as u8;
-    buf[idx + 1] = (buf[idx + 1] as f32 * inv + g as f32 * alpha).clamp(0.0, 255.0) as u8;
-    buf[idx + 2] = (buf[idx + 2] as f32 * inv + r as f32 * alpha).clamp(0.0, 255.0) as u8;
-    buf[idx + 3] = 255;
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_disc(buf: &mut [u8], w: u32, h: u32, cx: f32, cy: f32, rad: f32, hex: u32, alpha: f32) {
-    let r = ((hex >> 16) & 0xFF) as u8;
-    let g = ((hex >> 8) & 0xFF) as u8;
-    let b = (hex & 0xFF) as u8;
-    let ri = rad.ceil() as i32;
-    let r2 = rad * rad;
-    for dy in -ri..=ri {
-        for dx in -ri..=ri {
-            if (dx * dx + dy * dy) as f32 <= r2 {
-                blend_px(buf, w, h, cx.round() as i32 + dx, cy.round() as i32 + dy, b, g, r, alpha);
-            }
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_segment(buf: &mut [u8], w: u32, h: u32, x0: f32, y0: f32, x1: f32, y1: f32, hex: u32, width: f32, alpha: f32) {
-    let dx = x1 - x0;
-    let dy = y1 - y0;
-    let steps = dx.hypot(dy).ceil().max(1.0) as i32;
-    let rad = (width * 0.5).max(1.0);
-    for i in 0..=steps {
-        let t = i as f32 / steps as f32;
-        draw_disc(buf, w, h, x0 + dx * t, y0 + dy * t, rad, hex, alpha);
-    }
-}
-
-fn pixelate_rect(buf: &mut [u8], w: u32, h: u32, rect: RectF, block_size: u32) {
-    let bs = block_size.max(4) as i32;
-    let x0 = (rect.x.floor() as i32).clamp(0, w as i32);
-    let y0 = (rect.y.floor() as i32).clamp(0, h as i32);
-    let x1 = (rect.right().ceil() as i32).clamp(0, w as i32);
-    let y1 = (rect.bottom().ceil() as i32).clamp(0, h as i32);
-    let mut by = y0;
-    while by < y1 {
-        let ey = (by + bs).min(y1);
-        let mut bx = x0;
-        while bx < x1 {
-            let ex = (bx + bs).min(x1);
-            let mut sb = 0u32;
-            let mut sg = 0u32;
-            let mut sr = 0u32;
-            let mut cnt = 0u32;
-            for py in by..ey {
-                for px in bx..ex {
-                    let i = ((py as u32 * w + px as u32) * 4) as usize;
-                    if i + 3 < buf.len() {
-                        sb += buf[i] as u32;
-                        sg += buf[i + 1] as u32;
-                        sr += buf[i + 2] as u32;
-                        cnt += 1;
-                    }
-                }
-            }
-            if let (Some(ab), Some(ag), Some(ar)) = (sb.checked_div(cnt), sg.checked_div(cnt), sr.checked_div(cnt)) {
-                let (ab, ag, ar) = (ab as u8, ag as u8, ar as u8);
-                for py in by..ey {
-                    for px in bx..ex {
-                        let i = ((py as u32 * w + px as u32) * 4) as usize;
-                        if i + 3 < buf.len() {
-                            buf[i] = ab;
-                            buf[i + 1] = ag;
-                            buf[i + 2] = ar;
-                            buf[i + 3] = 255;
-                        }
-                    }
-                }
-            }
-            bx = ex;
-        }
-        by = ey;
-    }
-}
-
-/// Rasterizes vector annotations (already in pixel coordinates) onto a mutable PBGRA buffer.
-pub fn bake_commands_into_pbgra(w: u32, h: u32, pbgra: &mut [u8], cmds: &[ShotCmd]) {
-    for cmd in cmds {
-        match cmd {
-            ShotCmd::Blur { rect, block_size } => pixelate_rect(pbgra, w, h, *rect, *block_size),
-            ShotCmd::Pen { points, color, width } => {
-                for pair in points.windows(2) {
-                    draw_segment(pbgra, w, h, pair[0].0, pair[0].1, pair[1].0, pair[1].1, *color, *width, 1.0);
-                }
-            }
-            ShotCmd::Highlight { points, color, width } => {
-                for pair in points.windows(2) {
-                    draw_segment(pbgra, w, h, pair[0].0, pair[0].1, pair[1].0, pair[1].1, *color, *width * 3.0, 0.34);
-                }
-            }
-            ShotCmd::Rect { rect, color, width } => {
-                let (x0, y0, x1, y1) = (rect.x, rect.y, rect.right(), rect.bottom());
-                draw_segment(pbgra, w, h, x0, y0, x1, y0, *color, *width, 1.0);
-                draw_segment(pbgra, w, h, x1, y0, x1, y1, *color, *width, 1.0);
-                draw_segment(pbgra, w, h, x1, y1, x0, y1, *color, *width, 1.0);
-                draw_segment(pbgra, w, h, x0, y1, x0, y0, *color, *width, 1.0);
-            }
-            ShotCmd::Arrow { x0, y0, x1, y1, color, width } => {
-                draw_segment(pbgra, w, h, *x0, *y0, *x1, *y1, *color, *width, 1.0);
-                let ang = (y1 - y0).atan2(x1 - x0);
-                let len = (*width * 3.8).max(12.0);
-                let (ax, ay) = (x1 - len * (ang - 0.5).cos(), y1 - len * (ang - 0.5).sin());
-                let (bx, by) = (x1 - len * (ang + 0.5).cos(), y1 - len * (ang + 0.5).sin());
-                draw_segment(pbgra, w, h, *x1, *y1, ax, ay, *color, *width, 1.0);
-                draw_segment(pbgra, w, h, *x1, *y1, bx, by, *color, *width, 1.0);
-            }
-            ShotCmd::Step { x, y, color, radius, .. } => {
-                draw_disc(pbgra, w, h, *x, *y, *radius + 1.5, 0xFFFFFF, 0.95);
-                draw_disc(pbgra, w, h, *x, *y, *radius, *color, 1.0);
-            }
-            ShotCmd::Text { .. } => {
-                // Text glyphs are rendered crisply by DirectWrite during overlay capture/display.
-            }
-        }
+        self.next_step = 1;
     }
 }
 
@@ -338,7 +209,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn undo_redo_zoom_and_crop_work_cleanly() {
+    fn undo_redo_zoom_crop_and_clear_work_cleanly() {
         let mut ed = ShotEditorModel::new();
         ed.push_cmd(ShotCmd::Step { x: 10.0, y: 10.0, number: 1, color: 0xEF4444, radius: 12.0 });
         assert_eq!(ed.next_step, 2);
@@ -346,6 +217,10 @@ mod tests {
         assert_eq!(ed.next_step, 1);
         assert!(ed.redo());
         assert_eq!(ed.next_step, 2);
+
+        ed.clear();
+        assert_eq!(ed.next_step, 1);
+        assert!(!ed.can_undo());
 
         for _ in 0..20 {
             ed.adjust_zoom(true);
@@ -375,5 +250,52 @@ mod tests {
         bake_commands_into_pbgra(w, h, &mut buf, &[ShotCmd::Blur { rect: RectF::new(0.0, 0.0, 8.0, 8.0), block_size: 8 }]);
         assert_eq!(buf[0], buf[4]);
         assert_eq!(buf[0], buf[((7 * w + 7) * 4) as usize]);
+    }
+
+    #[test]
+    fn highlight_uses_single_coverage_pass_even_with_overlap() {
+        let (w, h) = (24u32, 24u32);
+        let mut buf = vec![0u8; (w * h * 4) as usize];
+        for px in buf.as_chunks_mut::<4>().0 {
+            px[3] = 255;
+        }
+        // Pass over the exact same spot 5 times in a single highlight stroke.
+        let pts = vec![(4.0, 12.0), (20.0, 12.0), (4.0, 12.0), (20.0, 12.0), (4.0, 12.0)];
+        bake_commands_into_pbgra(w, h, &mut buf, &[ShotCmd::Highlight { points: pts, color: 0xFFFFFF, width: 2.0 }]);
+        let center = ((12 * w + 12) * 4) as usize;
+        // Single 0.34 pass over black yields ~87 (0.34 * 255 = 86.7), NOT saturated near 255.
+        assert!((buf[center] as i32 - 87).abs() <= 2, "got {}", buf[center]);
+        assert_eq!(buf[center], buf[center + 2]);
+    }
+
+    #[test]
+    fn single_point_strokes_and_huge_coords_are_safe() {
+        let (w, h) = (16u32, 16u32);
+        let mut buf = vec![0u8; (w * h * 4) as usize];
+        bake_commands_into_pbgra(
+            w,
+            h,
+            &mut buf,
+            &[
+                ShotCmd::Pen { points: vec![(8.0, 8.0)], color: 0xFF0000, width: 4.0 },
+                ShotCmd::Highlight { points: vec![(3.0, 3.0)], color: 0x00FF00, width: 2.0 },
+            ],
+        );
+        let pen_idx = ((8 * w + 8) * 4) as usize;
+        assert_eq!(buf[pen_idx + 2], 255);
+        let hl_idx = ((3 * w + 3) * 4) as usize;
+        assert!(buf[hl_idx + 1] > 50);
+
+        // Huge out-of-bounds coordinates must not panic or hang.
+        bake_commands_into_pbgra(
+            w,
+            h,
+            &mut buf,
+            &[
+                ShotCmd::Pen { points: vec![(-5000.0, -5000.0), (1e9, 1e9)], color: 0x0000FF, width: 2.0 },
+                ShotCmd::Highlight { points: vec![(-1e6, -1e6), (1e6, 1e6)], color: 0xFFFFFF, width: 2.0 },
+                ShotCmd::Pen { points: vec![(f32::NAN, 0.0), (f32::INFINITY, 1.0)], color: 0xFFFFFF, width: 2.0 },
+            ],
+        );
     }
 }

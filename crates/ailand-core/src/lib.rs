@@ -32,8 +32,8 @@ pub use discord::{
 
 pub use gaming::{
     parse_profiles_json, serialize_profiles_json, BatteryAlert, BatteryAlertKind,
-    BatteryAlertTracker, BatterySourceKind, DisplayAudioProfile, DisplayMonitorInfo, GameBarModel,
-    GameBarTab, GameEntry, PeripheralBattery, ProfileMonitorSpec, BATTERY_CRITICAL_THRESHOLD,
+    BatteryAlertTracker, BatterySourceKind, DisplayAudioProfile, DisplayMonitorInfo, GameBarHover,
+    GameBarModel, GameBarTab, GameEntry, PeripheralBattery, ProfileMonitorSpec, BATTERY_CRITICAL_THRESHOLD,
     BATTERY_LOW_THRESHOLD, BATTERY_RESET_THRESHOLD, GAMEBAR_H, GAMEBAR_RADIUS, GAMEBAR_W,
     SETTINGS_WIN_H, SETTINGS_WIN_RADIUS, SETTINGS_WIN_W, SPRING_CAROUSEL, SPRING_FOCUS_POP,
 };

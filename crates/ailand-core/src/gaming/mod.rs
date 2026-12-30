@@ -9,8 +9,8 @@ pub use battery::{
     BATTERY_CRITICAL_THRESHOLD, BATTERY_LOW_THRESHOLD, BATTERY_RESET_THRESHOLD,
 };
 pub use gamebar::{
-    GameBarModel, GameBarTab, GameEntry, GAMEBAR_H, GAMEBAR_RADIUS, GAMEBAR_W, SETTINGS_WIN_H,
-    SETTINGS_WIN_RADIUS, SETTINGS_WIN_W, SPRING_CAROUSEL, SPRING_FOCUS_POP,
+    GameBarHover, GameBarModel, GameBarTab, GameEntry, GAMEBAR_H, GAMEBAR_RADIUS, GAMEBAR_W,
+    SETTINGS_WIN_H, SETTINGS_WIN_RADIUS, SETTINGS_WIN_W, SPRING_CAROUSEL, SPRING_FOCUS_POP,
 };
 pub use profiles::{
     parse_profiles_json, serialize_profiles_json, DisplayAudioProfile, DisplayMonitorInfo,

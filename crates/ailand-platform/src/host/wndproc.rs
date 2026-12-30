@@ -89,14 +89,16 @@ pub(super) fn create_island_hwnd(x: i32, y: i32, w: i32, h: i32) -> Result<HWND>
             None,
         )?
     };
-    let use_host_backdrop = BOOL::from(true);
-    unsafe {
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_USE_HOSTBACKDROPBRUSH,
-            (&use_host_backdrop as *const BOOL).cast(),
-            std::mem::size_of::<BOOL>() as u32,
-        );
+    if ailand_render::is_windows_11_or_later() {
+        let use_host_backdrop = BOOL::from(true);
+        unsafe {
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_USE_HOSTBACKDROPBRUSH,
+                (&use_host_backdrop as *const BOOL).cast(),
+                std::mem::size_of::<BOOL>() as u32,
+            );
+        }
     }
     super::lifecycle::allow_uipi_messages(hwnd);
     Ok(hwnd)

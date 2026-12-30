@@ -5,6 +5,7 @@ mod app_launch;
 mod clipboard;
 mod compact;
 mod discord;
+mod drag_overlay;
 mod gamebar;
 mod home;
 mod onboarding;
@@ -26,7 +27,7 @@ use windows::Win32::Graphics::Direct2D::{
     ID2D1DeviceContext, ID2D1SolidColorBrush, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
 };
 
-use crate::d2d::{BrushCache, CachedBitmap, D2dContext, TextFormats};
+use crate::d2d::{BrushCache, CachedBitmap, D2dContext, TextFormats, VectorAssets};
 pub(super) use crate::draw::{draw_text, rounded_rect, set_color, to_d2d_color, to_d2d_rect};
 
 pub use gamebar::{hit_test_gamebar_in_pill, GameBarHit};
@@ -44,6 +45,8 @@ pub fn paint_frame(d2d: &mut D2dContext, model: &IslandModel) -> Result<()> {
     }
 
     let dc = &d2d.dc;
+    let dwrite = &d2d.shared.dwrite;
+    let vectors = &d2d.shared.vectors;
     let brush = &d2d.solid_brush;
     let brushes = &mut d2d.brushes;
     let art_cb = d2d.artwork_cache.as_ref();
@@ -114,6 +117,7 @@ pub fn paint_frame(d2d: &mut D2dContext, model: &IslandModel) -> Result<()> {
                     compact::paint_compact_idle(
                         dc,
                         brush,
+                        &vectors.moon_crescent,
                         &mut d2d.utf16_scratch,
                         &mut d2d.text_scratch,
                         &d2d.formats,
@@ -135,12 +139,15 @@ pub fn paint_frame(d2d: &mut D2dContext, model: &IslandModel) -> Result<()> {
             if alpha > 0.05 {
                 paint_expanded(
                     dc,
+                    dwrite,
                     brush,
                     brushes,
+                    vectors,
                     &mut d2d.utf16_scratch,
                     &mut d2d.text_scratch,
                     &d2d.formats,
                     pill,
+                    r,
                     model,
                     accent_col,
                     translucent,
@@ -175,6 +182,7 @@ pub fn paint_frame(d2d: &mut D2dContext, model: &IslandModel) -> Result<()> {
             if alpha > 0.05 {
                 quick_ask::paint_quick_ask(
                     dc,
+                    dwrite,
                     brush,
                     &mut d2d.utf16_scratch,
                     &d2d.formats,
@@ -210,6 +218,7 @@ pub fn paint_frame(d2d: &mut D2dContext, model: &IslandModel) -> Result<()> {
                     &mut d2d.text_scratch,
                     &d2d.formats,
                     pill,
+                    r,
                     &model.gamebar,
                     &model.discord,
                     &d_target,
@@ -257,7 +266,7 @@ pub fn paint_frame(d2d: &mut D2dContext, model: &IslandModel) -> Result<()> {
     }
 
     if model.drag_active {
-        shelf::paint_drag_overlay(
+        drag_overlay::paint_drag_overlay(
             dc,
             brush,
             brushes,
@@ -269,7 +278,7 @@ pub fn paint_frame(d2d: &mut D2dContext, model: &IslandModel) -> Result<()> {
             model.drag_pos_dip,
         )?;
     } else if model.drop_burst_progress > 0.0 {
-        shelf::paint_drop_burst(
+        drag_overlay::paint_drop_burst(
             dc,
             pill,
             r,
@@ -286,12 +295,15 @@ pub fn paint_frame(d2d: &mut D2dContext, model: &IslandModel) -> Result<()> {
 #[allow(clippy::too_many_arguments)]
 fn paint_expanded(
     dc: &ID2D1DeviceContext,
+    dwrite: &windows::Win32::Graphics::DirectWrite::IDWriteFactory,
     brush: &ID2D1SolidColorBrush,
     brushes: &mut BrushCache,
+    vectors: &VectorAssets,
     scratch: &mut Vec<u16>,
     text_buf: &mut String,
     formats: &TextFormats,
     pill: RectF,
+    pill_radius: f32,
     model: &IslandModel,
     accent_col: ColorRgba,
     translucent: bool,
@@ -305,6 +317,7 @@ fn paint_expanded(
 
     shell::paint_expanded_header(
         dc,
+        dwrite,
         brush,
         scratch,
         formats,
@@ -321,10 +334,12 @@ fn paint_expanded(
             dc,
             brush,
             brushes,
+            vectors,
             scratch,
             text_buf,
             formats,
             pill,
+            pill_radius,
             model,
             accent_col,
             translucent,
@@ -365,6 +380,7 @@ fn paint_expanded(
         HubTab::Weather => weather::paint_tab_weather_boxless(
             dc,
             brush,
+            &vectors.moon_crescent,
             scratch,
             text_buf,
             formats,

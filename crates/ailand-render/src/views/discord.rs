@@ -248,6 +248,7 @@ pub(super) fn paint_gamebar_discord(
     discord: &DiscordModel,
     target_label: &str,
     focus_idx: usize,
+    hover_idx: Option<usize>,
     alpha: f32,
     prim: ColorRgba,
     sec: ColorRgba,
@@ -306,17 +307,18 @@ pub(super) fn paint_gamebar_discord(
     ];
     for (i, ((lbl, active, hex), r)) in cards.iter().zip(rects).enumerate() {
         let focused = focus_idx == i;
+        let hovered = hover_idx == Some(i);
         let bg = if *active {
-            ColorRgba::from_hex(*hex, if focused { 0.48 } else { 0.30 } * alpha)
+            ColorRgba::from_hex(*hex, if focused && hovered { 0.56 } else if focused || hovered { 0.46 } else { 0.30 } * alpha)
         } else {
-            ColorRgba::from_hex(BLURPLE, if focused { 0.32 } else { 0.14 } * alpha)
+            ColorRgba::from_hex(BLURPLE, if focused && hovered { 0.40 } else if focused || hovered { 0.30 } else { 0.14 } * alpha)
         };
         unsafe {
             dc.FillRoundedRectangle(&rounded_rect(r, 14.0), set_color(brush, bg));
             dc.DrawRoundedRectangle(
                 &rounded_rect(r, 14.0),
-                set_color(brush, if focused { prim } else { ColorRgba::new(1.0, 1.0, 1.0, 0.14 * alpha) }),
-                if focused { 1.8 } else { 0.9 },
+                set_color(brush, if focused { prim } else if hovered { prim.with_alpha(0.60 * alpha) } else { ColorRgba::new(1.0, 1.0, 1.0, 0.14 * alpha) }),
+                if focused { 1.8 } else if hovered { 1.3 } else { 0.9 },
                 None,
             );
         }

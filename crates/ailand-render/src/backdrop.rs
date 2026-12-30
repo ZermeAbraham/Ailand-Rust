@@ -1,6 +1,7 @@
 //! Custom `IGraphicsEffect` chain (`HostBackdrop -> GaussianBlur -> Saturation`) for Liquid Glass.
 
-use std::sync::Mutex;
+use std::mem::size_of;
+use std::sync::{Mutex, OnceLock};
 
 use windows::core::{implement, Interface, Result, GUID, HSTRING, PCWSTR};
 use windows::Foundation::{IPropertyValue, PropertyValue};
@@ -201,18 +202,61 @@ impl IGraphicsEffectD2D1Interop_Impl for SaturationEffect_Impl {
     }
 }
 
+#[repr(C)]
+struct OsVersionInfoW {
+    dw_os_version_info_size: u32,
+    dw_major_version: u32,
+    dw_minor_version: u32,
+    dw_build_number: u32,
+    dw_platform_id: u32,
+    sz_csd_version: [u16; 128],
+}
+
+#[link(name = "ntdll")]
+extern "system" {
+    fn RtlGetVersion(lp_version_information: *mut OsVersionInfoW) -> i32;
+}
+
+fn windows_build_number() -> u32 {
+    static BUILD: OnceLock<u32> = OnceLock::new();
+    *BUILD.get_or_init(|| {
+        let mut info = OsVersionInfoW {
+            dw_os_version_info_size: size_of::<OsVersionInfoW>() as u32,
+            dw_major_version: 0,
+            dw_minor_version: 0,
+            dw_build_number: 0,
+            dw_platform_id: 0,
+            sz_csd_version: [0; 128],
+        };
+        if unsafe { RtlGetVersion(&mut info) } == 0 {
+            info.dw_build_number
+        } else {
+            0
+        }
+    })
+}
+
+/// Returns `true` on Windows 11 or later (build >= 22000), where `HostBackdropBrush`
+/// and `DWMWA_USE_HOSTBACKDROPBRUSH` are supported safely.
+pub fn is_windows_11_or_later() -> bool {
+    windows_build_number() >= 22000
+}
+
 /// Builds a vibrant GPU Liquid Glass brush (`HostBackdrop -> GaussianBlur -> Saturation`),
-/// falling back cleanly to GaussianBlur-only or a translucent color brush if unsupported.
+/// falling back cleanly to GaussianBlur-only or a translucent color brush on Windows 10 or
+/// when unsupported.
 pub fn create_backdrop_brush(
     compositor: &Compositor,
     blur_sigma: f32,
     saturation: f32,
 ) -> Result<(CompositionBrush, &'static str)> {
-    if let Ok(brush) = try_create_liquid_glass_brush(compositor, blur_sigma, saturation) {
-        return Ok((brush, "HostBackdropLiquidGlass"));
-    }
-    if let Ok(brush) = try_create_blur_only_brush(compositor, blur_sigma) {
-        return Ok((brush, "HostBackdropGaussianBlur"));
+    if is_windows_11_or_later() {
+        if let Ok(brush) = try_create_liquid_glass_brush(compositor, blur_sigma, saturation) {
+            return Ok((brush, "HostBackdropLiquidGlass"));
+        }
+        if let Ok(brush) = try_create_blur_only_brush(compositor, blur_sigma) {
+            return Ok((brush, "HostBackdropGaussianBlur"));
+        }
     }
     let fallback = compositor.CreateColorBrushWithColor(Color {
         A: 120,

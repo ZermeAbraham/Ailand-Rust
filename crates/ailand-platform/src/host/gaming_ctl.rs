@@ -171,6 +171,11 @@ impl AppState {
     }
 
     pub(super) fn on_game_state_changed(&mut self) {
+        if let Some(ref im) = self.imap_watcher {
+            if im.is_connected() {
+                im.notify_foreground_changed();
+            }
+        }
         let kind = self
             .game_tracker
             .as_ref()
@@ -256,7 +261,13 @@ impl AppState {
                 let want_peek = self.model.settings.smart_browser_peek;
                 if self.model.smart_peek_active != want_peek {
                     self.model.smart_peek_active = want_peek;
-                    if want_peek && self.model.state == IslandState::Compact && !self.model.hovered {
+                    let has_live =
+                        self.model.live_activity.is_some() || self.model.express_timer.is_some();
+                    if want_peek
+                        && !has_live
+                        && self.model.state == IslandState::Compact
+                        && !self.model.hovered
+                    {
                         self.transition_to(IslandState::Peek);
                     }
                 }

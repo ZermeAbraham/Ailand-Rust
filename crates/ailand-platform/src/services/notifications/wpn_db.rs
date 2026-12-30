@@ -32,8 +32,6 @@ use super::{post_notify, IncomingNotification, NotificationEvent};
 
 const FILETIME_EPOCH_OFFSET: i64 = 11_644_473_600;
 const TICKS_PER_SEC: i64 = 10_000_000;
-const STAMP_FALLBACK_FAST_MS: u32 = 350;
-const STAMP_FALLBACK_NORMAL_MS: u32 = 1_500;
 
 type FileStamp = (u64, u64);
 
@@ -298,7 +296,7 @@ pub(super) fn run_wpndb_loop(
     stop_event: HANDLE,
     wake_event: HANDLE,
     suspended: &Arc<AtomicBool>,
-    fast_poll: &Arc<AtomicBool>,
+    _fast_poll: &Arc<AtomicBool>,
     tx: &Sender<NotificationEvent>,
 ) -> bool {
     let Some(db_path) = wpndb_path() else {
@@ -354,17 +352,12 @@ pub(super) fn run_wpndb_loop(
 
     loop {
         let is_suspended = suspended.load(Ordering::Relaxed);
-        let wait_ms = if fast_poll.load(Ordering::Relaxed) {
-            STAMP_FALLBACK_FAST_MS
-        } else {
-            STAMP_FALLBACK_NORMAL_MS
-        };
         let wait_res = if is_suspended {
             let handles = [stop_event, wake_event];
             unsafe { WaitForMultipleObjects(&handles, false, INFINITE) }
         } else {
             let handles = [stop_event, wake_event, io_event];
-            unsafe { WaitForMultipleObjects(&handles, false, wait_ms) }
+            unsafe { WaitForMultipleObjects(&handles, false, INFINITE) }
         };
 
         if wait_res == WAIT_OBJECT_0 {
@@ -400,17 +393,6 @@ pub(super) fn run_wpndb_loop(
                 break;
             }
             continue;
-        }
-
-        // Timeout fallback: inspect WAL-index `-shm` header in RAM before touching SQLite.
-        let cur_stamp = read_stamp(&db_path);
-        if cur_stamp.is_some() && cur_stamp != last_stamp {
-            last_stamp = cur_stamp;
-            let emit = !suspended.load(Ordering::Relaxed);
-            if scan_wpn_db(&db_path, &mut seen_sigs, &mut last_max_id, emit, hwnd_raw, notify_msg, tx).is_none() {
-                fallback_to_winrt = true;
-                break;
-            }
         }
     }
 

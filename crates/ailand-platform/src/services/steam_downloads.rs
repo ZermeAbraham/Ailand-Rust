@@ -1,11 +1,13 @@
-//! Zero-polling Steam downloads monitor watching `steamapps\appmanifest_*.acf`
-//! across all Steam library folders via overlapped `ReadDirectoryChangesW`.
-//! Waits `INFINITE` when no download is active; refreshes every 1.5 s only while downloading.
+//! Zero-polling Steam downloads monitor watching `steamapps\appmanifest_*.acf` AND
+//! `steamapps\downloading\` via overlapped `ReadDirectoryChangesW`.
+//! Computes real on-disk bytes inside `downloading\<appid>` so percentages update continuously.
+//! Waits `INFINITE` when no download is active.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{
@@ -28,6 +30,8 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 const ACTIVE_REFRESH_MS: u32 = 1_500;
+const HEARTBEAT_SEC: Duration = Duration::from_secs(6);
+const MAX_DISK_WALK_FILES: usize = 512;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SteamDownloadEvent {
@@ -41,6 +45,7 @@ pub enum SteamDownloadEvent {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ManifestProgress {
+    appid: String,
     name: String,
     progress_pct: u8,
     staging: bool,
@@ -130,7 +135,58 @@ fn discover_steamapps_dirs() -> Vec<PathBuf> {
     out
 }
 
-fn parse_appmanifest(text: &str) -> Option<ManifestProgress> {
+fn dir_bytes_bounded(root: &Path, remaining: &mut usize) -> u64 {
+    if *remaining == 0 || !root.is_dir() {
+        return 0;
+    }
+    let mut sum = 0u64;
+    let Ok(rd) = std::fs::read_dir(root) else { return 0 };
+    for entry in rd.flatten() {
+        if *remaining == 0 {
+            break;
+        }
+        let p = entry.path();
+        if let Ok(meta) = entry.metadata() {
+            if meta.is_file() {
+                *remaining -= 1;
+                sum = sum.saturating_add(meta.len());
+            } else if meta.is_dir() {
+                sum = sum.saturating_add(dir_bytes_bounded(&p, remaining));
+            }
+        }
+    }
+    sum
+}
+
+/// Computes live bytes written on disk for `appid` inside `steamapps\downloading\`.
+fn downloading_disk_bytes(steamapps_dir: &Path, appid: &str) -> u64 {
+    if appid.is_empty() {
+        return 0;
+    }
+    let dl_root = steamapps_dir.join("downloading");
+    if !dl_root.is_dir() {
+        return 0;
+    }
+    let mut budget = MAX_DISK_WALK_FILES;
+    let mut total = dir_bytes_bounded(&dl_root.join(appid), &mut budget);
+    let patch_prefix = format!("state_{appid}_");
+    if let Ok(rd) = std::fs::read_dir(&dl_root) {
+        for entry in rd.flatten() {
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if name.starts_with(&patch_prefix) && name.ends_with(".patch") {
+                if let Ok(meta) = entry.metadata() {
+                    if meta.is_file() {
+                        total = total.saturating_add(meta.len());
+                    }
+                }
+            }
+        }
+    }
+    total
+}
+
+fn parse_appmanifest_with_disk(text: &str, disk_bytes: u64) -> Option<ManifestProgress> {
+    let mut appid = String::new();
     let mut name = String::new();
     let mut flags = 0u64;
     let mut to_dl = 0u64;
@@ -139,7 +195,9 @@ fn parse_appmanifest(text: &str) -> Option<ManifestProgress> {
     let mut staged = 0u64;
 
     for line in text.lines() {
-        if let Some(v) = parse_vdf_kv(line, "name") {
+        if let Some(v) = parse_vdf_kv(line, "appid") {
+            appid = v.to_string();
+        } else if let Some(v) = parse_vdf_kv(line, "name") {
             name = v.to_string();
         } else if let Some(v) = parse_vdf_kv(line, "StateFlags") {
             flags = v.parse().unwrap_or(0);
@@ -154,23 +212,25 @@ fn parse_appmanifest(text: &str) -> Option<ManifestProgress> {
         }
     }
 
-    // Active Steam update/download flags: 2=UpdateRequired, 128=Preallocating, 256=UpdateQueued,
-    // 512=UpdatePaused (ignored if stalled unless bytes in progress), 1024=UpdateRunning.
     let active_flag = (flags & (1024 | 256 | 128 | 2)) != 0;
     let fully_installed = flags == 4;
     if !active_flag || fully_installed || name.is_empty() || (to_dl == 0 && to_stage == 0) {
         return None;
     }
 
-    let (pct, staging) = if to_dl > 0 && dl < to_dl {
-        (((dl.saturating_mul(100)) / to_dl).min(99) as u8, false)
-    } else if to_stage > 0 && staged < to_stage {
-        (((staged.saturating_mul(100)) / to_stage).min(99) as u8, true)
+    let eff_dl = dl.max(disk_bytes);
+    let eff_stage = staged.max(disk_bytes);
+    let (pct, staging) = if to_dl > 0 && eff_dl < to_dl {
+        (((eff_dl.saturating_mul(100)) / to_dl).min(99) as u8, false)
+    } else if to_stage > 0 && eff_stage < to_stage {
+        (((eff_stage.saturating_mul(100)) / to_stage).min(99) as u8, true)
+    } else if to_dl > 0 || to_stage > 0 {
+        (99, to_stage > 0 && eff_dl >= to_dl)
     } else {
         return None;
     };
 
-    Some(ManifestProgress { name, progress_pct: pct, staging })
+    Some(ManifestProgress { appid, name, progress_pct: pct, staging })
 }
 
 fn scan_steamapps_progress(dirs: &[PathBuf]) -> Option<ManifestProgress> {
@@ -184,7 +244,13 @@ fn scan_steamapps_progress(dirs: &[PathBuf]) -> Option<ManifestProgress> {
                 continue;
             }
             if let Ok(text) = std::fs::read_to_string(entry.path()) {
-                if let Some(mp) = parse_appmanifest(&text) {
+                let appid = text
+                    .lines()
+                    .find_map(|l| parse_vdf_kv(l, "appid"))
+                    .unwrap_or("")
+                    .to_string();
+                let disk = downloading_disk_bytes(dir, &appid);
+                if let Some(mp) = parse_appmanifest_with_disk(&text, disk) {
                     if !mp.staging || best.is_none() {
                         best = Some(mp);
                         if best.as_ref().is_some_and(|b| !b.staging) {
@@ -246,7 +312,7 @@ impl DirWatch {
                 self.h_dir,
                 self.buf.as_mut_ptr().cast(),
                 (self.buf.len() * 4) as u32,
-                false,
+                true,
                 FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_SIZE,
                 Some(&mut ret),
                 Some(&mut *self.ov),
@@ -297,18 +363,13 @@ impl SteamDownloadMonitor {
         let stop_event = unsafe { CreateEventW(None, true, false, None).ok()? };
         let stop_raw = stop_event.0 as isize;
         let (tx, rx) = mpsc::channel();
-        let worker = match thread::Builder::new()
+        let worker = thread::Builder::new()
             .name("ailand-steam-dl".into())
             .stack_size(256 * 1024)
             .spawn(move || {
                 run_steam_loop(&dirs, hwnd_raw, notify_msg, HANDLE(stop_raw as *mut _), tx);
-            }) {
-            Ok(h) => h,
-            Err(_) => {
-                unsafe { let _ = CloseHandle(stop_event); }
-                return None;
-            }
-        };
+            })
+            .ok()?;
         Some(Self { rx, stop_event, worker: Some(worker) })
     }
 
@@ -334,7 +395,18 @@ fn run_steam_loop(
     stop_event: HANDLE,
     tx: Sender<SteamDownloadEvent>,
 ) {
-    let mut watches: Vec<DirWatch> = dirs.iter().filter_map(|d| DirWatch::open(d)).collect();
+    let mut watches: Vec<DirWatch> = Vec::new();
+    for d in dirs {
+        if let Some(w) = DirWatch::open(d) {
+            watches.push(w);
+        }
+        let dl = d.join("downloading");
+        if dl.is_dir() {
+            if let Some(w) = DirWatch::open(&dl) {
+                watches.push(w);
+            }
+        }
+    }
     if watches.is_empty() {
         return;
     }
@@ -345,6 +417,7 @@ fn run_steam_loop(
     }
 
     let mut prev = scan_steamapps_progress(dirs);
+    let mut last_emit = Instant::now();
     if let Some(ref mp) = prev {
         let _ = tx.send(SteamDownloadEvent::Active {
             name: mp.name.clone(),
@@ -374,7 +447,8 @@ fn run_steam_loop(
         }
 
         let next = scan_steamapps_progress(dirs);
-        if next != prev {
+        let heartbeat_due = next.is_some() && last_emit.elapsed() >= HEARTBEAT_SEC;
+        if next != prev || heartbeat_due {
             match next {
                 Some(ref mp) => {
                     let _ = tx.send(SteamDownloadEvent::Active {
@@ -382,10 +456,12 @@ fn run_steam_loop(
                         progress_pct: mp.progress_pct,
                         staging: mp.staging,
                     });
+                    last_emit = Instant::now();
                 }
-                None => {
+                None if prev.is_some() => {
                     let _ = tx.send(SteamDownloadEvent::Cleared);
                 }
+                None => {}
             }
             post_notify(hwnd_raw, notify_msg);
             prev = next;
@@ -398,23 +474,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_active_steam_appmanifest() {
+    fn parses_active_steam_appmanifest_with_disk_progress() {
         let sample = r#"
 "AppState"
 {
 	"appid"		"1671210"
 	"name"		"DELTARUNE"
 	"StateFlags"		"1026"
-	"BytesToDownload"		"579341344"
-	"BytesDownloaded"		"118068992"
-	"BytesToStage"		"889832676"
-	"BytesStaged"		"214109987"
+	"BytesToDownload"		"500"
+	"BytesDownloaded"		"100"
+	"BytesToStage"		"1000"
+	"BytesStaged"		"200"
 }
 "#;
-        let mp = parse_appmanifest(sample).expect("active download");
-        assert_eq!(mp.name, "DELTARUNE");
+        // Without newer disk bytes -> manifest value (20%)
+        let mp = parse_appmanifest_with_disk(sample, 0).expect("active download");
+        assert_eq!(mp.appid, "1671210");
         assert_eq!(mp.progress_pct, 20);
         assert!(!mp.staging);
+
+        // With live disk bytes ahead of stale manifest -> 60%!
+        let mp2 = parse_appmanifest_with_disk(sample, 300).expect("live disk progress");
+        assert_eq!(mp2.progress_pct, 60);
+        assert!(!mp2.staging);
 
         let installed = r#"
 "AppState"
@@ -425,6 +507,6 @@ mod tests {
 	"BytesDownloaded"		"0"
 }
 "#;
-        assert!(parse_appmanifest(installed).is_none());
+        assert!(parse_appmanifest_with_disk(installed, 0).is_none());
     }
 }

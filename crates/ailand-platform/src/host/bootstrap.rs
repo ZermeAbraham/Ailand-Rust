@@ -177,6 +177,7 @@ impl IslandApp {
             if !opts.demo_productivity {
                 state.enable_productivity_hooks();
                 state.dev_notify_handle = register_device_notifications(hwnd);
+                state.shell_hook_registered = crate::services::shell_progress::register_shell_hook(hwnd);
                 state.start_gaming_monitors();
                 state.start_phase_c_services();
                 state.start_privacy_monitor();

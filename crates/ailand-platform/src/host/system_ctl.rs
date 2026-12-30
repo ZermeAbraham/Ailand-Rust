@@ -46,7 +46,7 @@ impl AppState {
                     } else {
                         short
                     };
-                    self.set_internal_live_activity(label, Some(progress_pct), 10);
+                    self.set_internal_live_activity(label, Some(progress_pct), 20);
                 }
                 SteamDownloadEvent::Cleared => {
                     self.clear_internal_live_activity();
@@ -88,7 +88,7 @@ impl AppState {
         };
         for ev in events {
             match ev {
-                DownloadEvent::Progress { file_name, bytes } => {
+                DownloadEvent::Progress { file_name, bytes, total_bytes } => {
                     if self.model.in_game_hidden
                         || matches!(
                             self.model.state,
@@ -100,14 +100,22 @@ impl AppState {
                     let now = std::time::Instant::now();
                     if self
                         .last_dl_progress_toast
-                        .is_some_and(|t| now.duration_since(t) < std::time::Duration::from_millis(900))
+                        .is_some_and(|t| now.duration_since(t) < std::time::Duration::from_millis(450))
                     {
                         continue;
                     }
                     self.last_dl_progress_toast = Some(now);
-                    let mb = bytes as f32 / (1024.0 * 1024.0);
+                    let pct = total_bytes
+                        .filter(|&t| t > 0)
+                        .map(|t| ((bytes.saturating_mul(100)) / t).min(99) as u8);
                     let short: String = file_name.chars().take(12).collect();
-                    self.set_internal_live_activity(format!("{short} {mb:.0}MB"), None, 6);
+                    let title = if pct.is_some() {
+                        short
+                    } else {
+                        let mb = bytes as f32 / (1024.0 * 1024.0);
+                        format!("{short} {mb:.0}MB")
+                    };
+                    self.set_internal_live_activity(title, pct, 12);
                 }
                 DownloadEvent::Cleared => {
                     self.last_dl_progress_toast = None;

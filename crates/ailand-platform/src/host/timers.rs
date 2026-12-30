@@ -29,8 +29,10 @@ pub(super) const TIMER_DISCORD_TOPMOST: usize = 16;
 const TIMER_IDLE_TRIM: usize = 17;
 const TIMER_PEEK_DWELL: usize = 18;
 const TIMER_LIVE_TICK: usize = 19;
+const TIMER_SHELL_PROGRESS: usize = 20;
 
 const LIVE_TICK_INTERVAL_MS: u32 = 1_000;
+const SHELL_PROGRESS_INTERVAL_MS: u32 = 500;
 
 const ANIM_INTERVAL_MS: u32 = 8;
 const IDLE_TRIM_DELAY_MS: u32 = 45_000; // One-shot idle trim after 45 s of inactivity
@@ -200,6 +202,17 @@ impl AppState {
         self.cancel_idle_trim();
         if !self.anim_timer_active && !self.model.in_game_hidden {
             self.trim_idle_resources();
+        }
+    }
+
+    pub(super) fn sync_shell_progress_timer(&mut self) {
+        let want = self.shell_progress_hwnd.is_some();
+        if want && !self.shell_progress_timer_armed {
+            unsafe { let _ = SetTimer(Some(self.hwnd), TIMER_SHELL_PROGRESS, SHELL_PROGRESS_INTERVAL_MS, None); }
+            self.shell_progress_timer_armed = true;
+        } else if !want && self.shell_progress_timer_armed {
+            unsafe { let _ = KillTimer(Some(self.hwnd), TIMER_SHELL_PROGRESS); }
+            self.shell_progress_timer_armed = false;
         }
     }
 
@@ -384,6 +397,7 @@ impl AppState {
             TIMER_IDLE_TRIM => self.on_idle_trim_tick(),
             TIMER_PEEK_DWELL => self.on_peek_dwell_tick(),
             TIMER_LIVE_TICK => self.on_live_tick(),
+            TIMER_SHELL_PROGRESS => self.on_shell_progress_tick(),
             TIMER_SHOT_DELAY => {
                 self.shot_delay_armed = false;
                 let _ = unsafe { KillTimer(Some(self.hwnd), TIMER_SHOT_DELAY) };
@@ -447,7 +461,7 @@ impl AppState {
             TIMER_CLIP_DEBOUNCE, TIMER_DRAG_OPEN, TIMER_OLED_SHIFT, TIMER_GP_COMBO,
             TIMER_GAMEBAR_INPUT, TIMER_FG_DEBOUNCE, TIMER_SHOT_DELAY, TIMER_DEVCHANGE,
             TIMER_QUICK_ASK_ESC, TIMER_DISCORD_EXIT_CHECK, TIMER_DISCORD_TOPMOST,
-            TIMER_IDLE_TRIM, TIMER_PEEK_DWELL, TIMER_LIVE_TICK,
+            TIMER_IDLE_TRIM, TIMER_PEEK_DWELL, TIMER_LIVE_TICK, TIMER_SHELL_PROGRESS,
         ] {
             let _ = unsafe { KillTimer(Some(self.hwnd), tid) };
         }

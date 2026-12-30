@@ -255,6 +255,9 @@ pub(super) struct AppState {
     pub(super) audio_switch_suppress_until: Option<Instant>,
     pub(super) active_smart_clip: Option<ailand_core::SmartClipSuggestion>,
     pub(super) live_tick_armed: bool,
+    pub(super) shell_progress_hwnd: Option<isize>,
+    pub(super) shell_progress_timer_armed: bool,
+    pub(super) shell_hook_registered: bool,
     pub(super) pending_ram_suggest: Option<(String, u64)>,
 }
 
@@ -430,6 +433,9 @@ impl AppState {
             audio_switch_suppress_until: None,
             active_smart_clip: None,
             live_tick_armed: false,
+            shell_progress_hwnd: None,
+            shell_progress_timer_armed: false,
+            shell_hook_registered: false,
             pending_ram_suggest: None,
         };
         app.force_stage_geometry(initial_mode);

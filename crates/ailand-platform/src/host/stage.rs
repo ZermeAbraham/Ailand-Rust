@@ -38,7 +38,11 @@ impl AppState {
     }
 
     pub(super) fn idle_return_state(&self) -> IslandState {
-        if self.model.manual_peek || self.model.smart_peek_active {
+        if !self.model.manual_peek
+            && (self.model.live_activity.is_some() || self.model.express_timer.is_some())
+        {
+            IslandState::Compact
+        } else if self.model.manual_peek || self.model.smart_peek_active {
             IslandState::Peek
         } else {
             IslandState::Compact

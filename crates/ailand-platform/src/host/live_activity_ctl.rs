@@ -54,6 +54,12 @@ impl AppState {
         if changed_prog {
             self.model.liquid_energy = 1.0;
         }
+        if !self.model.manual_peek
+            && self.model.state == ailand_core::IslandState::Peek
+            && !self.model.in_game_hidden
+        {
+            self.transition_to(ailand_core::IslandState::Compact);
+        }
         self.model.sync_compact_idle_width();
         self.sync_live_tick_timer();
         self.sync_anim_timer();
@@ -67,6 +73,14 @@ impl AppState {
             self.model.sync_compact_idle_width();
             self.sync_live_tick_timer();
             self.sync_anim_timer();
+            if self.model.state == ailand_core::IslandState::Compact
+                && !self.model.hovered
+                && self.model.express_timer.is_none()
+                && (self.model.smart_peek_active || self.model.manual_peek)
+            {
+                self.transition_to(ailand_core::IslandState::Peek);
+                return;
+            }
             if !self.model.in_game_hidden {
                 self.render_now(false);
             }
@@ -81,6 +95,12 @@ impl AppState {
             paused: false,
         });
         self.model.liquid_energy = 1.0;
+        if !self.model.manual_peek
+            && self.model.state == ailand_core::IslandState::Peek
+            && !self.model.in_game_hidden
+        {
+            self.transition_to(ailand_core::IslandState::Compact);
+        }
         self.model.sync_compact_idle_width();
         self.sync_live_tick_timer();
         self.sync_anim_timer();
@@ -123,6 +143,14 @@ impl AppState {
             self.model.sync_compact_idle_width();
             self.sync_live_tick_timer();
             self.sync_anim_timer();
+            if self.model.state == ailand_core::IslandState::Compact
+                && !self.model.hovered
+                && self.model.live_activity.is_none()
+                && (self.model.smart_peek_active || self.model.manual_peek)
+            {
+                self.transition_to(ailand_core::IslandState::Peek);
+                return;
+            }
             if !self.model.in_game_hidden {
                 self.render_now(false);
             }
@@ -132,6 +160,7 @@ impl AppState {
     pub(super) fn on_live_tick(&mut self) {
         let mut dirty = false;
         let now = now_ms();
+        let mut cleared_live = false;
         if self
             .model
             .live_activity
@@ -139,6 +168,7 @@ impl AppState {
             .is_some_and(|la| now >= la.expires_at_ms)
         {
             self.model.live_activity = None;
+            cleared_live = true;
             dirty = true;
         }
 
@@ -172,6 +202,18 @@ impl AppState {
             return;
         }
 
+        if cleared_live
+            && self.model.state == ailand_core::IslandState::Compact
+            && !self.model.hovered
+            && self.model.express_timer.is_none()
+            && (self.model.smart_peek_active || self.model.manual_peek)
+        {
+            self.model.sync_compact_idle_width();
+            self.sync_live_tick_timer();
+            self.transition_to(ailand_core::IslandState::Peek);
+            return;
+        }
+
         if dirty {
             self.model.sync_compact_idle_width();
             self.sync_live_tick_timer();
@@ -181,6 +223,48 @@ impl AppState {
             }
         } else {
             self.sync_live_tick_timer();
+        }
+    }
+
+    pub(super) fn on_shell_hook_event(&mut self, event: usize, hwnd_raw: isize) {
+        use crate::services::shell_progress::{
+            inspect_progress_window, HSHELL_REDRAW, HSHELL_WINDOWCREATED, HSHELL_WINDOWDESTROYED,
+        };
+        if self.demo_mode || hwnd_raw == 0 {
+            return;
+        }
+        match event {
+            HSHELL_WINDOWCREATED | HSHELL_REDRAW => {
+                if let Some((label, pct)) =
+                    inspect_progress_window(windows::Win32::Foundation::HWND(hwnd_raw as *mut _))
+                {
+                    self.shell_progress_hwnd = Some(hwnd_raw);
+                    self.sync_shell_progress_timer();
+                    self.set_internal_live_activity(label, pct, 15);
+                }
+            }
+            HSHELL_WINDOWDESTROYED if self.shell_progress_hwnd == Some(hwnd_raw) => {
+                self.shell_progress_hwnd = None;
+                self.sync_shell_progress_timer();
+                self.clear_internal_live_activity();
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn on_shell_progress_tick(&mut self) {
+        let Some(hwnd_raw) = self.shell_progress_hwnd else {
+            self.sync_shell_progress_timer();
+            return;
+        };
+        if let Some((label, pct)) = crate::services::shell_progress::inspect_progress_window(
+            windows::Win32::Foundation::HWND(hwnd_raw as *mut _),
+        ) {
+            self.set_internal_live_activity(label, pct, 15);
+        } else {
+            self.shell_progress_hwnd = None;
+            self.sync_shell_progress_timer();
+            self.clear_internal_live_activity();
         }
     }
 }

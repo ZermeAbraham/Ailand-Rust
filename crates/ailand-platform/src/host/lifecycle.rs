@@ -64,6 +64,10 @@ impl AppState {
         if let Some(h) = self.dev_notify_handle.take() {
             unregister_device_notifications(h);
         }
+        if self.shell_hook_registered {
+            crate::services::shell_progress::deregister_shell_hook(hwnd);
+            self.shell_hook_registered = false;
+        }
         self.unregister_hotkeys();
         unsafe {
             let _ = UnregisterHotKey(Some(hwnd), HOTKEY_QUICK_ASK_ESC);

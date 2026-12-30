@@ -132,6 +132,14 @@ impl ImapOtpWatcher {
         }
     }
 
+    /// Wakes `WaitForMultipleObjects` without triggering a mail check so IDLE can
+    /// immediately recalculate its adaptive window after a foreground window switch.
+    pub fn notify_foreground_changed(&self) {
+        if !self.wake_event.is_invalid() && !self.wake_event.0.is_null() {
+            unsafe { let _ = SetEvent(self.wake_event); }
+        }
+    }
+
     pub fn reconnect_now(&self) {
         self.force_reconnect.store(true, Ordering::Relaxed);
         if let Some(sock) = self.active_sock.lock().ok().and_then(|g| g.clone()) {

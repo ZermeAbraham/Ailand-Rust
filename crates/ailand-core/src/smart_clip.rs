@@ -19,6 +19,7 @@ const MAX_ANALYZE_CHARS: usize = 12_000;
 pub enum SmartClipAction {
     CopyText(String),
     OpenPath(String),
+    OpenUrl(String),
     SendToQuickAsk(String),
 }
 
@@ -55,7 +56,13 @@ where
     if let Some(s) = detect_hex_color(trimmed) {
         return Some(s);
     }
-    if let Some(s) = detect_tracking_url(trimmed) {
+    if let Some(s) = detect_rgb_color(trimmed) {
+        return Some(s);
+    }
+    if let Some(s) = detect_url(trimmed) {
+        return Some(s);
+    }
+    if let Some(s) = detect_email(trimmed) {
         return Some(s);
     }
     if let Some(s) = detect_jwt(trimmed, now_unix_sec, tz_offset_min) {
@@ -151,7 +158,52 @@ fn is_tracker_param(key: &str, host_low: &str) -> bool {
     false
 }
 
-fn detect_tracking_url(s: &str) -> Option<SmartClipSuggestion> {
+fn detect_rgb_color(s: &str) -> Option<SmartClipSuggestion> {
+    let low = s.to_ascii_lowercase();
+    let inner = low
+        .strip_prefix("rgb(")
+        .or_else(|| low.strip_prefix("rgba("))?
+        .strip_suffix(')')?;
+    let mut parts = inner.split(',').map(str::trim);
+    let r: u8 = parts.next()?.parse().ok()?;
+    let g: u8 = parts.next()?.parse().ok()?;
+    let b: u8 = parts.next()?.parse().ok()?;
+    let hex = format!("#{r:02X}{g:02X}{b:02X}");
+    let (h, sat, l) = rgb_to_hsl(r, g, b);
+    let swatch = ColorRgba::new(r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, 1.0);
+    Some(SmartClipSuggestion {
+        title: format!("Color {hex}"),
+        subtitle: format!("rgb({r}, {g}, {b}) · hsl({h}°, {sat}%, {l}%)"),
+        action_label: String::from("Copiar HEX"),
+        action: SmartClipAction::CopyText(hex),
+        accent: swatch,
+        swatch: Some(swatch),
+    })
+}
+
+fn detect_email(s: &str) -> Option<SmartClipSuggestion> {
+    if s.len() < 6 || s.len() > 160 || s.contains(char::is_whitespace) || s.contains('/') {
+        return None;
+    }
+    let (local, domain) = s.split_once('@')?;
+    if local.is_empty() || domain.contains('@') || !domain.contains('.') {
+        return None;
+    }
+    let tld = domain.rsplit('.').next()?;
+    if tld.len() < 2 || !tld.chars().all(|c| c.is_ascii_alphabetic()) {
+        return None;
+    }
+    Some(SmartClipSuggestion {
+        title: String::from("Correo detectado"),
+        subtitle: s.to_string(),
+        action_label: String::from("Abrir"),
+        action: SmartClipAction::OpenUrl(format!("mailto:{s}")),
+        accent: ColorRgba::from_hex(0x34D399, 1.0),
+        swatch: None,
+    })
+}
+
+fn detect_url(s: &str) -> Option<SmartClipSuggestion> {
     if s.contains(['\n', '\r', ' ', '\t']) {
         return None;
     }
@@ -163,51 +215,62 @@ fn detect_tracking_url(s: &str) -> Option<SmartClipSuggestion> {
     } else {
         return None;
     };
-    let q_pos = s.find('?')?;
     let host_end = after_scheme.find(['/', '?', '#']).unwrap_or(after_scheme.len());
     let host_low = after_scheme[..host_end].to_ascii_lowercase();
+    if host_low.is_empty() || !host_low.contains('.') {
+        return None;
+    }
 
-    let (before_hash, hash) = match s.find('#') {
-        Some(h) if h > q_pos => (&s[..h], &s[h..]),
-        _ => (s, ""),
-    };
-    let base = &before_hash[..q_pos];
-    let query = &before_hash[q_pos + 1..];
-    if query.is_empty() {
-        return None;
-    }
-    let mut kept = Vec::new();
-    let mut removed = 0usize;
-    for pair in query.split('&') {
-        if pair.is_empty() {
-            continue;
+    if let Some(q_pos) = s.find('?') {
+        let (before_hash, hash) = match s.find('#') {
+            Some(h) if h > q_pos => (&s[..h], &s[h..]),
+            _ => (s, ""),
+        };
+        let base = &before_hash[..q_pos];
+        let query = &before_hash[q_pos + 1..];
+        if !query.is_empty() {
+            let mut kept = Vec::new();
+            let mut removed = 0usize;
+            for pair in query.split('&') {
+                if pair.is_empty() {
+                    continue;
+                }
+                let key = pair.split('=').next().unwrap_or(pair);
+                if is_tracker_param(key, &host_low) {
+                    removed += 1;
+                } else {
+                    kept.push(pair);
+                }
+            }
+            if removed > 0 {
+                let clean = if kept.is_empty() {
+                    format!("{base}{hash}")
+                } else {
+                    format!("{base}?{}{hash}", kept.join("&"))
+                };
+                let label = if removed == 1 {
+                    "1 rastreador eliminado".into()
+                } else {
+                    format!("{removed} rastreadores eliminados")
+                };
+                return Some(SmartClipSuggestion {
+                    title: String::from("URL con rastreadores"),
+                    subtitle: format!("{host_low} · {label}"),
+                    action_label: String::from("Limpiar"),
+                    action: SmartClipAction::CopyText(clean),
+                    accent: ColorRgba::from_hex(0x38BDF8, 1.0),
+                    swatch: None,
+                });
+            }
         }
-        let key = pair.split('=').next().unwrap_or(pair);
-        if is_tracker_param(key, &host_low) {
-            removed += 1;
-        } else {
-            kept.push(pair);
-        }
     }
-    if removed == 0 {
-        return None;
-    }
-    let clean = if kept.is_empty() {
-        format!("{base}{hash}")
-    } else {
-        format!("{base}?{}{hash}", kept.join("&"))
-    };
-    let label = if removed == 1 {
-        "1 rastreador eliminado".into()
-    } else {
-        format!("{removed} rastreadores eliminados")
-    };
+
     Some(SmartClipSuggestion {
-        title: String::from("URL con rastreadores"),
-        subtitle: format!("{host_low} · {label}"),
-        action_label: String::from("Limpiar"),
-        action: SmartClipAction::CopyText(clean),
-        accent: ColorRgba::from_hex(0x38BDF8, 1.0),
+        title: String::from("Enlace detectado"),
+        subtitle: host_low,
+        action_label: String::from("Abrir"),
+        action: SmartClipAction::OpenUrl(s.to_string()),
+        accent: ColorRgba::from_hex(0x60A5FA, 1.0),
         swatch: None,
     })
 }
@@ -406,11 +469,23 @@ mod tests {
     }
 
     #[test]
-    fn strips_url_trackers_only_when_present() {
+    fn strips_url_trackers_and_opens_clean_urls() {
         let url = "https://youtu.be/abc123?si=xyz&utm_source=share&t=42";
         let s = analyze_clipboard_smart(url, 1_700_000_000, 0, no_path).expect("url");
         assert_eq!(s.action, SmartClipAction::CopyText("https://youtu.be/abc123?t=42".into()));
-        assert!(analyze_clipboard_smart("https://example.com/page?id=1", 1_700_000_000, 0, no_path).is_none());
+        let clean = analyze_clipboard_smart("https://campus.uveg.edu.mx/auth", 1_700_000_000, 0, no_path)
+            .expect("clean url");
+        assert_eq!(clean.title, "Enlace detectado");
+        assert_eq!(clean.action, SmartClipAction::OpenUrl("https://campus.uveg.edu.mx/auth".into()));
+    }
+
+    #[test]
+    fn detects_rgb_color_and_email() {
+        let c = analyze_clipboard_smart("rgb(59, 130, 246)", 0, 0, no_path).expect("rgb");
+        assert_eq!(c.action, SmartClipAction::CopyText("#3B82F6".into()));
+        assert!(c.swatch.is_some());
+        let em = analyze_clipboard_smart("usuario@ejemplo.com", 0, 0, no_path).expect("email");
+        assert_eq!(em.action, SmartClipAction::OpenUrl("mailto:usuario@ejemplo.com".into()));
     }
 
     #[test]

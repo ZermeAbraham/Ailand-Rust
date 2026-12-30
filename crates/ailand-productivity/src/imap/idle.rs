@@ -7,30 +7,42 @@ use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::HANDLE;
-use windows::Win32::System::Threading::ResetEvent;
-use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowTextW};
+use windows::core::PWSTR;
+use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::System::Threading::{
+    OpenProcess, QueryFullProcessImageNameW, ResetEvent, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId,
+};
 
 use super::protocol::{
     fetch_seq_range_combined, fetch_uid_combined, has_recent_positive, line_has_fetch, line_is_bye,
     parse_exists_count, read_until_tag, search_new_uids, send_login_and_examine,
+    send_noop_check_exists,
 };
 use super::tls::{SchannelStream, WaitOutcome};
 use super::{post_notify, ImapConfig, ImapEvent};
 
-const IDLE_RENEW_SEC: u64 = 300;
-const IDLE_OTP_DIALOG_SEC: u64 = 4;
+const IDLE_RENEW_SEC: u64 = 780;
+const IDLE_BROWSER_SEC: u64 = 4;
+const IDLE_LOGIN_SEC: u64 = 2;
 const LOOKBACK_UIDS: u32 = 10;
 const LOOKBACK_MAX_AGE_SEC: i64 = 600;
 
-// Lower IDLE renewal window from 5 min to 4 s while a login/verification/mail window is focused.
-// Only sends lightweight DONE/IDLE over the already-open TLS socket (zero reconnect overhead).
+const BROWSER_EXES: &[&str] = &[
+    "brave.exe", "chrome.exe", "msedge.exe", "firefox.exe", "opera.exe", "vivaldi.exe", "arc.exe",
+];
+
+// Fast IDLE renewal ONLY while a login/verification/mail window (2 s) or browser (4 s) is focused;
+// stays at 13 min (780 s) idle in desktop/games/IDEs and wakes instantly on foreground change.
 const OTP_TITLE_HINTS: &[&str] = &[
     "2fa", "mfa", "otp", "two-factor", "two factor", "verification", "verify",
     "verificar", "verificación", "verificacion", "doble factor", "login", "log in",
-    "sign in", "signin", "iniciar sesión", "iniciar sesion", "acceder", "confirm",
-    "security", "seguridad", "passcode", "código", "codigo", "steam guard",
-    "checkout", "gmail", "outlook", "mail", "correo",
+    "sign in", "sign-in", "signin", "iniciar sesión", "iniciar sesion", "acceder",
+    "confirm", "security", "seguridad", "passcode", "código", "codigo", "steam guard",
+    "checkout", "campus", "uveg", "auth", "gmail", "outlook", "mail", "correo",
 ];
 
 fn compute_idle_window_sec() -> u64 {
@@ -44,7 +56,31 @@ fn compute_idle_window_sec() -> u64 {
         if tlen > 0 {
             let title = String::from_utf16_lossy(&title_buf[..tlen as usize]).to_lowercase();
             if OTP_TITLE_HINTS.iter().any(|h| title.contains(h)) {
-                return IDLE_OTP_DIALOG_SEC;
+                return IDLE_LOGIN_SEC;
+            }
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid != 0 {
+            if let Ok(proc_h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+                let mut path_buf = [0u16; 512];
+                let mut len = path_buf.len() as u32;
+                let ok = QueryFullProcessImageNameW(
+                    proc_h,
+                    PROCESS_NAME_WIN32,
+                    PWSTR(path_buf.as_mut_ptr()),
+                    &mut len,
+                )
+                .is_ok();
+                let _ = CloseHandle(proc_h);
+                if ok && len > 0 {
+                    let full = String::from_utf16_lossy(&path_buf[..len as usize]).to_lowercase();
+                    if let Some(exe) = full.rsplit('\\').next() {
+                        if BROWSER_EXES.contains(&exe) {
+                            return IDLE_BROWSER_SEC;
+                        }
+                    }
+                }
             }
         }
     }
@@ -188,6 +224,7 @@ pub(super) fn run_idle_session(
 
     stream.set_read_timeout(Some(Duration::from_secs(4)));
     let mut followups: Vec<Instant> = Vec::new();
+    let mut renew_count: u32 = 0;
 
     while !stop.load(Ordering::Relaxed) && !force_reconnect.load(Ordering::Relaxed) {
         seq = seq.wrapping_add(1);
@@ -196,6 +233,7 @@ pub(super) fn run_idle_session(
         stream.write_all(format!("{idle_tag} IDLE\r\n").as_bytes())?;
         let mut sig = wait_idle_ack(&mut stream, &idle_tag, &mut buf)?;
         let idle_started = Instant::now();
+        let mut explicit_wake = false;
 
         while !stop.load(Ordering::Relaxed) && !force_reconnect.load(Ordering::Relaxed) {
             let drained = drain_idle_lines_for_event(&mut buf)?;
@@ -210,6 +248,7 @@ pub(super) fn run_idle_session(
             }
             if wake.swap(false, Ordering::Relaxed) {
                 unsafe { let _ = ResetEvent(wake_event); }
+                explicit_wake = true;
                 let now = Instant::now();
                 followups = vec![
                     now + Duration::from_millis(200),
@@ -223,6 +262,7 @@ pub(super) fn run_idle_session(
             if let Some(&next_f) = followups.first() {
                 if now >= next_f {
                     followups.remove(0);
+                    explicit_wake = true;
                     sig.triggered = true;
                     break;
                 }
@@ -234,7 +274,12 @@ pub(super) fn run_idle_session(
                 sig.triggered = max_win < IDLE_RENEW_SEC;
                 break;
             }
-            let mut wait_ms = (win_ms - elapsed_ms).min(15_000) as u32;
+            // Full 13-min sleep in non-browser idle (0% polling); 1s cap only while in browser/login.
+            let mut wait_ms = if max_win == IDLE_RENEW_SEC {
+                (win_ms - elapsed_ms).min(IDLE_RENEW_SEC * 1000) as u32
+            } else {
+                (win_ms - elapsed_ms).min(1_000) as u32
+            };
             if let Some(&next_f) = followups.first() {
                 wait_ms = wait_ms.min((next_f.saturating_duration_since(now).as_millis() as u32).max(20));
             }
@@ -247,7 +292,12 @@ pub(super) fn run_idle_session(
                     let _ = stream.read_some(&mut buf)?;
                 }
                 WaitOutcome::Closed => return Err("Conexión IMAP cerrada por el servidor".into()),
-                WaitOutcome::WakeOrStop | WaitOutcome::Timeout => {}
+                WaitOutcome::WakeOrStop => {
+                    if !wake.load(Ordering::Relaxed) && !stop.load(Ordering::Relaxed) {
+                        unsafe { let _ = ResetEvent(wake_event); }
+                    }
+                }
+                WaitOutcome::Timeout => {}
             }
         }
 
@@ -268,6 +318,14 @@ pub(super) fn run_idle_session(
                 last_exists = ex;
             }
             continue;
+        }
+
+        renew_count = renew_count.wrapping_add(1);
+        // If DONE didn't report a higher EXISTS, send a lightweight NOOP (~30 ms) instead of UID SEARCH.
+        if sig.max_exists.is_none_or(|ex| ex <= last_exists) {
+            if let Ok(Some(ex)) = send_noop_check_exists(&mut stream, &mut buf, &mut seq) {
+                sig.max_exists = Some(sig.max_exists.map_or(ex, |m| m.max(ex)));
+            }
         }
 
         let prev_last_uid = last_uid;
@@ -297,7 +355,8 @@ pub(super) fn run_idle_session(
             last_exists = ex;
         }
 
-        if !fetched_fast {
+        // Fall back to UID SEARCH only on explicit wake or every 4th renewal (delete+insert safety net).
+        if !fetched_fast && (explicit_wake || renew_count.is_multiple_of(4)) {
             let mut new_uids = search_new_uids(&mut stream, &mut buf, &mut seq, last_uid)?;
             new_uids.retain(|u| !seen_uids.contains(u));
             if !new_uids.is_empty() {

@@ -278,6 +278,46 @@ impl WinSqlite {
         Some(conn)
     }
 
+    /// Opens a live database (e.g. Chromium `History`) strictly read-only without file locks
+    /// (`?mode=ro&nolock=1`). Escapes `%`, `#`, and `?` for safe SQLite URI paths.
+    pub fn open_readonly_nolock(path: &Path) -> Option<Self> {
+        let api = sqlite_api()?;
+        let normalized = path
+            .to_string_lossy()
+            .replace('\\', "/")
+            .replace('%', "%25")
+            .replace('#', "%23")
+            .replace('?', "%3F");
+        let uri = format!(
+            "file:///{}?mode=ro&nolock=1",
+            normalized.trim_start_matches('/')
+        );
+        let uri_c = CString::new(uri).ok()?;
+        let mut db: *mut c_void = ptr::null_mut();
+        unsafe {
+            if (api.open_v2)(
+                uri_c.as_ptr(),
+                &mut db,
+                SQLITE_OPEN_READONLY | SQLITE_OPEN_URI,
+                ptr::null(),
+            ) != SQLITE_OK
+                || db.is_null()
+            {
+                if !db.is_null() {
+                    let _ = (api.close)(db);
+                }
+                return None;
+            }
+        }
+        let conn = Self {
+            api,
+            db,
+            read_only: true,
+        };
+        let _ = conn.exec_sql("PRAGMA query_only=ON; PRAGMA busy_timeout=100;");
+        Some(conn)
+    }
+
     pub fn last_errcode(&self) -> c_int {
         unsafe { (self.api.errcode)(self.db) }
     }
@@ -384,5 +424,25 @@ impl Drop for WinSqlite {
             }
             self.db = ptr::null_mut();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_readonly_nolock_reads_live_db_without_sidecars() {
+        let dir = std::env::temp_dir().join(format!("ailand_nolock_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db_path = dir.join("test%20#1.db");
+        let rw = WinSqlite::open(&db_path).expect("create rw");
+        // Chromium `History` uses rollback journal mode (DELETE), which supports `?mode=ro&nolock=1`.
+        assert!(rw.exec_sql("PRAGMA journal_mode=DELETE; CREATE TABLE t (v INTEGER); INSERT INTO t VALUES (42);"));
+        let ro = WinSqlite::open_readonly_nolock(&db_path).expect("open nolock");
+        assert_eq!(ro.query_i64("SELECT v FROM t LIMIT 1;"), Some(42));
+        drop(ro);
+        drop(rw);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

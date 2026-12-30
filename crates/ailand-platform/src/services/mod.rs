@@ -1,6 +1,7 @@
 //! Event-driven Phase C system services (zero polling at idle, 256 KB worker stacks).
 
 pub mod downloads;
+mod downloads_chromium;
 pub mod guard_ipc;
 pub mod live_activity;
 pub mod notifications;
@@ -9,6 +10,7 @@ pub mod osd;
 pub mod power;
 pub mod privacy;
 pub mod raw_input;
+pub mod shell_progress;
 pub mod smooth_bridge;
 pub mod startup;
 pub mod steam_downloads;

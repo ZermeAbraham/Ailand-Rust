@@ -378,6 +378,10 @@ unsafe extern "system" fn wnd_proc(
                 app.on_live_activity_ipc();
                 return LRESULT(0);
             }
+            m if m != 0 && m == crate::services::shell_progress::shell_hook_msg() => {
+                app.on_shell_hook_event(wparam.0, lparam.0);
+                return LRESULT(0);
+            }
             m if m != 0 && m == ailand_wake_msg() => {
                 if app.model.in_game_hidden {
                     app.restore_island_from_game();

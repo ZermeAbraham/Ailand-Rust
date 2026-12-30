@@ -61,7 +61,11 @@ impl AppState {
         };
 
         self.active_smart_clip = Some(suggestion.clone());
+        self.leave_active_modal_state(IslandState::Toast);
         self.cancel_hover_timers();
+        self.peek_rearm_needed = false;
+        self.peek_in_hitbox = false;
+        self.peek_prox_active = false;
         self.ensure_stage_mode(StageMode::FullStage);
         if !matches!(self.model.state, IslandState::Toast | IslandState::AppLaunch) {
             self.model.return_state = self.model.state;
@@ -88,6 +92,7 @@ impl AppState {
         self.model.transition_to(IslandState::Toast);
         self.render_now(true);
         self.sync_anim_timer();
+        self.refresh_click_through_at_cursor();
     }
 
     pub(super) fn execute_active_smart_clip(&mut self) {
@@ -105,6 +110,14 @@ impl AppState {
             }
             SmartClipAction::OpenPath(path) => {
                 ShelfService::open_item(&path);
+                let back = self.idle_return_state();
+                self.transition_to(back);
+            }
+            SmartClipAction::OpenUrl(url) => {
+                let low = url.to_ascii_lowercase();
+                if low.starts_with("http://") || low.starts_with("https://") || low.starts_with("mailto:") {
+                    ShelfService::open_item(&url);
+                }
                 let back = self.idle_return_state();
                 self.transition_to(back);
             }

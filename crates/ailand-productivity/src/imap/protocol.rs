@@ -8,8 +8,8 @@ use super::mime::{parse_fetch_body_with_headers, parse_fetch_headers};
 use super::tls::SchannelStream;
 use super::ImapConfig;
 
-pub(super) const FETCH_BODY_LIMIT_BYTES: usize = 32_768;
-const READ_TAG_MAX_BYTES: usize = 256 * 1024;
+pub(super) const FETCH_BODY_LIMIT_BYTES: usize = 131_072;
+const READ_TAG_MAX_BYTES: usize = 384 * 1024;
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct MailboxState {
@@ -247,6 +247,19 @@ pub(super) fn parse_fetch_highest_uid(resp: &str) -> Option<u32> {
         rest = after;
     }
     best
+}
+
+/// Fast `NOOP` (~30 ms on Gmail) to flush pending `* N EXISTS` without a full `UID SEARCH`.
+pub(super) fn send_noop_check_exists(
+    stream: &mut SchannelStream,
+    buf: &mut Vec<u8>,
+    seq: &mut u32,
+) -> Result<Option<u32>, String> {
+    *seq = seq.wrapping_add(1);
+    let nt = format!("N{seq}");
+    stream.write_all(format!("{nt} NOOP\r\n").as_bytes())?;
+    let resp = read_until_tag(stream, &nt, buf, 6)?;
+    Ok(parse_exists_count(&resp))
 }
 
 pub(super) fn search_new_uids(

@@ -3,13 +3,28 @@
 //! Notifications at runtime while keeping Shelf (Estante), Gaming, Discord, OTP, Media,
 //! Quick Ask, and Screenshot/Pin fully active.
 
-use ailand_core::{GuardEventKind, HubTab};
+use ailand_core::{normalize_game_key, GuardEventKind, HubTab};
 
-use crate::services::{read_guard_state, SmoothBridgeService};
+use crate::services::{
+    is_guard_payload_fresh, is_guard_pid_alive, read_guard_state, SmoothBridgeService,
+};
 
 use super::{AppState, WM_APP_SMOOTH_BRIDGE};
 
+const MAX_INITIAL_GUARD_AGE_MS: u64 = 12 * 60 * 60 * 1000;
+
 impl AppState {
+    pub(super) fn reconcile_guard_liveness(&mut self) -> bool {
+        if self.guard_pid.is_some_and(|p| !is_guard_pid_alive(p)) {
+            self.guard_pid = None;
+            self.guard_attached_game = None;
+            self.smooth_closed_by_guard = false;
+            self.apply_smooth_lite_state();
+            return false;
+        }
+        true
+    }
+
     pub(super) fn start_smooth_bridge(&mut self) {
         if self.demo_mode {
             return;
@@ -18,14 +33,21 @@ impl AppState {
             self.smooth_bridge =
                 SmoothBridgeService::start(self.hwnd.0 as isize, WM_APP_SMOOTH_BRIDGE);
         }
-        // Sync initial guard state if ailand-guard is already running.
+        // Only adopt persisted state.json if it comes from a live, non-stale guard process.
         if let Some(payload) = read_guard_state() {
-            self.smooth_closed_by_guard = payload.smooth_closed_by_guard;
-            if payload.smooth_running {
-                self.smooth_running_detected = true;
+            if payload.pid != 0 && is_guard_payload_fresh(&payload, MAX_INITIAL_GUARD_AGE_MS) {
+                self.guard_pid = Some(payload.pid);
+                self.last_guard_boot_id = payload.boot_id;
+                self.last_guard_seq = payload.seq;
+                self.smooth_closed_by_guard = payload.smooth_closed_by_guard;
+                if payload.smooth_running {
+                    self.smooth_running_detected = true;
+                }
+                if payload.in_game && !payload.exe.is_empty() {
+                    self.guard_attached_game = Some(normalize_game_key(&payload.exe));
+                }
+                self.apply_smooth_lite_state();
             }
-            self.last_guard_seq = payload.seq;
-            self.apply_smooth_lite_state();
         }
     }
 
@@ -81,6 +103,7 @@ impl AppState {
     }
 
     pub(super) fn on_smooth_bridge_events(&mut self) {
+        self.reconcile_guard_liveness();
         let events = match self.smooth_bridge.as_ref() {
             Some(svc) => svc.drain(),
             None => return,
@@ -100,10 +123,19 @@ impl AppState {
         let Some(payload) = read_guard_state() else {
             return;
         };
+        if payload.pid != 0 && !is_guard_pid_alive(payload.pid) {
+            self.reconcile_guard_liveness();
+            return;
+        }
+        if payload.boot_id != self.last_guard_boot_id {
+            self.last_guard_boot_id = payload.boot_id;
+            self.last_guard_seq = 0;
+        }
         if payload.seq != 0 && payload.seq == self.last_guard_seq {
             return;
         }
         self.last_guard_seq = payload.seq;
+        self.guard_pid = (payload.pid != 0).then_some(payload.pid);
         self.smooth_running_detected = payload.smooth_running;
         self.smooth_closed_by_guard = payload.smooth_closed_by_guard;
         self.apply_smooth_lite_state();
@@ -115,20 +147,26 @@ impl AppState {
         match payload.event {
             GuardEventKind::GameLaunch => {
                 if !payload.exe.is_empty() {
-                    self.guard_attached_game = Some(payload.exe.clone());
-                    self.model.gamebar.game_name = payload.exe.clone();
+                    let norm = normalize_game_key(&payload.exe);
+                    let display_exe = payload.exe.trim_end_matches(".exe").trim_end_matches(".EXE").to_string();
+                    self.guard_attached_game = Some(norm.clone());
+                    self.model.gamebar.game_name = display_exe.clone();
                     self.check_prelaunch_battery_alerts();
                     let triggers = if self.model.settings.discord_trigger_games.trim().is_empty() {
                         ailand_gaming::DEFAULT_DISCORD_TRIGGER_GAMES
                     } else {
                         self.model.settings.discord_trigger_games.as_str()
                     };
+                    let hook_allowed = match payload.discord_hook {
+                        Some(v) => v,
+                        None => ailand_gaming::matches_discord_trigger_game(&norm, triggers),
+                    };
                     if self.model.settings.mod_discord
-                        && ailand_gaming::matches_discord_trigger_game(&payload.exe, triggers)
-                        && self.active_discord_game.as_deref() != Some(payload.exe.as_str())
+                        && hook_allowed
+                        && self.active_discord_game.as_deref() != Some(norm.as_str())
                     {
-                        self.active_discord_game = Some(payload.exe.clone());
-                        self.notify_discord_game_started(&payload.exe);
+                        self.active_discord_game = Some(norm);
+                        self.notify_discord_game_started(&display_exe);
                     }
                 }
             }
@@ -140,10 +178,14 @@ impl AppState {
                 };
                 self.guard_attached_game = None;
                 self.cancel_discord_exit_check();
-                self.active_discord_game = None;
+                let was_active = self.active_discord_game.take().is_some();
                 self.model.gamebar.game_name.clear();
                 if self.model.settings.mod_discord
+                    && payload.discord_hook != Some(false)
                     && !exe.is_empty()
+                    && (was_active
+                        || self.discord_joined_for_game
+                        || self.discord_launched_by_ailand)
                     && (self.discord_joined_for_game
                         || self.model.discord.in_call
                         || self.discord_launched_by_ailand

@@ -12,6 +12,7 @@ ailand-productivity = { workspace = true }
 ailand-gaming = { workspace = true }
 ailand-render = { workspace = true }
 windows-core = { workspace = true }
+windows-future = { workspace = true }
 windows = { workspace = true, features = [
     "ApplicationModel",
     "Foundation",

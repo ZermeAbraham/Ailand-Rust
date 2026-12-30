@@ -8,8 +8,10 @@ use ailand_render::{
     hit_test_settings, SettingsAction, HOTKEY_VISIBLE_ROWS, INTEGRATIONS_TOTAL_ROWS,
     INTEGRATIONS_VISIBLE_ROWS,
 };
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, ReleaseCapture, VK_CONTROL};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, ReleaseCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_CONTROL,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, DestroyWindow, GetWindowLongPtrW, SendMessageW, SetWindowLongPtrW,
     SetWindowPos, ShowWindow, GWLP_USERDATA, HTCAPTION, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
@@ -18,6 +20,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::{SettingsEvent, SettingsWinState};
+
+const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
 
 const VK_ESCAPE: usize = 0x1B;
 const VK_BACK: usize = 0x08;
@@ -59,7 +63,7 @@ pub(super) unsafe extern "system" fn settings_wnd_proc(
         Destroy,
         Minimize,
         StartCaptionDrag,
-        ResizeDpi { pw: i32, ph: i32, dpi: f32 },
+        ResizeDpi { pos: Option<(i32, i32)>, pw: i32, ph: i32, dpi: f32 },
     }
 
     let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const RefCell<SettingsWinState>;
@@ -73,11 +77,22 @@ pub(super) unsafe extern "system" fn settings_wnd_proc(
                 WM_DPICHANGED => {
                     let new_dpi = ((wparam.0 & 0xFFFF) as f32).max(48.0);
                     st.scale = (new_dpi / 96.0).max(0.5);
+                    let suggested = (lparam.0 != 0).then(|| unsafe { *(lparam.0 as *const RECT) });
                     let pw = (SETTINGS_WIN_W * st.scale).round() as i32;
                     let ph = (SETTINGS_WIN_H * st.scale).round() as i32;
-                    (true, PostAct::ResizeDpi { pw, ph, dpi: new_dpi })
+                    (true, PostAct::ResizeDpi { pos: suggested.map(|r| (r.left, r.top)), pw, ph, dpi: new_dpi })
                 }
                 WM_MOUSEMOVE => {
+                    if !st.tracking_leave {
+                        let mut tme = TRACKMOUSEEVENT {
+                            cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                            dwFlags: TME_LEAVE,
+                            hwndTrack: hwnd,
+                            dwHoverTime: 0,
+                        };
+                        unsafe { let _ = TrackMouseEvent(&mut tme); }
+                        st.tracking_leave = true;
+                    }
                     let x = (lparam.0 & 0xFFFF) as i16 as f32 / st.scale;
                     let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / st.scale;
                     let hit = hit_test_settings(
@@ -85,6 +100,13 @@ pub(super) unsafe extern "system" fn settings_wnd_proc(
                     );
                     if hit != st.hover_id {
                         st.hover_id = hit;
+                        st.redraw();
+                    }
+                    (true, PostAct::None)
+                }
+                WM_MOUSELEAVE_MSG => {
+                    st.tracking_leave = false;
+                    if st.hover_id.take().is_some() {
                         st.redraw();
                     }
                     (true, PostAct::None)
@@ -260,9 +282,13 @@ pub(super) unsafe extern "system" fn settings_wnd_proc(
                 let _ = ReleaseCapture();
                 SendMessageW(hwnd, WM_NCLBUTTONDOWN, Some(WPARAM(HTCAPTION as usize)), Some(LPARAM(0)));
             },
-            PostAct::ResizeDpi { pw, ph, dpi } => {
+            PostAct::ResizeDpi { pos, pw, ph, dpi } => {
                 unsafe {
-                    let _ = SetWindowPos(hwnd, None, 0, 0, pw, ph, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+                    if let Some((x, y)) = pos {
+                        let _ = SetWindowPos(hwnd, None, x, y, pw, ph, SWP_NOZORDER | SWP_NOACTIVATE);
+                    } else {
+                        let _ = SetWindowPos(hwnd, None, 0, 0, pw, ph, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+                    }
                 }
                 if let Ok(mut st) = unsafe { (*ptr).try_borrow_mut() } {
                     let _ = st.render.resize(pw as u32, ph as u32, dpi);

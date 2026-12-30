@@ -25,18 +25,46 @@ fn library_cache() -> &'static Mutex<Option<(Instant, Vec<GameEntry>)>> {
     CACHE.get_or_init(|| Mutex::new(None))
 }
 
-/// Scans Steam and Epic Games libraries and returns top entries sorted by recency & playtime.
-pub fn scan_installed_games(max_games: usize) -> Vec<GameEntry> {
-    let mut all = steam::scan_steam_games();
-    all.extend(epic::scan_epic_games());
-    all.sort_by(|a, b| {
+fn sort_store(list: &mut [GameEntry]) {
+    list.sort_by(|a, b| {
         b.last_played
             .cmp(&a.last_played)
             .then_with(|| b.playtime_minutes.cmp(&a.playtime_minutes))
             .then_with(|| a.title.cmp(&b.title))
     });
-    all.truncate(max_games);
-    all
+}
+
+/// Merges Steam and Epic entries reserving a quota for Epic so >=12 Steam games never starve it.
+pub(crate) fn merge_store_games(
+    mut steam: Vec<GameEntry>,
+    mut epic: Vec<GameEntry>,
+    max_games: usize,
+) -> Vec<GameEntry> {
+    sort_store(&mut steam);
+    sort_store(&mut epic);
+    if max_games == 0 {
+        return Vec::new();
+    }
+    if steam.len() + epic.len() <= max_games {
+        steam.extend(epic);
+        return steam;
+    }
+    let epic_take = if epic.is_empty() {
+        0
+    } else if steam.is_empty() {
+        epic.len().min(max_games)
+    } else {
+        epic.len().min((max_games / 3).max(1))
+    };
+    let steam_take = steam.len().min(max_games.saturating_sub(epic_take));
+    let mut out: Vec<GameEntry> = steam.into_iter().take(steam_take).collect();
+    out.extend(epic.into_iter().take(max_games.saturating_sub(out.len())));
+    out
+}
+
+/// Scans Steam and Epic Games libraries and returns top entries without starving Epic.
+pub fn scan_installed_games(max_games: usize) -> Vec<GameEntry> {
+    merge_store_games(steam::scan_steam_games(), epic::scan_epic_games(), max_games)
 }
 
 /// Returns cached installed games if fresh (< 5 min TTL), otherwise rescans disk once.
@@ -50,7 +78,7 @@ pub fn scan_installed_games_cached(max_games: usize, force_refresh: bool) -> Vec
             }
         }
     }
-    let fresh = scan_installed_games(max_games.max(12));
+    let fresh = scan_installed_games(max_games.max(24));
     if let Ok(mut g) = library_cache().lock() {
         *g = Some((Instant::now(), fresh.clone()));
     }
@@ -123,10 +151,14 @@ pub fn launch_or_focus_playnite(custom_path: &str) -> (bool, String) {
         return (false, "Playnite no encontrado".into());
     };
     let w_exe = HSTRING::from(exe.to_string_lossy().as_ref());
-    unsafe {
-        let _ = ShellExecuteW(None, w!("open"), PCWSTR(w_exe.as_ptr()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
+    let ok = unsafe {
+        ShellExecuteW(None, w!("open"), PCWSTR(w_exe.as_ptr()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL).0 as isize > 32
+    };
+    if ok {
+        (true, "Iniciando Playnite…".into())
+    } else {
+        (false, "No se pudo iniciar Playnite".into())
     }
-    (true, "Iniciando Playnite…".into())
 }
 
 pub fn launch_game(entry: &GameEntry) -> bool {
@@ -134,5 +166,34 @@ pub fn launch_game(entry: &GameEntry) -> bool {
     let w_uri = HSTRING::from(&entry.launch_uri);
     unsafe {
         ShellExecuteW(None, w!("open"), PCWSTR(w_uri.as_ptr()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL).0 as isize > 32
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk(title: &str, store: &str, lp: i64) -> GameEntry {
+        GameEntry {
+            appid: title.into(),
+            title: title.into(),
+            launch_uri: String::new(),
+            cover_path: String::new(),
+            playtime_minutes: 10,
+            last_played: lp,
+            store: store.into(),
+            cover: None,
+            accent: None,
+        }
+    }
+
+    #[test]
+    fn merge_store_games_reserves_epic_slots() {
+        let steam: Vec<_> = (0..15).map(|i| mk(&format!("S{i}"), "steam", 100 - i)).collect();
+        let epic: Vec<_> = (0..3).map(|i| mk(&format!("E{i}"), "epic", 0)).collect();
+        let merged = merge_store_games(steam, epic, 12);
+        assert_eq!(merged.len(), 12);
+        assert_eq!(merged.iter().filter(|g| g.store == "epic").count(), 3);
+        assert_eq!(merged.iter().filter(|g| g.store == "steam").count(), 9);
     }
 }

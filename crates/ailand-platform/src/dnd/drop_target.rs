@@ -139,6 +139,7 @@ struct IslandDropTarget {
     dpi_bits: Arc<AtomicU32>,
     tx: Sender<DropEvent>,
     outgoing_drag: Arc<AtomicBool>,
+    accepted: AtomicBool,
 }
 
 impl IDropTarget_Impl for IslandDropTarget_Impl {
@@ -160,6 +161,7 @@ impl IDropTarget_Impl for IslandDropTarget_Impl {
                 }
             }
         }
+        self.accepted.store(effect != DROPEFFECT_NONE, Ordering::Relaxed);
         if !pdweffect.is_null() {
             unsafe { *pdweffect = effect };
         }
@@ -172,7 +174,9 @@ impl IDropTarget_Impl for IslandDropTarget_Impl {
         pt: &POINTL,
         pdweffect: *mut DROPEFFECT,
     ) -> Result<()> {
-        let effect = if self.outgoing_drag.load(Ordering::Relaxed) {
+        let effect = if self.outgoing_drag.load(Ordering::Relaxed)
+            || !self.accepted.load(Ordering::Relaxed)
+        {
             DROPEFFECT_NONE
         } else {
             let hwnd = HWND(self.hwnd_raw as *mut c_void);
@@ -187,8 +191,10 @@ impl IDropTarget_Impl for IslandDropTarget_Impl {
     }
 
     fn DragLeave(&self) -> Result<()> {
-        let hwnd = HWND(self.hwnd_raw as *mut c_void);
-        post_event(hwnd, self.notify_msg, &self.tx, DropEvent::Leave);
+        if self.accepted.swap(false, Ordering::Relaxed) {
+            let hwnd = HWND(self.hwnd_raw as *mut c_void);
+            post_event(hwnd, self.notify_msg, &self.tx, DropEvent::Leave);
+        }
         Ok(())
     }
 
@@ -199,6 +205,7 @@ impl IDropTarget_Impl for IslandDropTarget_Impl {
         pt: &POINTL,
         pdweffect: *mut DROPEFFECT,
     ) -> Result<()> {
+        self.accepted.store(false, Ordering::Relaxed);
         let mut effect = DROPEFFECT_NONE;
         let hwnd = HWND(self.hwnd_raw as *mut c_void);
         let (x, y) = pointl_to_dip(hwnd, pt, &self.dpi_bits);
@@ -242,6 +249,7 @@ pub fn register_drop_target(
         dpi_bits: Arc::clone(&dpi_bits),
         tx,
         outgoing_drag,
+        accepted: AtomicBool::new(false),
     }
     .into();
     unsafe { RegisterDragDrop(hwnd, &target)? };

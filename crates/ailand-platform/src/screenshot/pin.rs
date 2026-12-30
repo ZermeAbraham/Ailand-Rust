@@ -7,7 +7,7 @@ use std::sync::mpsc::Sender;
 use ailand_core::{MediaArtwork, ScreenRect};
 use ailand_render::{RenderEngine, SharedGraphics};
 use windows::core::{w, Result};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -206,7 +206,7 @@ unsafe extern "system" fn pin_wnd_proc(
         None,
         Destroy,
         StartCaptionDrag,
-        ResizeAndPaint { pw: i32, ph: i32 },
+        ResizeAndPaint { pos: Option<(i32, i32)>, pw: i32, ph: i32 },
     }
 
     let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const RefCell<PinState>;
@@ -219,8 +219,9 @@ unsafe extern "system" fn pin_wnd_proc(
             WM_DPICHANGED => {
                 let new_dpi = ((wparam.0 & 0xFFFF) as f32).max(48.0);
                 st.scale_dpi = (new_dpi / 96.0).max(0.5);
+                let suggested = (lparam.0 != 0).then(|| unsafe { *(lparam.0 as *const RECT) });
                 let (_w, _h, pw, ph) = st.target_dims();
-                (true, PostAct::ResizeAndPaint { pw, ph })
+                (true, PostAct::ResizeAndPaint { pos: suggested.map(|r| (r.left, r.top)), pw, ph })
             }
             WM_LBUTTONDOWN => (true, PostAct::StartCaptionDrag),
             WM_MOUSEWHEEL => {
@@ -228,7 +229,7 @@ unsafe extern "system" fn pin_wnd_proc(
                 let factor = if delta > 0 { 1.12 } else { 1.0 / 1.12 };
                 st.zoom = (st.zoom * factor).clamp(0.4, 2.5);
                 let (_w, _h, pw, ph) = st.target_dims();
-                (true, PostAct::ResizeAndPaint { pw, ph })
+                (true, PostAct::ResizeAndPaint { pos: None, pw, ph })
             }
             WM_LBUTTONDBLCLK | WM_RBUTTONUP => (true, PostAct::Destroy),
             WM_KEYDOWN if wparam.0 == VK_ESCAPE => (true, PostAct::Destroy),
@@ -241,9 +242,13 @@ unsafe extern "system" fn pin_wnd_proc(
                 let _ = ReleaseCapture();
                 SendMessageW(hwnd, WM_NCLBUTTONDOWN, Some(WPARAM(HTCAPTION as usize)), Some(LPARAM(0)));
             },
-            PostAct::ResizeAndPaint { pw, ph } => {
+            PostAct::ResizeAndPaint { pos, pw, ph } => {
                 unsafe {
-                    let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, pw, ph, SWP_NOMOVE | SWP_NOACTIVATE);
+                    if let Some((x, y)) = pos {
+                        let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, pw, ph, SWP_NOACTIVATE);
+                    } else {
+                        let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, pw, ph, SWP_NOMOVE | SWP_NOACTIVATE);
+                    }
                 }
                 if let Ok(mut st) = unsafe { (*ptr).try_borrow_mut() } {
                     st.paint_current();

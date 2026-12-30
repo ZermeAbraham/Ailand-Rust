@@ -39,12 +39,14 @@ impl AppState {
     pub(super) fn apply_resolved_weather_city(&mut self, city: WeatherCity, label: String) {
         if let Some(db) = self.ensure_storage() {
             db.set_setting("weather_city", &city.to_json());
+            self.weather.invalidate_cache();
             self.model.weather = None;
             let (clock, _) = local_time_hhmm();
-            let _ = self.weather.refresh_if_needed(
+            if self.weather.refresh_if_needed(
                 Some(db), clock, self.hwnd.0 as isize, WM_APP_WEATHER, true,
-            );
-            self.model.weather_loading = true;
+            ) {
+                self.model.weather_loading = true;
+            }
         }
         self.push_settings_update(format!("Ciudad fijada: {label}"));
     }

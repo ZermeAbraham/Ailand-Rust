@@ -1,5 +1,5 @@
 //! Streaming Gemini SSE client over native `winhttp.dll` (zero OpenSSL, zero reqwest,
-//! 256 KB worker stack, RAII handles). Retries same model without `thinkingConfig` on HTTP 400.
+//! 256 KB worker stack, RAII handles). Supports instant in-flight abort and HTTP 400 retry.
 
 mod sse;
 
@@ -7,7 +7,7 @@ use std::ffi::c_void;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 
 use ailand_core::json_escape;
@@ -23,11 +23,14 @@ use windows::Win32::Networking::WinHttp::{
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 pub use sse::extract_gemini_sse_text;
-use sse::{drain_complete_sse_lines, format_http_error, handle_sse_line};
+use sse::{
+    drain_complete_sse_lines, feed_sse_line, flush_sse_event, format_http_error, SseEventOutcome,
+};
 
 const GEMINI_HOST: &str = "generativelanguage.googleapis.com";
 const MAX_ERROR_BODY_BYTES: usize = 2048;
 const MAX_SSE_RAW_BUF_BYTES: usize = 256 * 1024;
+const MAX_OUTPUT_TOKENS: u32 = 1536;
 
 const GEMINI_MODELS: &[(&str, Option<&str>)] = &[
     ("gemini-3.5-flash-lite", Some("minimal")),
@@ -44,6 +47,72 @@ impl Drop for WinHttpHandle {
                 let _ = WinHttpCloseHandle(self.0);
             }
             self.0 = ptr::null_mut();
+        }
+    }
+}
+
+/// Shared cancellation handle that closes the active WinHTTP request handle immediately so
+/// blocked `WinHttpReceiveResponse` / `WinHttpReadData` calls wake up without waiting 20 s.
+#[derive(Default)]
+pub struct GeminiCancel {
+    cancelled: AtomicBool,
+    active_req: Mutex<Option<isize>>,
+}
+
+impl GeminiCancel {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Relaxed)
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+        if let Ok(mut guard) = self.active_req.lock() {
+            if let Some(raw) = guard.take() {
+                unsafe {
+                    let _ = WinHttpCloseHandle(raw as *mut c_void);
+                }
+            }
+        }
+    }
+
+    fn attach(&self, req: *mut c_void) -> bool {
+        let Ok(mut guard) = self.active_req.lock() else {
+            return false;
+        };
+        if self.is_cancelled() {
+            return false;
+        }
+        *guard = Some(req as isize);
+        true
+    }
+}
+
+/// Guard ensuring the registered WinHTTP request handle is closed exactly once (either here or
+/// earlier by `GeminiCancel::cancel()`).
+struct AbortableRequestGuard<'a> {
+    slot: &'a GeminiCancel,
+    fallback: Option<*mut c_void>,
+}
+
+impl Drop for AbortableRequestGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.slot.active_req.lock() {
+            if let Some(raw) = guard.take() {
+                unsafe {
+                    let _ = WinHttpCloseHandle(raw as *mut c_void);
+                }
+                self.fallback = None;
+                return;
+            }
+        }
+        if let Some(raw) = self.fallback.take() {
+            unsafe {
+                let _ = WinHttpCloseHandle(raw);
+            }
         }
     }
 }
@@ -92,7 +161,7 @@ fn build_request_body(prompt: &str, max_tokens: u32, thinking_level: Option<&str
 pub fn spawn_gemini_sse(
     api_key: String,
     prompt: String,
-    cancel: Arc<AtomicBool>,
+    cancel: Arc<GeminiCancel>,
     tx: Sender<GeminiStreamEvent>,
     hwnd_raw: isize,
     notify_msg: u32,
@@ -103,7 +172,7 @@ pub fn spawn_gemini_sse(
         .spawn(move || {
             let res = run_gemini_sse(&api_key, &prompt, &cancel, &tx, hwnd_raw, notify_msg);
             if let Err(err) = res {
-                if !cancel.load(Ordering::Relaxed) {
+                if !cancel.is_cancelled() {
                     let _ = tx.send(GeminiStreamEvent::Error(err));
                     post_notify(hwnd_raw, notify_msg);
                 }
@@ -117,7 +186,7 @@ fn attempt_model_with_fallback(
     model: &str,
     thinking_level: Option<&str>,
     max_tokens: u32,
-    cancel: &AtomicBool,
+    cancel: &GeminiCancel,
     on_chunk: &mut impl FnMut(String),
 ) -> Result<AttemptOutcome, String> {
     let out = run_single_model_sse(key, prompt, model, thinking_level, max_tokens, cancel, on_chunk)?;
@@ -130,7 +199,7 @@ fn attempt_model_with_fallback(
 fn run_gemini_sse(
     api_key: &str,
     prompt: &str,
-    cancel: &AtomicBool,
+    cancel: &GeminiCancel,
     tx: &Sender<GeminiStreamEvent>,
     hwnd_raw: isize,
     notify_msg: u32,
@@ -141,7 +210,7 @@ fn run_gemini_sse(
     }
     let mut last_err = String::from("No se encontró un modelo Gemini disponible");
     for &(model, thinking_level) in GEMINI_MODELS {
-        if cancel.load(Ordering::Relaxed) {
+        if cancel.is_cancelled() {
             return Ok(());
         }
         let outcome = attempt_model_with_fallback(
@@ -149,7 +218,7 @@ fn run_gemini_sse(
             prompt,
             model,
             thinking_level,
-            512,
+            MAX_OUTPUT_TOKENS,
             cancel,
             &mut |piece| {
                 let _ = tx.send(GeminiStreamEvent::Chunk(piece));
@@ -158,7 +227,7 @@ fn run_gemini_sse(
         )?;
         match outcome {
             AttemptOutcome::Streamed => {
-                if !cancel.load(Ordering::Relaxed) {
+                if !cancel.is_cancelled() {
                     let _ = tx.send(GeminiStreamEvent::Done);
                     post_notify(hwnd_raw, notify_msg);
                 }
@@ -178,7 +247,7 @@ pub fn probe_gemini_once(api_key: &str) -> Result<String, String> {
     if key.is_empty() {
         return Err("Falta Gemini API Key".into());
     }
-    let cancel = AtomicBool::new(false);
+    let cancel = GeminiCancel::new();
     let mut last_err = String::from("Sin modelos disponibles");
     for &(model, thinking_level) in GEMINI_MODELS {
         let mut received = 0usize;
@@ -226,12 +295,10 @@ fn run_single_model_sse(
     model: &str,
     thinking_level: Option<&str>,
     max_tokens: u32,
-    cancel: &AtomicBool,
+    cancel: &GeminiCancel,
     on_chunk: &mut impl FnMut(String),
 ) -> Result<AttemptOutcome, String> {
-    if api_key.is_empty()
-        || api_key.bytes().any(|b| b <= 0x20 || b >= 0x7F)
-    {
+    if api_key.is_empty() || api_key.bytes().any(|b| b <= 0x20 || b >= 0x7F) {
         return Err("API key de Gemini inválida (contiene caracteres de control o espacios)".into());
     }
     let body = build_request_body(prompt, max_tokens, thinking_level);
@@ -260,7 +327,7 @@ fn run_single_model_sse(
         if connect.0.is_null() {
             return Err("No se pudo conectar con Gemini API".into());
         }
-        let request = WinHttpHandle(WinHttpOpenRequest(
+        let req_raw = WinHttpOpenRequest(
             connect.0,
             PCWSTR(verb.as_ptr()),
             PCWSTR(path.as_ptr()),
@@ -268,20 +335,24 @@ fn run_single_model_sse(
             PCWSTR::null(),
             ptr::null(),
             WINHTTP_FLAG_SECURE,
-        ));
-        if request.0.is_null() {
+        );
+        if req_raw.is_null() {
             return Err("No se pudo abrir solicitud HTTPS".into());
         }
+        let _req_guard = AbortableRequestGuard {
+            slot: cancel,
+            fallback: Some(req_raw),
+        };
+        if !cancel.attach(req_raw) {
+            return Ok(AttemptOutcome::Streamed);
+        }
+
         // Prevent WinHTTP from forwarding `x-goog-api-key` on HTTP redirects.
         let policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER.to_le_bytes();
-        WinHttpSetOption(
-            Some(request.0),
-            WINHTTP_OPTION_REDIRECT_POLICY,
-            Some(&policy),
-        )
-        .map_err(|_| "No se pudo fijar política de redirección segura".to_string())?;
+        WinHttpSetOption(Some(req_raw), WINHTTP_OPTION_REDIRECT_POLICY, Some(&policy))
+            .map_err(|_| "No se pudo fijar política de redirección segura".to_string())?;
         let sent = WinHttpSendRequest(
-            request.0,
+            req_raw,
             Some(&headers),
             Some(body_bytes.as_ptr().cast()),
             body_bytes.len() as u32,
@@ -289,7 +360,10 @@ fn run_single_model_sse(
             0,
         )
         .is_ok()
-            && WinHttpReceiveResponse(request.0, ptr::null_mut()).is_ok();
+            && WinHttpReceiveResponse(req_raw, ptr::null_mut()).is_ok();
+        if cancel.is_cancelled() {
+            return Ok(AttemptOutcome::Streamed);
+        }
         if !sent {
             return Err("Error de red al contactar Gemini API".into());
         }
@@ -297,7 +371,7 @@ fn run_single_model_sse(
         let mut status_code = 0u32;
         let mut status_len = std::mem::size_of::<u32>() as u32;
         if WinHttpQueryHeaders(
-            request.0,
+            req_raw,
             WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
             PCWSTR::null(),
             Some((&mut status_code as *mut u32).cast()),
@@ -310,7 +384,7 @@ fn run_single_model_sse(
         }
 
         if status_code >= 400 {
-            let err_body = read_bounded_error_body(request.0);
+            let err_body = read_bounded_error_body(req_raw);
             let low = err_body.to_ascii_lowercase();
             if status_code == 400
                 && thinking_level.is_some()
@@ -330,43 +404,72 @@ fn run_single_model_sse(
             return Err(format!("Respuesta HTTP inesperada de Gemini ({status_code})"));
         }
 
-        let mut buf = [0u8; 4096];
-        let mut raw_buf: Vec<u8> = Vec::with_capacity(4096);
-        let mut emitted = false;
-        let mut saw_done = false;
-        let mut read_err = false;
-        while !cancel.load(Ordering::Relaxed) && !saw_done {
-            let mut read = 0u32;
-            let ok = WinHttpReadData(request.0, buf.as_mut_ptr().cast(), buf.len() as u32, &mut read);
-            if ok.is_err() {
-                read_err = true;
-                break;
-            }
-            if read == 0 {
-                break;
-            }
-            if raw_buf.len().saturating_add(read as usize) > MAX_SSE_RAW_BUF_BYTES {
-                return Err("Línea SSE de Gemini excedió el límite de seguridad".into());
-            }
-            raw_buf.extend_from_slice(&buf[..read as usize]);
-            for line in drain_complete_sse_lines(&mut raw_buf) {
-                if handle_sse_line(&line, &mut emitted, on_chunk) {
+        read_sse_stream(req_raw, cancel, on_chunk)
+    }
+}
+
+unsafe fn read_sse_stream(
+    req_raw: *mut c_void,
+    cancel: &GeminiCancel,
+    on_chunk: &mut impl FnMut(String),
+) -> Result<AttemptOutcome, String> {
+    let mut buf = [0u8; 4096];
+    let mut raw_buf: Vec<u8> = Vec::with_capacity(4096);
+    let mut event_data = String::new();
+    let mut emitted = false;
+    let mut saw_done = false;
+    let mut read_err = false;
+    while !cancel.is_cancelled() && !saw_done {
+        let mut read = 0u32;
+        let ok = WinHttpReadData(req_raw, buf.as_mut_ptr().cast(), buf.len() as u32, &mut read);
+        if ok.is_err() {
+            read_err = true;
+            break;
+        }
+        if read == 0 {
+            break;
+        }
+        if raw_buf.len().saturating_add(read as usize) > MAX_SSE_RAW_BUF_BYTES {
+            return Err("Línea SSE de Gemini excedió el límite de seguridad".into());
+        }
+        raw_buf.extend_from_slice(&buf[..read as usize]);
+        for line in drain_complete_sse_lines(&mut raw_buf) {
+            match feed_sse_line(&line, &mut event_data, &mut emitted, on_chunk) {
+                SseEventOutcome::Continue => {}
+                SseEventOutcome::Done => {
+                    saw_done = true;
+                    break;
+                }
+                SseEventOutcome::Error(msg) => {
+                    if !emitted {
+                        return Ok(AttemptOutcome::Fatal(msg));
+                    }
                     saw_done = true;
                     break;
                 }
             }
         }
-        if read_err && !cancel.load(Ordering::Relaxed) {
-            return Err("Conexión interrumpida con Gemini".into());
-        }
-        if !cancel.load(Ordering::Relaxed) && !saw_done && !raw_buf.is_empty() {
+    }
+    if cancel.is_cancelled() {
+        return Ok(AttemptOutcome::Streamed);
+    }
+    if read_err {
+        return Err("Conexión interrumpida con Gemini".into());
+    }
+    if !saw_done {
+        if !raw_buf.is_empty() {
             let tail = String::from_utf8_lossy(&raw_buf);
-            let _ = handle_sse_line(&tail, &mut emitted, on_chunk);
+            let _ = feed_sse_line(&tail, &mut event_data, &mut emitted, on_chunk);
         }
-        if cancel.load(Ordering::Relaxed) || emitted {
-            Ok(AttemptOutcome::Streamed)
-        } else {
-            Ok(AttemptOutcome::RetryNextModel("Sin respuesta de Gemini".into()))
+        if let SseEventOutcome::Error(msg) = flush_sse_event(&mut event_data, &mut emitted, on_chunk) {
+            if !emitted {
+                return Ok(AttemptOutcome::Fatal(msg));
+            }
         }
+    }
+    if emitted {
+        Ok(AttemptOutcome::Streamed)
+    } else {
+        Ok(AttemptOutcome::RetryNextModel("Sin respuesta de Gemini".into()))
     }
 }

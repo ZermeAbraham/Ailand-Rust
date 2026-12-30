@@ -157,6 +157,17 @@ impl WeatherService {
         storage.set_setting("weather_unit", unit.as_str());
     }
 
+    pub fn invalidate_cache(&self) {
+        self.gen.fetch_add(1, Ordering::SeqCst);
+        self.loading.store(false, Ordering::Relaxed);
+        if let Ok(mut g) = self.snapshot.lock() {
+            *g = None;
+        }
+        if let Ok(mut e) = self.error.lock() {
+            *e = None;
+        }
+    }
+
     pub fn state(&self) -> (Option<WeatherSnapshot>, bool, Option<String>) {
         let snap = self.snapshot.lock().ok().and_then(|g| g.clone());
         let loading = self.loading.load(Ordering::Relaxed);
@@ -198,7 +209,7 @@ impl WeatherService {
         let load_arc = Arc::clone(&self.loading);
         let gen_arc = Arc::clone(&self.gen);
 
-        let _ = thread::Builder::new()
+        let spawn_res = thread::Builder::new()
             .name("ailand-weather".into())
             .stack_size(256 * 1024)
             .spawn(move || {
@@ -265,6 +276,13 @@ impl WeatherService {
                 load_arc.store(false, Ordering::Relaxed);
                 post_notify(hwnd_raw, notify_msg);
             });
+        if spawn_res.is_err() {
+            self.loading.store(false, Ordering::Relaxed);
+            if let Ok(mut e) = self.error.lock() {
+                *e = Some("No se pudo iniciar la consulta del clima".into());
+            }
+            return false;
+        }
         true
     }
 }

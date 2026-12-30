@@ -117,17 +117,25 @@ impl AppState {
                         self.model.gamebar.status_text = hint.clone();
                     }
                     if failed_join {
+                        self.stop_discord_topmost();
                         self.discord_toast_mode = 0;
-                        self.model.toast = Some(ailand_core::ToastData::with_kind(
+                        if self.model.in_game_hidden {
+                            self.model.in_game_hidden = false;
+                            unsafe {
+                                let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
+                                    self.hwnd,
+                                    windows::Win32::UI::WindowsAndMessaging::SW_SHOWNOACTIVATE,
+                                );
+                            }
+                        }
+                        self.trigger_toast_kind(
                             "Discord no se unió",
-                            hint,
+                            &hint,
                             5.0,
                             ailand_core::ToastKind::Info,
                             Some(ailand_core::ColorRgba::from_hex(0xEF4444, 1.0)),
                             None,
-                        ));
-                        self.render_now(true);
-                        self.sync_anim_timer();
+                        );
                     }
                     dirty = true;
                 }

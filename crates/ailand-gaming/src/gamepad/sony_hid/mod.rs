@@ -136,10 +136,17 @@ impl SonyHidBackend {
                 }
                 let is_bt = caps.input_report_byte_length > 64 || low.contains("{00001124-") || low.contains("bthenum");
                 if is_bt {
-                    let feat_len = (caps.feature_report_byte_length as usize).max(if is_dualsense { 41 } else { 37 });
-                    let mut feat = vec![0u8; feat_len];
+                    // Exact feature report lengths for DualSense (0x05 -> 41B) and DS4 (0x02 -> 37B).
+                    let exact_len = if is_dualsense { 41usize } else { 37usize };
+                    let mut feat = vec![0u8; exact_len];
                     feat[0] = if is_dualsense { 0x05 } else { 0x02 };
-                    let ok = (self.api.get_feature)(h_dev, feat.as_mut_ptr().cast(), feat_len as u32);
+                    let mut ok = (self.api.get_feature)(h_dev, feat.as_mut_ptr().cast(), exact_len as u32);
+                    if ok == 0 && GetLastError().0 == 1784 && (caps.feature_report_byte_length as usize) > exact_len {
+                        let fb_len = caps.feature_report_byte_length as usize;
+                        feat.resize(fb_len, 0);
+                        feat[0] = if is_dualsense { 0x05 } else { 0x02 };
+                        ok = (self.api.get_feature)(h_dev, feat.as_mut_ptr().cast(), fb_len as u32);
+                    }
                     if ok == 0 {
                         let err = GetLastError().0;
                         // Filter disconnected Bluetooth ghost PDOs (1167=NOT_CONNECTED, 31=GEN_FAILURE, 121=SEM_TIMEOUT).

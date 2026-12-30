@@ -24,7 +24,50 @@ use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 const PROP_BATTERY: &HSTRING = h!("{104EA319-6EE2-4701-BD47-8DDBF425BBE5} 2");
 const PROP_CONTAINER: &HSTRING = h!("System.Devices.ContainerId");
 const PROP_CONNECTED: &HSTRING = h!("System.Devices.Aep.IsConnected");
+const PROP_PRESENT: &HSTRING = h!("System.Devices.Present");
 const BTH_FILTER: &HSTRING = h!("System.Devices.DeviceInstanceId:~<\"BTH\"");
+
+struct OwnedEvent(HANDLE);
+unsafe impl Send for OwnedEvent {}
+unsafe impl Sync for OwnedEvent {}
+
+impl OwnedEvent {
+    fn create_manual() -> Option<Self> {
+        unsafe { CreateEventW(None, true, false, None).ok().map(Self) }
+    }
+
+    fn signal(&self) {
+        unsafe { let _ = SetEvent(self.0); }
+    }
+
+    fn reset(&self) {
+        unsafe { let _ = ResetEvent(self.0); }
+    }
+}
+
+impl Drop for OwnedEvent {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() && !self.0.0.is_null() {
+            unsafe { let _ = CloseHandle(self.0); }
+        }
+    }
+}
+
+struct BtWatcherGuard {
+    watcher: DeviceWatcher,
+    tok_added: i64,
+    tok_updated: i64,
+    tok_removed: i64,
+}
+
+impl Drop for BtWatcherGuard {
+    fn drop(&mut self) {
+        let _ = self.watcher.RemoveAdded(self.tok_added);
+        let _ = self.watcher.RemoveUpdated(self.tok_updated);
+        let _ = self.watcher.RemoveRemoved(self.tok_removed);
+        let _ = self.watcher.Stop();
+    }
+}
 
 fn post_notify(hwnd_raw: isize, msg: u32) {
     if hwnd_raw != 0 && msg != 0 {
@@ -43,6 +86,15 @@ fn read_u8_prop(props: &IMapView<HSTRING, windows::core::IInspectable>, key: &HS
     pv.GetUInt8().ok().filter(|&p| p <= 100)
 }
 
+fn read_bool_prop(props: &IMapView<HSTRING, windows::core::IInspectable>, key: &HSTRING) -> Option<bool> {
+    if !props.HasKey(key).ok()? {
+        return None;
+    }
+    let val = props.Lookup(key).ok()?;
+    let pv: IPropertyValue = val.cast().ok()?;
+    pv.GetBoolean().ok()
+}
+
 fn read_guid_key(props: &IMapView<HSTRING, windows::core::IInspectable>, key: &HSTRING) -> Option<String> {
     if !props.HasKey(key).ok()? {
         return None;
@@ -54,8 +106,13 @@ fn read_guid_key(props: &IMapView<HSTRING, windows::core::IInspectable>, key: &H
 }
 
 fn scan_bt_batteries() -> Vec<PeripheralBattery> {
-    let props_req: IIterable<HSTRING> =
-        vec![PROP_BATTERY.clone(), PROP_CONTAINER.clone()].into();
+    let props_req: IIterable<HSTRING> = vec![
+        PROP_BATTERY.clone(),
+        PROP_CONTAINER.clone(),
+        PROP_CONNECTED.clone(),
+        PROP_PRESENT.clone(),
+    ]
+    .into();
     let Ok(op) = DeviceInformation::FindAllAsyncWithKindAqsFilterAndAdditionalProperties(
         BTH_FILTER,
         &props_req,
@@ -69,6 +126,11 @@ fn scan_bt_batteries() -> Vec<PeripheralBattery> {
     let mut out: Vec<PeripheralBattery> = Vec::new();
     for dev in &all {
         let Ok(props) = dev.Properties() else { continue };
+        if read_bool_prop(&props, PROP_CONNECTED) == Some(false)
+            || read_bool_prop(&props, PROP_PRESENT) == Some(false)
+        {
+            continue;
+        }
         let Some(pct) = read_u8_prop(&props, PROP_BATTERY) else { continue };
         let name = dev.Name().map(|s| s.to_string()).unwrap_or_default();
         if name.trim().is_empty() {
@@ -92,38 +154,56 @@ fn scan_bt_batteries() -> Vec<PeripheralBattery> {
     out
 }
 
-fn create_watcher(wake_raw: isize) -> Result<DeviceWatcher> {
-    let props: IIterable<HSTRING> = vec![PROP_BATTERY.clone(), PROP_CONNECTED.clone()].into();
-    let watcher = DeviceInformation::CreateWatcherAqsFilterAndAdditionalProperties(BTH_FILTER, &props)?;
-    watcher.Added(&TypedEventHandler::<DeviceWatcher, DeviceInformation>::new(move |w, _| {
+fn create_watcher(wake: Arc<OwnedEvent>) -> Result<BtWatcherGuard> {
+    let props: IIterable<HSTRING> = vec![
+        PROP_BATTERY.clone(),
+        PROP_CONNECTED.clone(),
+        PROP_PRESENT.clone(),
+    ]
+    .into();
+    let watcher = DeviceInformation::CreateWatcherWithKindAqsFilterAndAdditionalProperties(
+        BTH_FILTER,
+        &props,
+        DeviceInformationKind::Device,
+    )?;
+    let w_add = Arc::clone(&wake);
+    let tok_added = watcher.Added(&TypedEventHandler::<DeviceWatcher, DeviceInformation>::new(move |w, _| {
         if let Some(dw) = w.as_ref() {
             if dw.Status()? != DeviceWatcherStatus::Started {
-                unsafe { let _ = SetEvent(HANDLE(wake_raw as *mut _)); }
+                w_add.signal();
             }
         }
         Ok(())
     }))?;
-    watcher.Updated(&TypedEventHandler::<DeviceWatcher, DeviceInformationUpdate>::new(move |_, u| {
+    let w_upd = Arc::clone(&wake);
+    let tok_updated = watcher.Updated(&TypedEventHandler::<DeviceWatcher, DeviceInformationUpdate>::new(move |_, u| {
         if let Some(upd) = u.as_ref() {
             let p = upd.Properties()?;
-            if p.HasKey(PROP_BATTERY)? || p.HasKey(PROP_CONNECTED)? {
-                unsafe { let _ = SetEvent(HANDLE(wake_raw as *mut _)); }
+            if p.HasKey(PROP_BATTERY)? || p.HasKey(PROP_CONNECTED)? || p.HasKey(PROP_PRESENT)? {
+                w_upd.signal();
             }
         }
         Ok(())
     }))?;
-    watcher.Removed(&TypedEventHandler::<DeviceWatcher, DeviceInformationUpdate>::new(move |_, _| {
-        unsafe { let _ = SetEvent(HANDLE(wake_raw as *mut _)); }
+    let w_rem = Arc::clone(&wake);
+    let tok_removed = watcher.Removed(&TypedEventHandler::<DeviceWatcher, DeviceInformationUpdate>::new(move |_, _| {
+        w_rem.signal();
         Ok(())
     }))?;
-    watcher.Start()?;
-    Ok(watcher)
+    let guard = BtWatcherGuard {
+        watcher,
+        tok_added,
+        tok_updated,
+        tok_removed,
+    };
+    guard.watcher.Start()?;
+    Ok(guard)
 }
 
 pub struct BluetoothBatteryService {
     rx: Receiver<Vec<PeripheralBattery>>,
-    stop_event: HANDLE,
-    wake_event: HANDLE,
+    stop_event: Arc<OwnedEvent>,
+    wake_event: Arc<OwnedEvent>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -131,39 +211,22 @@ unsafe impl Send for BluetoothBatteryService {}
 
 impl BluetoothBatteryService {
     pub fn start(hwnd_raw: isize, notify_msg: u32) -> Option<Self> {
-        let stop_event = unsafe { CreateEventW(None, true, false, None).ok()? };
-        let wake_event = unsafe { CreateEventW(None, true, false, None).ok() }.or_else(|| {
-            unsafe { let _ = CloseHandle(stop_event); }
-            None
-        })?;
-        let stop_raw = stop_event.0 as isize;
-        let wake_raw = wake_event.0 as isize;
+        let stop_event = Arc::new(OwnedEvent::create_manual()?);
+        let wake_event = Arc::new(OwnedEvent::create_manual()?);
+        let stop_bg = Arc::clone(&stop_event);
+        let wake_bg = Arc::clone(&wake_event);
         let (tx, rx) = mpsc::channel();
-        let worker = match thread::Builder::new()
+        let worker = thread::Builder::new()
             .name("ailand-bt-bat".into())
             .stack_size(256 * 1024)
             .spawn(move || {
                 let com_ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
-                run_bt_loop(
-                    hwnd_raw,
-                    notify_msg,
-                    HANDLE(stop_raw as *mut _),
-                    HANDLE(wake_raw as *mut _),
-                    tx,
-                );
+                run_bt_loop(hwnd_raw, notify_msg, stop_bg, wake_bg, tx);
                 if com_ok {
                     unsafe { CoUninitialize() };
                 }
-            }) {
-            Ok(h) => h,
-            Err(_) => {
-                unsafe {
-                    let _ = CloseHandle(wake_event);
-                    let _ = CloseHandle(stop_event);
-                }
-                return None;
-            }
-        };
+            })
+            .ok()?;
         Some(Self {
             rx,
             stop_event,
@@ -173,7 +236,7 @@ impl BluetoothBatteryService {
     }
 
     pub fn refresh_now(&self) {
-        unsafe { let _ = SetEvent(self.wake_event); }
+        self.wake_event.signal();
     }
 
     pub fn drain_latest(&self) -> Option<Vec<PeripheralBattery>> {
@@ -183,16 +246,10 @@ impl BluetoothBatteryService {
 
 impl Drop for BluetoothBatteryService {
     fn drop(&mut self) {
-        unsafe {
-            let _ = SetEvent(self.stop_event);
-            let _ = SetEvent(self.wake_event);
-        }
+        self.stop_event.signal();
+        self.wake_event.signal();
         if let Some(h) = self.worker.take() {
             let _ = h.join();
-        }
-        unsafe {
-            let _ = CloseHandle(self.wake_event);
-            let _ = CloseHandle(self.stop_event);
         }
     }
 }
@@ -200,8 +257,8 @@ impl Drop for BluetoothBatteryService {
 fn run_bt_loop(
     hwnd_raw: isize,
     notify_msg: u32,
-    stop_event: HANDLE,
-    wake_event: HANDLE,
+    stop_event: Arc<OwnedEvent>,
+    wake_event: Arc<OwnedEvent>,
     tx: Sender<Vec<PeripheralBattery>>,
 ) {
     let last_sent: Arc<Mutex<Vec<PeripheralBattery>>> = Arc::new(Mutex::new(Vec::new()));
@@ -224,17 +281,14 @@ fn run_bt_loop(
     };
 
     emit(scan_bt_batteries());
-    let watcher = create_watcher(wake_event.0 as isize).ok();
-    let handles = [stop_event, wake_event];
+    let _watcher = create_watcher(Arc::clone(&wake_event)).ok();
+    let handles = [stop_event.0, wake_event.0];
     loop {
         let res = unsafe { WaitForMultipleObjects(&handles, false, INFINITE) };
         if res == WAIT_OBJECT_0 {
             break;
         }
-        unsafe { let _ = ResetEvent(wake_event); }
+        wake_event.reset();
         emit(scan_bt_batteries());
-    }
-    if let Some(w) = watcher {
-        let _ = w.Stop();
     }
 }

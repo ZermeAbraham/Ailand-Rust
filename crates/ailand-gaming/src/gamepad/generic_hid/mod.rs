@@ -1,215 +1,26 @@
 //! Generic HID gamepad backend (`hid.dll` + `setupapi.dll`) for non-Sony, non-XInput pads.
 //! Loaded lazily ONLY when `raw_devices::has_any_hid_gamepad_raw()` is true.
 
-use std::ffi::c_void;
+mod device;
+
 use std::ptr;
 
 use windows::core::{GUID, PCWSTR};
-use windows::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_IO_INCOMPLETE, ERROR_IO_PENDING, GENERIC_READ, HANDLE,
-    INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
-};
+use windows::Win32::Foundation::{CloseHandle, GENERIC_READ, INVALID_HANDLE_VALUE};
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, ReadFile, FILE_FLAG_OVERLAPPED, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    CreateFileW, FILE_FLAG_OVERLAPPED, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
-use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
-use windows::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForSingleObject};
+use windows::Win32::System::IO::OVERLAPPED;
+use windows::Win32::System::Threading::CreateEventW;
 
 use super::parser::UnifiedGamepadInput;
 use super::sony_hid::hid_api::{HidApi, HiddAttributes, HidpCaps, SpDeviceInterfaceData};
 use super::ControllerSnapshot;
+use device::{read_axis_ranges, GenericHidDevice};
 
 const SONY_VID: u16 = 0x054C;
 const DIGCF_PRESENT: u32 = 0x02;
 const DIGCF_DEVICEINTERFACE: u32 = 0x10;
-const HIDP_INPUT: i32 = 0;
-
-struct GenericHidDevice {
-    path_low: String,
-    name: String,
-    is_bt: bool,
-    handle: HANDLE,
-    preparsed: *mut c_void,
-    read_event: HANDLE,
-    read_ov: Box<OVERLAPPED>,
-    read_buf: Box<[u8]>,
-    read_pending: bool,
-    sync_ready_bytes: usize,
-    disconnected: bool,
-    last_input: Option<UnifiedGamepadInput>,
-}
-
-unsafe impl Send for GenericHidDevice {}
-
-impl GenericHidDevice {
-    fn close(&mut self, api: &HidApi) {
-        unsafe {
-            if self.read_pending && self.sync_ready_bytes == 0 {
-                let _ = CancelIoEx(self.handle, Some(&*self.read_ov));
-                let mut tmp = 0u32;
-                let _ = GetOverlappedResult(self.handle, &*self.read_ov, &mut tmp, true);
-                self.read_pending = false;
-            }
-            if !self.preparsed.is_null() {
-                let _ = (api.free_preparsed)(self.preparsed);
-                self.preparsed = ptr::null_mut();
-            }
-            if !self.handle.is_invalid() {
-                let _ = CloseHandle(self.handle);
-                self.handle = INVALID_HANDLE_VALUE;
-            }
-            if !self.read_event.is_invalid() {
-                let _ = CloseHandle(self.read_event);
-                self.read_event = INVALID_HANDLE_VALUE;
-            }
-        }
-    }
-
-    fn arm_read(&mut self) {
-        if self.disconnected {
-            return;
-        }
-        self.sync_ready_bytes = 0;
-        unsafe { let _ = ResetEvent(self.read_event); }
-        *self.read_ov = OVERLAPPED { hEvent: self.read_event, ..Default::default() };
-        let mut n_read = 0u32;
-        let res = unsafe {
-            ReadFile(self.handle, Some(&mut *self.read_buf), Some(&mut n_read), Some(&mut *self.read_ov))
-        };
-        if res.is_ok() {
-            self.sync_ready_bytes = n_read as usize;
-            self.read_pending = true;
-        } else {
-            let err = unsafe { GetLastError() };
-            if err == ERROR_IO_PENDING {
-                self.read_pending = true;
-            } else {
-                self.read_pending = false;
-                self.disconnected = true;
-            }
-        }
-    }
-
-    fn parse_report(&self, api: &HidApi, len: usize) -> Option<UnifiedGamepadInput> {
-        if len == 0 || self.preparsed.is_null() {
-            return None;
-        }
-        let report_ptr = self.read_buf.as_ptr() as *mut u8;
-        let report_len = len as u32;
-        let mut usages = [0u16; 16];
-        let mut count = usages.len() as u32;
-        let st_btn = unsafe {
-            (api.get_usages)(HIDP_INPUT, 0x09, 0, usages.as_mut_ptr(), &mut count, self.preparsed, report_ptr, report_len)
-        };
-        let (mut confirm, mut back, mut tab_prev, mut tab_next, mut b_sel, mut b_start) =
-            (false, false, false, false, false, false);
-        if st_btn >= 0 {
-            for &u in &usages[..(count as usize).min(usages.len())] {
-                match u {
-                    1 => confirm = true,
-                    2 => back = true,
-                    5 => tab_prev = true,
-                    6 => tab_next = true,
-                    7 => b_sel = true,
-                    8 => b_start = true,
-                    _ => {}
-                }
-            }
-        }
-        let mut hat_val = 0u32;
-        let ok_hat = unsafe {
-            (api.get_usage_value)(HIDP_INPUT, 0x01, 0, 0x39, &mut hat_val, self.preparsed, report_ptr, report_len)
-        } >= 0;
-        let mut dir = if ok_hat {
-            match hat_val { 0 | 1 | 7 => Some(3), 2 => Some(2), 3..=5 => Some(4), 6 => Some(1), _ => None }
-        } else {
-            None
-        };
-        if dir.is_none() {
-            let mut x_val = 0u32;
-            let mut y_val = 0u32;
-            let ok_x = unsafe {
-                (api.get_usage_value)(HIDP_INPUT, 0x01, 0, 0x30, &mut x_val, self.preparsed, report_ptr, report_len)
-            } >= 0;
-            let ok_y = unsafe {
-                (api.get_usage_value)(HIDP_INPUT, 0x01, 0, 0x31, &mut y_val, self.preparsed, report_ptr, report_len)
-            } >= 0;
-            if ok_x && ok_y && x_val <= 255 && y_val <= 255 {
-                let dx = x_val as i32 - 128;
-                let dy = y_val as i32 - 128;
-                if dy.abs() >= 64 && dy.abs() >= dx.abs() {
-                    dir = Some(if dy < 0 { 3 } else { 4 });
-                } else if dx.abs() >= 64 {
-                    dir = Some(if dx > 0 { 2 } else { 1 });
-                }
-            }
-        }
-        Some(UnifiedGamepadInput {
-            dir,
-            confirm,
-            back,
-            tab_prev,
-            tab_next,
-            combo_held: b_sel && b_start,
-            guide_pressed: false,
-            rstick_x: 0.0,
-            battery_percent: None,
-            battery_charging: false,
-        })
-    }
-
-    fn poll_input(&mut self, api: &HidApi) -> Option<UnifiedGamepadInput> {
-        if self.disconnected {
-            return None;
-        }
-        let n_read = if self.sync_ready_bytes > 0 {
-            let n = self.sync_ready_bytes;
-            self.sync_ready_bytes = 0;
-            self.read_pending = false;
-            n
-        } else if !self.read_pending {
-            self.arm_read();
-            return self.last_input;
-        } else if unsafe { WaitForSingleObject(self.read_event, 0) } != WAIT_OBJECT_0 {
-            return self.last_input;
-        } else {
-            let mut n = 0u32;
-            if unsafe { GetOverlappedResult(self.handle, &*self.read_ov, &mut n, false) }.is_err() {
-                let err = unsafe { GetLastError() };
-                if err == ERROR_IO_INCOMPLETE {
-                    return self.last_input;
-                }
-                self.read_pending = false;
-                self.disconnected = true;
-                return None;
-            }
-            self.read_pending = false;
-            n as usize
-        };
-        if n_read == 0 {
-            self.disconnected = true;
-            return None;
-        }
-        if let Some(inp) = self.parse_report(api, n_read.min(self.read_buf.len())) {
-            self.last_input = Some(inp);
-        }
-        unsafe { let _ = (api.flush_queue)(self.handle); }
-        self.arm_read();
-        self.last_input
-    }
-
-    fn is_alive(&mut self, api: &HidApi) -> bool {
-        if self.disconnected {
-            return false;
-        }
-        let mut attrs = HiddAttributes { size: std::mem::size_of::<HiddAttributes>() as u32, ..Default::default() };
-        if unsafe { (api.get_attrs)(self.handle, &mut attrs) } == 0 {
-            self.disconnected = true;
-            return false;
-        }
-        true
-    }
-}
 
 pub(super) struct GenericHidBackend {
     api: HidApi,
@@ -311,6 +122,8 @@ impl GenericHidBackend {
                     let _ = CloseHandle(h_dev);
                     continue;
                 }
+                let (x_range, y_range, hat_min) =
+                    read_axis_ranges(&self.api, preparsed, caps.rest[2]);
                 let mut prod_buf = [0u16; 64];
                 let name = if (self.api.get_product_string)(h_dev, prod_buf.as_mut_ptr().cast(), (prod_buf.len() * 2) as u32) != 0 {
                     let l = prod_buf.iter().position(|&c| c == 0).unwrap_or(prod_buf.len());
@@ -332,6 +145,9 @@ impl GenericHidBackend {
                     is_bt,
                     handle: h_dev,
                     preparsed,
+                    x_range,
+                    y_range,
+                    hat_min,
                     read_event,
                     read_ov: Box::new(OVERLAPPED::default()),
                     read_buf: vec![0u8; buf_len].into_boxed_slice(),

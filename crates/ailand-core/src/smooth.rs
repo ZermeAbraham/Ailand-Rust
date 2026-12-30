@@ -103,17 +103,30 @@ pub enum GuardEventKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GuardStatePayload {
     pub seq: u64,
+    pub pid: u32,
+    pub boot_id: u64,
+    pub timestamp_ms: u64,
     pub event: GuardEventKind,
     pub exe: String,
     pub smooth_running: bool,
     pub smooth_closed_by_guard: bool,
     pub in_game: bool,
+    pub discord_hook: Option<bool>,
+}
+
+/// Normalizes a game executable or tracker stem so `"cs2"` and `"cs2.exe"` match identically.
+pub fn normalize_game_key(raw: &str) -> String {
+    let lower = raw.trim().to_ascii_lowercase();
+    lower.strip_suffix(".exe").unwrap_or(&lower).to_string()
 }
 
 /// Parses `state.json` written atomically by `ailand-guard`.
 pub fn parse_guard_state_json(raw: &str) -> Option<GuardStatePayload> {
     let v = parse_json(raw)?;
     let seq = v.get("seq").and_then(|x| x.as_i64()).unwrap_or(0).max(0) as u64;
+    let pid = v.get("pid").and_then(|x| x.as_i64()).unwrap_or(0).max(0) as u32;
+    let boot_id = v.get("boot_id").and_then(|x| x.as_i64()).unwrap_or(0).max(0) as u64;
+    let timestamp_ms = v.get("timestamp_ms").and_then(|x| x.as_i64()).unwrap_or(0).max(0) as u64;
     let ev_str = v
         .get("event")
         .and_then(|x| x.as_str())
@@ -140,13 +153,18 @@ pub fn parse_guard_state_json(raw: &str) -> Option<GuardStatePayload> {
         .and_then(|x| x.as_bool())
         .unwrap_or(false);
     let in_game = v.get("in_game").and_then(|x| x.as_bool()).unwrap_or(false);
+    let discord_hook = v.get("discord_hook").and_then(|x| x.as_bool());
     Some(GuardStatePayload {
         seq,
+        pid,
+        boot_id,
+        timestamp_ms,
         event,
         exe,
         smooth_running,
         smooth_closed_by_guard,
         in_game,
+        discord_hook,
     })
 }
 
@@ -305,14 +323,20 @@ edge = "bottom"
 
     #[test]
     fn parses_guard_state_json_variants() {
-        let raw = r#"{"seq":42,"event":"game_launch","exe":"cs2.exe","smooth_running":false,"smooth_closed_by_guard":true,"in_game":true}"#;
+        let raw = r#"{"seq":42,"pid":1234,"boot_id":777,"timestamp_ms":1700000000123,"event":"game_launch","exe":"cs2.exe","smooth_running":false,"smooth_closed_by_guard":true,"in_game":true,"discord_hook":false}"#;
         let st = parse_guard_state_json(raw).expect("valid guard json");
         assert_eq!(st.seq, 42);
+        assert_eq!(st.pid, 1234);
+        assert_eq!(st.boot_id, 777);
+        assert_eq!(st.timestamp_ms, 1_700_000_000_123);
         assert_eq!(st.event, GuardEventKind::GameLaunch);
         assert_eq!(st.exe, "cs2.exe");
         assert!(!st.smooth_running);
         assert!(st.smooth_closed_by_guard);
         assert!(st.in_game);
+        assert_eq!(st.discord_hook, Some(false));
+        assert_eq!(normalize_game_key("CS2.EXE"), "cs2");
+        assert_eq!(normalize_game_key("cs2"), "cs2");
     }
 
     #[test]

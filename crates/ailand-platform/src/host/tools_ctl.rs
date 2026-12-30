@@ -103,10 +103,13 @@ impl AppState {
                     );
                 }
                 ScreenshotEvent::OcrRequest { width, height, pbgra } => {
+                    if self.ocr_in_flight >= 1 {
+                        self.trigger_toast("OCR", "Procesando OCR anterior…", 1.8);
+                        continue;
+                    }
                     if let Some(tx) = self.screenshot_tx.clone() {
-                        self.ocr_in_flight = self.ocr_in_flight.saturating_add(1);
                         let hwnd_raw = self.hwnd.0 as isize;
-                        let _ = std::thread::Builder::new()
+                        let spawned = std::thread::Builder::new()
                             .name("ailand-ocr".into())
                             .stack_size(256 * 1024)
                             .spawn(move || {
@@ -118,6 +121,11 @@ impl AppState {
                                     );
                                 }
                             });
+                        if spawned.is_ok() {
+                            self.ocr_in_flight = self.ocr_in_flight.saturating_add(1);
+                        } else {
+                            self.trigger_toast("Error OCR", "No se pudo iniciar el hilo OCR", 2.4);
+                        }
                     }
                 }
                 ScreenshotEvent::OcrReady(res) => {
@@ -198,12 +206,28 @@ impl AppState {
     }
 
     pub(super) fn spawn_check_updates(&self) {
+        if self
+            .update_check_in_flight
+            .compare_exchange(false, true, std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        let busy = std::sync::Arc::clone(&self.update_check_in_flight);
+        let busy_err = std::sync::Arc::clone(&self.update_check_in_flight);
         let tx = self.async_tx.clone();
         let hwnd_raw = self.hwnd.0 as isize;
-        let _ = std::thread::Builder::new()
+        let spawned = std::thread::Builder::new()
             .name("ailand-updater".into())
             .stack_size(256 * 1024)
             .spawn(move || {
+                struct ResetGuard(std::sync::Arc<std::sync::atomic::AtomicBool>);
+                impl Drop for ResetGuard {
+                    fn drop(&mut self) {
+                        self.0.store(false, std::sync::atomic::Ordering::Release);
+                    }
+                }
+                let _g = ResetGuard(busy);
                 let (title, body) = match check_github_release() {
                     Ok(info) if info.is_newer => (
                         format!("Actualización {}", info.latest_version),
@@ -222,5 +246,8 @@ impl AppState {
                     );
                 }
             });
+        if spawned.is_err() {
+            busy_err.store(false, std::sync::atomic::Ordering::Release);
+        }
     }
 }

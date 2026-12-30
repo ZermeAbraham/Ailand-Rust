@@ -6,6 +6,7 @@ mod extract;
 mod wpn_db;
 
 use std::collections::HashMap;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -16,12 +17,13 @@ use windows::UI::Notifications::Management::{
     UserNotificationListener, UserNotificationListenerAccessStatus,
 };
 use windows::UI::Notifications::{UserNotificationChangedEventArgs, UserNotificationChangedKind};
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, WAIT_OBJECT_0, WPARAM};
+use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, WAIT_OBJECT_0, WPARAM};
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 use windows::Win32::System::Threading::{
-    CreateEventW, ResetEvent, SetEvent, WaitForMultipleObjects, INFINITE,
+    CreateEventW, ResetEvent, SetEvent, WaitForMultipleObjects, WaitForSingleObject, INFINITE,
 };
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+use windows_future::IAsyncOperation;
 
 use self::extract::{fetch_notification_by_id, scan_all_notifications};
 
@@ -40,10 +42,13 @@ pub enum NotificationEvent {
     Incoming(IncomingNotification),
 }
 
+type PendingAccessOp = Arc<Mutex<Option<IAsyncOperation<UserNotificationListenerAccessStatus>>>>;
+
 pub struct NotificationService {
     rx: Receiver<NotificationEvent>,
-    stop_event: HANDLE,
-    wake_event: HANDLE,
+    stop_event: Arc<OwnedHandle>,
+    wake_event: Arc<OwnedHandle>,
+    pending_access_op: PendingAccessOp,
     suspended: Arc<AtomicBool>,
     fast_poll: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
@@ -53,51 +58,55 @@ unsafe impl Send for NotificationService {}
 
 impl NotificationService {
     pub fn start(hwnd_raw: isize, notify_msg: u32, fast_poll_enabled: bool) -> Option<Self> {
-        let stop_event = unsafe { CreateEventW(None, true, false, None).ok()? };
-        let wake_event = unsafe { CreateEventW(None, true, false, None).ok() }.or_else(|| {
-            unsafe { let _ = CloseHandle(stop_event); }
-            None
-        })?;
-        let stop_raw = stop_event.0 as isize;
-        let wake_raw = wake_event.0 as isize;
+        let stop_h = unsafe { CreateEventW(None, true, false, None).ok()? };
+        let wake_h = match unsafe { CreateEventW(None, true, false, None) } {
+            Ok(h) => h,
+            Err(_) => {
+                drop(unsafe { OwnedHandle::from_raw_handle(stop_h.0) });
+                return None;
+            }
+        };
+        let stop_event = Arc::new(unsafe { OwnedHandle::from_raw_handle(stop_h.0) });
+        let wake_event = Arc::new(unsafe { OwnedHandle::from_raw_handle(wake_h.0) });
+        let stop_bg = Arc::clone(&stop_event);
+        let wake_bg = Arc::clone(&wake_event);
+        let pending_access_op: PendingAccessOp = Arc::new(Mutex::new(None));
+        let op_bg = Arc::clone(&pending_access_op);
         let suspended = Arc::new(AtomicBool::new(false));
         let fast_poll = Arc::new(AtomicBool::new(fast_poll_enabled));
         let sus_bg = Arc::clone(&suspended);
         let fp_bg = Arc::clone(&fast_poll);
         let (tx, rx) = mpsc::channel();
-        let worker = match thread::Builder::new()
+        let worker = thread::Builder::new()
             .name("ailand-notifs".into())
             .stack_size(256 * 1024)
             .spawn(move || {
                 let com_ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
-                run_listener_loop(
-                    hwnd_raw, notify_msg, HANDLE(stop_raw as *mut _), HANDLE(wake_raw as *mut _),
-                    sus_bg, fp_bg, tx,
-                );
+                run_listener_loop(hwnd_raw, notify_msg, stop_bg, wake_bg, op_bg, sus_bg, fp_bg, tx);
                 if com_ok {
                     unsafe { CoUninitialize() };
                 }
-            }) {
-            Ok(h) => h,
-            Err(_) => {
-                unsafe {
-                    let _ = CloseHandle(wake_event);
-                    let _ = CloseHandle(stop_event);
-                }
-                return None;
-            }
-        };
-        Some(Self { rx, stop_event, wake_event, suspended, fast_poll, worker: Some(worker) })
+            })
+            .ok()?;
+        Some(Self {
+            rx,
+            stop_event,
+            wake_event,
+            pending_access_op,
+            suspended,
+            fast_poll,
+            worker: Some(worker),
+        })
     }
 
     pub fn set_suspended(&self, suspended: bool) {
         self.suspended.store(suspended, Ordering::Relaxed);
-        unsafe { let _ = SetEvent(self.wake_event); }
+        unsafe { let _ = SetEvent(HANDLE(self.wake_event.as_raw_handle())); }
     }
 
     pub fn set_fast_poll(&self, enabled: bool) {
         self.fast_poll.store(enabled, Ordering::Relaxed);
-        unsafe { let _ = SetEvent(self.wake_event); }
+        unsafe { let _ = SetEvent(HANDLE(self.wake_event.as_raw_handle())); }
     }
 
     pub fn drain(&self) -> Vec<NotificationEvent> {
@@ -107,16 +116,17 @@ impl NotificationService {
 
 impl Drop for NotificationService {
     fn drop(&mut self) {
+        if let Ok(mut guard) = self.pending_access_op.lock() {
+            if let Some(op) = guard.take() {
+                let _ = op.Cancel();
+            }
+        }
         unsafe {
-            let _ = SetEvent(self.stop_event);
-            let _ = SetEvent(self.wake_event);
+            let _ = SetEvent(HANDLE(self.stop_event.as_raw_handle()));
+            let _ = SetEvent(HANDLE(self.wake_event.as_raw_handle()));
         }
         if let Some(h) = self.worker.take() {
             let _ = h.join();
-        }
-        unsafe {
-            let _ = CloseHandle(self.wake_event);
-            let _ = CloseHandle(self.stop_event);
         }
     }
 }
@@ -129,17 +139,21 @@ pub(super) fn post_notify(hwnd_raw: isize, msg: u32) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_listener_loop(
     hwnd_raw: isize,
     notify_msg: u32,
-    stop_event: HANDLE,
-    wake_event: HANDLE,
+    stop_event: Arc<OwnedHandle>,
+    wake_event: Arc<OwnedHandle>,
+    pending_access_op: PendingAccessOp,
     suspended: Arc<AtomicBool>,
     fast_poll: Arc<AtomicBool>,
     tx: Sender<NotificationEvent>,
 ) {
+    let stop_h = HANDLE(stop_event.as_raw_handle());
+    let wake_h = HANDLE(wake_event.as_raw_handle());
     // Prefer passive read-only wpndatabase.db (zero 250 ms WinRT COM polling!).
-    if wpn_db::run_wpndb_loop(hwnd_raw, notify_msg, stop_event, wake_event, &suspended, &tx) {
+    if wpn_db::run_wpndb_loop(hwnd_raw, notify_msg, stop_h, wake_h, &suspended, &tx) {
         return;
     }
 
@@ -154,9 +168,21 @@ fn run_listener_loop(
         .GetAccessStatus()
         .unwrap_or(UserNotificationListenerAccessStatus::Unspecified);
     if access == UserNotificationListenerAccessStatus::Unspecified {
-        if let Ok(op) = listener.RequestAccessAsync() {
-            access = op.join().unwrap_or(UserNotificationListenerAccessStatus::Denied);
+        if unsafe { WaitForSingleObject(stop_h, 0) } == WAIT_OBJECT_0 {
+            return;
         }
+        if let Ok(op) = listener.RequestAccessAsync() {
+            if let Ok(mut guard) = pending_access_op.lock() {
+                *guard = Some(op.clone());
+            }
+            access = op.join().unwrap_or(UserNotificationListenerAccessStatus::Denied);
+            if let Ok(mut guard) = pending_access_op.lock() {
+                *guard = None;
+            }
+        }
+    }
+    if unsafe { WaitForSingleObject(stop_h, 0) } == WAIT_OBJECT_0 {
+        return;
     }
     if access != UserNotificationListenerAccessStatus::Allowed {
         let _ = tx.send(NotificationEvent::AccessStatus("Denegado".into()));
@@ -171,7 +197,7 @@ fn run_listener_loop(
 
     let pending_ids: Arc<Mutex<Vec<u32>>> = Arc::new(Mutex::new(Vec::new()));
     let pending_cb = Arc::clone(&pending_ids);
-    let wake_raw = wake_event.0 as isize;
+    let wake_cb = Arc::clone(&wake_event);
     let token = listener
         .NotificationChanged(&TypedEventHandler::<
             UserNotificationListener,
@@ -184,7 +210,7 @@ fn run_listener_loop(
                             if q.len() < 64 { q.push(nid); }
                         }
                     }
-                    unsafe { let _ = SetEvent(HANDLE(wake_raw as *mut _)); }
+                    unsafe { let _ = SetEvent(HANDLE(wake_cb.as_raw_handle())); }
                 }
             }
             Ok(())
@@ -199,7 +225,7 @@ fn run_listener_loop(
     let _ = tx.send(NotificationEvent::Status(mode_msg.into()));
     post_notify(hwnd_raw, notify_msg);
 
-    let handles = [stop_event, wake_event];
+    let handles = [stop_h, wake_h];
     loop {
         let wait_ms = if token.is_some() {
             INFINITE
@@ -214,7 +240,7 @@ fn run_listener_loop(
         if res == WAIT_OBJECT_0 {
             break;
         }
-        unsafe { let _ = ResetEvent(wake_event); }
+        unsafe { let _ = ResetEvent(wake_h); }
         if suspended.load(Ordering::Relaxed) {
             if let Ok(mut q) = pending_ids.lock() { q.clear(); }
             continue;

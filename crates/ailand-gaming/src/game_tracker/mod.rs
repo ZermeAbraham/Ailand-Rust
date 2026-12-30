@@ -9,6 +9,10 @@ use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
+use windows::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, Module32FirstW, Module32NextW, MODULEENTRY32W, TH32CS_SNAPMODULE,
+    TH32CS_SNAPMODULE32,
+};
 use windows::Win32::System::Threading::{
     GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
     PROCESS_QUERY_LIMITED_INFORMATION,
@@ -66,6 +70,46 @@ fn is_d3d_fullscreen_active() -> bool {
     unsafe { matches!(SHQueryUserNotificationState(), Ok(QUNS_RUNNING_D3D_FULL_SCREEN)) }
 }
 
+/// Best-effort borderless DX12/Vulkan/DX9 check (intentionally skips `d3d11.dll`/`dxgi.dll`
+/// which Chromium/Electron/D2D viewers also load). Returns `false` on anti-cheat `ACCESS_DENIED`.
+fn process_uses_dx12_or_vulkan(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    let Ok(snap) = (unsafe {
+        CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid)
+    }) else {
+        return false;
+    };
+    let mut entry = MODULEENTRY32W {
+        dwSize: std::mem::size_of::<MODULEENTRY32W>() as u32,
+        ..Default::default()
+    };
+    let mut found = false;
+    if unsafe { Module32FirstW(snap, &mut entry) }.is_ok() {
+        loop {
+            let len = entry
+                .szModule
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(entry.szModule.len());
+            let name = String::from_utf16_lossy(&entry.szModule[..len]).to_ascii_lowercase();
+            if matches!(
+                name.as_str(),
+                "d3d12.dll" | "d3d12core.dll" | "vulkan-1.dll" | "d3d9.dll"
+            ) {
+                found = true;
+                break;
+            }
+            if unsafe { Module32NextW(snap, &mut entry) }.is_err() {
+                break;
+            }
+        }
+    }
+    unsafe { let _ = CloseHandle(snap); }
+    found
+}
+
 fn is_fullscreen_or_top_covering(hwnd: HWND, wr: RECT) -> (bool, bool) {
     let mon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
     let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
@@ -93,7 +137,17 @@ fn classify_hwnd(hwnd: HWND) -> Option<ForegroundKind> {
     let path = query_exe_path(hwnd)?;
     let (fullscreen, covers_top_edge) = is_fullscreen_or_top_covering(hwnd, wr);
     let is_zoomed = unsafe { IsZoomed(hwnd) }.as_bool();
-    let d3d_fullscreen = if fullscreen { is_d3d_fullscreen_active() } else { false };
+    let d3d_fullscreen = if fullscreen {
+        if is_d3d_fullscreen_active() {
+            true
+        } else {
+            let mut pid = 0u32;
+            unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)); }
+            process_uses_dx12_or_vulkan(pid)
+        }
+    } else {
+        false
+    };
     classify_window_meta(&class_name, &path, is_zoomed, fullscreen, covers_top_edge, d3d_fullscreen)
 }
 
@@ -145,6 +199,10 @@ unsafe extern "system" fn win_event_proc(
     }
     if hwnd.0.is_null() { return; }
     if matches!(event, EVENT_SYSTEM_FOREGROUND | EVENT_SYSTEM_MOVESIZEEND | EVENT_SYSTEM_MINIMIZEEND) {
+        let fg = unsafe { GetForegroundWindow() };
+        if fg.0.is_null() || hwnd != fg {
+            return;
+        }
         evaluate_and_notify(hwnd);
     }
 }
@@ -155,6 +213,9 @@ pub struct GameTracker {
 
 impl GameTracker {
     pub fn start(hwnd_raw: isize, notify_msg: u32) -> Option<Self> {
+        if let Ok(mut cur) = CURRENT_KIND.lock() {
+            *cur = ForegroundKind::Normal;
+        }
         TARGET_HWND.store(hwnd_raw, Ordering::Relaxed);
         NOTIFY_MSG.store(notify_msg, Ordering::Relaxed);
         let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
@@ -194,5 +255,9 @@ impl Drop for GameTracker {
             if !h.0.is_null() { unsafe { let _ = UnhookWinEvent(h); } }
         }
         TARGET_HWND.store(0, Ordering::Relaxed);
+        NOTIFY_MSG.store(0, Ordering::Relaxed);
+        if let Ok(mut cur) = CURRENT_KIND.lock() {
+            *cur = ForegroundKind::Normal;
+        }
     }
 }

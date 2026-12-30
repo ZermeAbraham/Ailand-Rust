@@ -8,10 +8,11 @@ mod protocol;
 mod tls;
 mod tls_handshake;
 
+use std::fmt;
 use std::net::{Shutdown, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -24,19 +25,36 @@ use self::idle::run_idle_session;
 use self::protocol::sanitize_err;
 pub use self::protocol::{probe_imap_diagnostics, test_imap_connection};
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ImapConfig {
     pub provider: String,
     pub host: String,
     pub port: u16,
     pub email: String,
     pub password: String,
+    pub initial_uidvalidity: Option<u64>,
+    pub initial_last_uid: Option<u64>,
+}
+
+impl fmt::Debug for ImapConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ImapConfig")
+            .field("provider", &self.provider)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("email", &self.email)
+            .field("password", &"<redacted>")
+            .field("initial_uidvalidity", &self.initial_uidvalidity)
+            .field("initial_last_uid", &self.initial_last_uid)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone)]
 pub enum ImapEvent {
     Status { text: String, connected: bool },
     EmailArrived { source: String, subject: String, body: String },
+    CursorUpdated { uidvalidity: u64, last_uid: u64 },
 }
 
 pub struct ImapOtpWatcher {
@@ -47,6 +65,7 @@ pub struct ImapOtpWatcher {
     suspended: Arc<AtomicBool>,
     connected: Arc<AtomicBool>,
     active_sock: Arc<Mutex<Option<Arc<TcpStream>>>>,
+    done: Arc<(Mutex<bool>, Condvar)>,
     stop_event: HANDLE,
     wake_event: HANDLE,
     worker: Option<JoinHandle<()>>,
@@ -63,16 +82,18 @@ impl ImapOtpWatcher {
         let suspended = Arc::new(AtomicBool::new(false));
         let connected = Arc::new(AtomicBool::new(false));
         let active_sock = Arc::new(Mutex::new(None));
+        let done = Arc::new((Mutex::new(false), Condvar::new()));
         let stop_event = unsafe { CreateEventW(None, true, false, None) }.unwrap_or_default();
         let wake_event = unsafe { CreateEventW(None, true, false, None) }.unwrap_or_default();
         let (stop_raw, wake_raw) = (stop_event.0 as isize, wake_event.0 as isize);
-        let (s2, w2, fr2, su2, c2, as2) = (
+        let (s2, w2, fr2, su2, c2, as2, d2) = (
             Arc::clone(&stop),
             Arc::clone(&wake),
             Arc::clone(&force_reconnect),
             Arc::clone(&suspended),
             Arc::clone(&connected),
             Arc::clone(&active_sock),
+            Arc::clone(&done),
         );
         let worker = thread::Builder::new()
             .name("ailand-imap".into())
@@ -92,9 +113,14 @@ impl ImapOtpWatcher {
                     HANDLE(stop_raw as *mut _),
                     HANDLE(wake_raw as *mut _),
                 );
+                let (lock, cv) = &*d2;
+                if let Ok(mut finished) = lock.lock() {
+                    *finished = true;
+                    cv.notify_all();
+                }
             })
             .ok();
-        Self { rx, stop, wake, force_reconnect, suspended, connected, active_sock, stop_event, wake_event, worker }
+        Self { rx, stop, wake, force_reconnect, suspended, connected, active_sock, done, stop_event, wake_event, worker }
     }
 
     pub fn drain(&self) -> Vec<ImapEvent> { self.rx.try_iter().collect() }
@@ -139,15 +165,30 @@ impl Drop for ImapOtpWatcher {
         if let Some(sock) = self.active_sock.lock().ok().and_then(|mut g| g.take()) {
             let _ = sock.shutdown(Shutdown::Both);
         }
+        // Bounded 1.5s shutdown wait so Drop never blocks UI for 8s during TLS connect.
+        let (lock, cv) = &*self.done;
+        let finished = if let Ok(guard) = lock.lock() {
+            cv.wait_timeout_while(guard, Duration::from_millis(1500), |f| !*f)
+                .map(|(g, _)| *g)
+                .unwrap_or(false)
+        } else {
+            false
+        };
         if let Some(h) = self.worker.take() {
-            let _ = h.join();
-        }
-        unsafe {
-            if !self.wake_event.is_invalid() && !self.wake_event.0.is_null() {
-                let _ = CloseHandle(self.wake_event);
-            }
-            if !self.stop_event.is_invalid() && !self.stop_event.0.is_null() {
-                let _ = CloseHandle(self.stop_event);
+            if finished {
+                let _ = h.join();
+                unsafe {
+                    if !self.wake_event.is_invalid() && !self.wake_event.0.is_null() {
+                        let _ = CloseHandle(self.wake_event);
+                    }
+                    if !self.stop_event.is_invalid() && !self.stop_event.0.is_null() {
+                        let _ = CloseHandle(self.stop_event);
+                    }
+                }
+            } else {
+                // Worker is still finishing connect/DNS; leak the two tiny event handles rather
+                // than risking a use-after-close while WaitForMultipleObjects runs.
+                drop(h);
             }
         }
     }

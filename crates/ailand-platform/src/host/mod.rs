@@ -15,6 +15,7 @@ mod gamebar_ctl;
 mod gaming_ctl;
 mod hotkeys;
 mod input;
+mod lifecycle;
 mod media_ctl;
 mod probe;
 mod productivity_ctl;
@@ -48,7 +49,8 @@ use ailand_gaming::{
 };
 use ailand_media::MediaService;
 use ailand_productivity::{
-    ClipboardService, GeminiStreamEvent, ImapOtpWatcher, ShelfService, WeatherService,
+    ClipboardService, GeminiCancel, GeminiStreamEvent, ImapOtpWatcher, ShelfService,
+    WeatherService,
 };
 use ailand_render::{RenderBackend, RenderEngine};
 use ailand_storage::Storage;
@@ -80,6 +82,7 @@ pub(super) const WM_APP_IMAP: u32 = WM_APP + 14;
 pub(super) const WM_APP_DISCORD: u32 = WM_APP + 15;
 pub(super) const WM_APP_SMOOTH_BRIDGE: u32 = WM_APP + 16;
 pub(super) const WM_APP_BT_BATTERY: u32 = WM_APP + 17;
+pub(super) const WM_APP_CLIP_CAPTURED: u32 = WM_APP + 18;
 
 pub(super) enum AsyncToast {
     Show {
@@ -150,7 +153,7 @@ pub(super) struct AppState {
     pub(super) settings_win: Option<SettingsWindow>,
     pub(super) settings_rx: Option<Receiver<SettingsEvent>>,
     pub(super) quick_ask_ai_rx: Option<Receiver<GeminiStreamEvent>>,
-    pub(super) quick_ask_cancel: Option<Arc<AtomicBool>>,
+    pub(super) quick_ask_cancel: Option<Arc<GeminiCancel>>,
     pub(super) quick_ask_api_key: Option<String>,
     pub(super) quick_ask_was_active: bool,
     pub(super) quick_ask_opened_at: Option<Instant>,
@@ -165,6 +168,12 @@ pub(super) struct AppState {
     pub(super) ocr_in_flight: usize,
     pub(super) pin_windows: Vec<PinImageWindow>,
     pub(super) zip_cancel: Arc<AtomicBool>,
+    pub(super) zip_in_flight: Arc<AtomicBool>,
+    pub(super) update_check_in_flight: Arc<AtomicBool>,
+    pub(super) imap_test_in_flight: Arc<AtomicBool>,
+    pub(super) clip_capture_in_flight: Arc<AtomicBool>,
+    pub(super) clip_capture_rx: Option<Receiver<Option<ailand_core::ClipboardItem>>>,
+    pub(super) shutdown_done: bool,
     pub(super) async_rx: Receiver<AsyncToast>,
     pub(super) async_tx: mpsc::Sender<AsyncToast>,
     pub(super) game_tracker: Option<GameTracker>,
@@ -202,7 +211,9 @@ pub(super) struct AppState {
     pub(super) smooth_closed_by_guard: bool,
     pub(super) smooth_last_accent: Option<ColorRgba>,
     pub(super) guard_attached_game: Option<String>,
+    pub(super) guard_pid: Option<u32>,
     pub(super) last_guard_seq: u64,
+    pub(super) last_guard_boot_id: u64,
     pub(super) bt_battery_service: Option<BluetoothBatteryService>,
     pub(super) battery_tracker: BatteryAlertTracker,
     pub(super) gp_battery_tick_counter: u16,
@@ -314,6 +325,12 @@ impl AppState {
             ocr_in_flight: 0,
             pin_windows: Vec::new(),
             zip_cancel: Arc::new(AtomicBool::new(false)),
+            zip_in_flight: Arc::new(AtomicBool::new(false)),
+            update_check_in_flight: Arc::new(AtomicBool::new(false)),
+            imap_test_in_flight: Arc::new(AtomicBool::new(false)),
+            clip_capture_in_flight: Arc::new(AtomicBool::new(false)),
+            clip_capture_rx: None,
+            shutdown_done: false,
             async_rx,
             async_tx,
             game_tracker: None,
@@ -349,7 +366,9 @@ impl AppState {
             smooth_closed_by_guard: false,
             smooth_last_accent: None,
             guard_attached_game: None,
+            guard_pid: None,
             last_guard_seq: 0,
+            last_guard_boot_id: 0,
             bt_battery_service: None,
             battery_tracker: BatteryAlertTracker::new(),
             gp_battery_tick_counter: 0,

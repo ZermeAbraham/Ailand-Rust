@@ -8,7 +8,7 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Storage::FileSystem::{ReadFile, WriteFile};
 use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
-use windows::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForSingleObject};
+use windows::Win32::System::Threading::{ResetEvent, WaitForSingleObject};
 
 use super::super::parser::{
     build_dualsense_rumble_report, build_dualshock4_rumble_report, parse_dualsense_report,
@@ -83,7 +83,7 @@ impl SonyHidDevice {
         let res = unsafe { ReadFile(self.handle, Some(&mut *self.read_buf), Some(&mut n_read), Some(ov_ptr)) };
         if res.is_ok() {
             self.sync_ready_bytes = n_read as usize;
-            self.read_pending = true;
+            self.read_pending = false;
             self.last_err_code = 0;
         } else {
             let err = unsafe { GetLastError() };
@@ -97,52 +97,60 @@ impl SonyHidDevice {
         }
     }
 
-    pub(super) fn poll_input(&mut self, api: &HidApi) -> Option<UnifiedGamepadInput> {
+    pub(super) fn poll_input(&mut self, _api: &HidApi) -> Option<UnifiedGamepadInput> {
         if self.disconnected {
             return None;
         }
-        if self.sync_ready_bytes > 0 {
-            let n = self.sync_ready_bytes;
-            self.sync_ready_bytes = 0;
-            self.read_pending = false;
-            self.record_report(n);
-            unsafe { let _ = (api.flush_queue)(self.handle); }
-            self.arm_read();
-            return self.last_input;
-        }
-        if !self.read_pending {
-            self.arm_read();
-            return self.last_input;
-        }
-        if unsafe { WaitForSingleObject(self.read_event, 0) } != WAIT_OBJECT_0 {
-            return self.last_input;
-        }
-        let mut n_read = 0u32;
-        if unsafe { GetOverlappedResult(self.handle, &*self.read_ov, &mut n_read, false) }.is_err() {
-            let err = unsafe { GetLastError() };
-            self.last_err_code = err.0;
-            if err == ERROR_IO_INCOMPLETE {
-                return self.last_input;
-            }
-            if err == ERROR_OPERATION_ABORTED {
+        let mut combined: Option<UnifiedGamepadInput> = None;
+        for _ in 0..16 {
+            let n_read = if self.sync_ready_bytes > 0 {
+                let n = self.sync_ready_bytes;
+                self.sync_ready_bytes = 0;
                 self.read_pending = false;
+                n
+            } else if !self.read_pending {
                 self.arm_read();
-                return self.last_input;
+                if self.sync_ready_bytes == 0 {
+                    break;
+                }
+                continue;
+            } else if unsafe { WaitForSingleObject(self.read_event, 0) } != WAIT_OBJECT_0 {
+                break;
+            } else {
+                let mut n = 0u32;
+                if unsafe { GetOverlappedResult(self.handle, &*self.read_ov, &mut n, false) }.is_err() {
+                    let err = unsafe { GetLastError() };
+                    self.last_err_code = err.0;
+                    if err == ERROR_IO_INCOMPLETE {
+                        break;
+                    }
+                    if err == ERROR_OPERATION_ABORTED {
+                        self.read_pending = false;
+                        self.arm_read();
+                        break;
+                    }
+                    self.read_pending = false;
+                    self.disconnected = true;
+                    return None;
+                }
+                self.read_pending = false;
+                self.last_err_code = 0;
+                n as usize
+            };
+            if n_read == 0 {
+                self.disconnected = true;
+                return None;
             }
-            self.read_pending = false;
-            self.disconnected = true;
-            return None;
+            self.record_report(n_read);
+            if let Some(inp) = self.last_input {
+                combined = Some(match combined {
+                    Some(prev) => prev.merge(inp),
+                    None => inp,
+                });
+            }
+            self.arm_read();
         }
-        self.read_pending = false;
-        self.last_err_code = 0;
-        if n_read == 0 {
-            self.disconnected = true;
-            return None;
-        }
-        self.record_report(n_read as usize);
-        unsafe { let _ = (api.flush_queue)(self.handle); }
-        self.arm_read();
-        self.last_input
+        combined.or(self.last_input)
     }
 
     pub(super) fn is_alive(&mut self, api: &HidApi) -> bool {
@@ -177,32 +185,34 @@ impl Drop for SonyHidDevice {
     }
 }
 
-fn write_hid_once(h: HANDLE, buf: &[u8]) -> bool {
+fn write_hid_once(h: HANDLE, write_ev: HANDLE, buf: &[u8]) -> bool {
+    if write_ev.is_invalid() || write_ev.0.is_null() {
+        return false;
+    }
     unsafe {
-        let Ok(ev) = CreateEventW(None, true, false, None) else { return false };
-        let mut ov = Box::new(OVERLAPPED { hEvent: ev, ..Default::default() });
+        let _ = ResetEvent(write_ev);
+        let mut ov = Box::new(OVERLAPPED { hEvent: write_ev, ..Default::default() });
         let mut written = 0u32;
         let res = WriteFile(h, Some(buf), Some(&mut written), Some(&mut *ov));
-        let ok = if res.is_ok() {
-            true
-        } else if GetLastError() == ERROR_IO_PENDING {
-            let wait = WaitForSingleObject(ev, 40) == WAIT_OBJECT_0;
-            if !wait {
-                let _ = CancelIoEx(h, Some(&*ov));
-                let mut n = 0u32;
-                let _ = GetOverlappedResult(h, &*ov, &mut n, true);
+        if res.is_ok() {
+            return written > 0;
+        }
+        if GetLastError() == ERROR_IO_PENDING {
+            if WaitForSingleObject(write_ev, 40) == WAIT_OBJECT_0 {
+                let got = GetOverlappedResult(h, &*ov, &mut written, false).is_ok();
+                return got && written > 0;
             }
-            wait
-        } else {
-            false
-        };
-        let _ = CloseHandle(ev);
-        ok
+            let _ = CancelIoEx(h, Some(&*ov));
+            let mut n = 0u32;
+            let _ = GetOverlappedResult(h, &*ov, &mut n, true);
+        }
+        false
     }
 }
 
 pub(in crate::gamepad) fn write_sony_rumble(
     handle_raw: isize,
+    write_ev: HANDLE,
     is_dualsense: bool,
     is_bt: bool,
     output_len: usize,
@@ -218,11 +228,11 @@ pub(in crate::gamepad) fn write_sony_rumble(
         build_dualshock4_rumble_report(left, right, is_bt)
     };
     let h = HANDLE(handle_raw as *mut c_void);
-    if write_hid_once(h, &buf) {
+    if write_hid_once(h, write_ev, &buf) {
         return;
     }
     if output_len > buf.len() && output_len <= 640 {
         buf.resize(output_len, 0);
-        let _ = write_hid_once(h, &buf);
+        let _ = write_hid_once(h, write_ev, &buf);
     }
 }

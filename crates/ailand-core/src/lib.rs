@@ -71,7 +71,7 @@ pub use motion::{
 };
 pub use productivity::{
     default_city_for_country, ed25519_verify, format_file_size, parse_hex_bytes,
-    parse_open_meteo_response, sha256_hex,
+    parse_open_meteo_response, sha256_hex, Sha256Hasher,
     shelf_badge_label, weekday_from_ymd, wmo_to_icon, wmo_to_spanish, ClipboardFilter,
     ClipboardItem, ClipboardItemKind, ShelfItem, ShelfKind, TempUnit, WeatherCity, WeatherDay,
     WeatherHour, WeatherIcon, WeatherSnapshot, CLIPBOARD_VISIBLE_ROWS, SHELF_VISIBLE_TILES,
@@ -82,8 +82,8 @@ pub use screenshot::{
 };
 pub use settings::{AppSettings, SettingsSection};
 pub use smooth::{
-    extract_wpn_toast_texts, parse_guard_state_json, parse_smooth_config_toml, GuardEventKind,
-    GuardStatePayload, SmoothConfigSnapshot,
+    extract_wpn_toast_texts, normalize_game_key, parse_guard_state_json, parse_smooth_config_toml,
+    GuardEventKind, GuardStatePayload, SmoothConfigSnapshot,
 };
 pub use state::{IslandModel, IslandState, QuickAskHit, QuickAskModel, ToastData, ToastKind};
 pub use theme::{theme_spec, ColorRgba, ThemeId, ThemeSpec};

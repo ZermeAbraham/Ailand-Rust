@@ -50,18 +50,48 @@ pub fn bytes_to_text_utf8_or_latin1(bytes: &[u8]) -> String {
     }
 }
 
+fn cp1252_char(b: u8) -> char {
+    match b {
+        0x80 => '\u{20AC}', 0x82 => '\u{201A}', 0x83 => '\u{0192}', 0x84 => '\u{201E}',
+        0x85 => '\u{2026}', 0x86 => '\u{2020}', 0x87 => '\u{2021}', 0x88 => '\u{02C6}',
+        0x89 => '\u{2030}', 0x8A => '\u{0160}', 0x8B => '\u{2039}', 0x8C => '\u{0152}',
+        0x8E => '\u{017D}', 0x91 => '\u{2018}', 0x92 => '\u{2019}', 0x93 => '\u{201C}',
+        0x94 => '\u{201D}', 0x95 => '\u{2022}', 0x96 => '\u{2013}', 0x97 => '\u{2014}',
+        0x98 => '\u{02DC}', 0x99 => '\u{2122}', 0x9A => '\u{0161}', 0x9B => '\u{203A}',
+        0x9C => '\u{0153}', 0x9E => '\u{017E}', 0x9F => '\u{0178}',
+        other => char::from(other),
+    }
+}
+
+fn decode_charset_bytes(charset: &str, bytes: &[u8]) -> String {
+    let cs = charset.trim().to_ascii_lowercase();
+    if cs == "iso-8859-1" || cs == "latin1" || cs == "latin-1" {
+        return bytes.iter().map(|&b| char::from(b)).collect();
+    }
+    if cs == "windows-1252" || cs == "cp1252" {
+        return bytes.iter().map(|&b| cp1252_char(b)).collect();
+    }
+    bytes_to_text_utf8_or_latin1(bytes)
+}
+
 pub fn decode_mime_header(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut rest = raw;
+    let mut prev_was_encoded = false;
     while let Some(start) = rest.find("=?") {
-        out.push_str(&rest[..start]);
+        let between = &rest[..start];
+        // RFC 2047 §6.2: ignore linear whitespace separating two adjacent encoded-words.
+        if !(prev_was_encoded && between.bytes().all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))) {
+            out.push_str(between);
+        }
         let after = &rest[start + 2..];
-        let Some(q1) = after.find('?') else { out.push_str("=?"); rest = after; continue; };
+        let Some(q1) = after.find('?') else { out.push_str("=?"); rest = after; prev_was_encoded = false; continue; };
+        let charset = &after[..q1];
         let after_cs = &after[q1 + 1..];
-        let Some(q2) = after_cs.find('?') else { out.push_str("=?"); rest = after; continue; };
+        let Some(q2) = after_cs.find('?') else { out.push_str("=?"); rest = after; prev_was_encoded = false; continue; };
         let enc = &after_cs[..q2];
         let payload_start = &after_cs[q2 + 1..];
-        let Some(end) = payload_start.find("?=") else { out.push_str("=?"); rest = after; continue; };
+        let Some(end) = payload_start.find("?=") else { out.push_str("=?"); rest = after; prev_was_encoded = false; continue; };
         let payload = &payload_start[..end];
         let bytes = if enc.eq_ignore_ascii_case("B") {
             decode_base64(payload)
@@ -70,8 +100,9 @@ pub fn decode_mime_header(raw: &str) -> String {
         } else {
             payload.as_bytes().to_vec()
         };
-        out.push_str(&bytes_to_text_utf8_or_latin1(&bytes));
+        out.push_str(&decode_charset_bytes(charset, &bytes));
         rest = &payload_start[end + 2..];
+        prev_was_encoded = true;
     }
     out.push_str(rest);
     out.trim().to_string()
@@ -113,20 +144,43 @@ pub fn strip_html_text(raw: &str) -> String {
     let mut skip_ranges: Vec<(usize, usize)> = Vec::new();
     for (open_pat, close_pat) in [("<!--", "-->"), ("<head", "</head>"), ("<style", "</style>"), ("<script", "</script>")] {
         let mut cursor = 0;
-        while let Some(s) = lower[cursor..].find(open_pat) {
+        while cursor < lower.len() {
+            let Some(s) = lower[cursor..].find(open_pat) else { break };
             let abs_s = cursor + s;
             if let Some(e) = lower[abs_s..].find(close_pat) {
                 let abs_e = abs_s + e + close_pat.len();
                 skip_ranges.push((abs_s, abs_e));
                 cursor = abs_e;
-            } else { break; }
+            } else {
+                // Truncated/unclosed tag (e.g. `<script` or `<style` cut at 64 KB): skip to EOF.
+                skip_ranges.push((abs_s, raw.len()));
+                break;
+            }
         }
     }
+    skip_ranges.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(skip_ranges.len());
+    for (s, e) in skip_ranges {
+        if let Some(last) = merged.last_mut() {
+            if s <= last.1 {
+                last.1 = last.1.max(e);
+                continue;
+            }
+        }
+        merged.push((s, e));
+    }
+
     let mut clean = String::with_capacity(raw.len().min(MAX_BODY_CHARS));
     let mut in_tag = false;
     let mut last_space = true;
+    let mut range_idx = 0usize;
     for (idx, ch) in raw.char_indices() {
-        if skip_ranges.iter().any(|&(s, e)| idx >= s && idx < e) { continue; }
+        while range_idx < merged.len() && idx >= merged[range_idx].1 {
+            range_idx += 1;
+        }
+        if range_idx < merged.len() && idx >= merged[range_idx].0 {
+            continue;
+        }
         if ch == '<' {
             in_tag = true;
             if !last_space { clean.push(' '); last_space = true; }
@@ -143,4 +197,17 @@ pub fn strip_html_text(raw: &str) -> String {
         if clean.len() >= MAX_BODY_CHARS { break; }
     }
     decode_html_entities(&clean).trim().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strip_html_skips_unclosed_style_and_script_linearly() {
+        let html = "<div>Tu codigo es <b>654321</b></div><style>.a{color:red";
+        assert_eq!(strip_html_text(html), "Tu codigo es 654321");
+        let html2 = "<p>OK</p><script>var secret = 999999;";
+        assert_eq!(strip_html_text(html2), "OK");
+    }
 }

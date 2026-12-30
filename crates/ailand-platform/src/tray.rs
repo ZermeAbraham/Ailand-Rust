@@ -2,15 +2,15 @@
 
 use ailand_core::{IslandState, ThemeId};
 use windows::core::w;
-use windows::Win32::Foundation::{HWND, POINT};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, DestroyIcon, DestroyMenu,
-    GetCursorPos, LoadIconW, LookupIconIdFromDirectoryEx, SetForegroundWindow, TrackPopupMenu,
-    HICON, IDI_APPLICATION, LR_DEFAULTCOLOR, MF_CHECKED, MF_SEPARATOR, MF_STRING, TPM_BOTTOMALIGN,
-    TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_APP,
+    GetCursorPos, GetSystemMetrics, LoadIconW, PostMessageW, SetForegroundWindow, TrackPopupMenu,
+    HICON, IDI_APPLICATION, LR_DEFAULTCOLOR, MF_CHECKED, MF_SEPARATOR, MF_STRING, SM_CXSMICON,
+    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_APP, WM_NULL,
 };
 
 pub const WM_APP_TRAY: u32 = WM_APP + 1;
@@ -29,56 +29,64 @@ pub const CMD_QUIT: usize = 1099;
 
 const EMBEDDED_ICO: &[u8] = include_bytes!("../../../assets/ailand.ico");
 
+/// Parses a raw `.ico` file's 16-byte `ICONDIRENTRY` table and returns `(offset, size)` for
+/// the best entry matching `target_px`.
+fn select_ico_entry(ico: &[u8], target_px: u32) -> Option<(usize, usize)> {
+    if ico.len() < 6 {
+        return None;
+    }
+    let reserved = u16::from_le_bytes([ico[0], ico[1]]);
+    let ico_type = u16::from_le_bytes([ico[2], ico[3]]);
+    let count = u16::from_le_bytes([ico[4], ico[5]]) as usize;
+    if reserved != 0 || ico_type != 1 || count == 0 {
+        return None;
+    }
+    let table_end = 6usize.checked_add(count.checked_mul(16)?)?;
+    if table_end > ico.len() {
+        return None;
+    }
+    let mut best: Option<(bool, u32, u16, usize, usize)> = None;
+    for i in 0..count {
+        let off = 6 + i * 16;
+        let w = if ico[off] == 0 { 256 } else { ico[off] as u32 };
+        let h = if ico[off + 1] == 0 { 256 } else { ico[off + 1] as u32 };
+        let bpp = u16::from_le_bytes([ico[off + 6], ico[off + 7]]);
+        let img_sz = u32::from_le_bytes([ico[off + 8], ico[off + 9], ico[off + 10], ico[off + 11]]) as usize;
+        let img_off = u32::from_le_bytes([ico[off + 12], ico[off + 13], ico[off + 14], ico[off + 15]]) as usize;
+        if img_sz == 0 || img_off.checked_add(img_sz).is_none_or(|end| end > ico.len()) {
+            continue;
+        }
+        let dim = w.max(h);
+        let fits_ge = dim >= target_px;
+        let dist = dim.abs_diff(target_px);
+        let take = match best {
+            None => true,
+            Some((b_ge, b_dist, b_bpp, _, _)) => {
+                (fits_ge && !b_ge)
+                    || (fits_ge == b_ge && (dist < b_dist || (dist == b_dist && bpp > b_bpp)))
+            }
+        };
+        if take {
+            best = Some((fits_ge, dist, bpp, img_off, img_sz));
+        }
+    }
+    best.map(|(_, _, _, o, s)| (o, s))
+}
+
 fn load_embedded_icon() -> (HICON, bool) {
-    if EMBEDDED_ICO.len() >= 22 {
+    let target = unsafe { GetSystemMetrics(SM_CXSMICON).max(16) as u32 };
+    if let Some((start, res_size)) = select_ico_entry(EMBEDDED_ICO, target) {
         unsafe {
-            let id = LookupIconIdFromDirectoryEx(
-                EMBEDDED_ICO.as_ptr(),
+            if let Ok(h) = CreateIconFromResourceEx(
+                &EMBEDDED_ICO[start..start + res_size],
                 true,
-                32,
-                32,
+                0x0003_0000,
+                target as i32,
+                target as i32,
                 LR_DEFAULTCOLOR,
-            );
-            if id > 0 {
-                // Find matching icon entry offset in ICONDIR to compute safe slice length.
-                let count = u16::from_le_bytes([EMBEDDED_ICO[4], EMBEDDED_ICO[5]]) as usize;
-                let mut res_size = EMBEDDED_ICO.len().saturating_sub(id as usize);
-                for i in 0..count {
-                    let off = 6 + i * 16;
-                    if off + 16 > EMBEDDED_ICO.len() {
-                        break;
-                    }
-                    let img_off = u32::from_le_bytes([
-                        EMBEDDED_ICO[off + 12],
-                        EMBEDDED_ICO[off + 13],
-                        EMBEDDED_ICO[off + 14],
-                        EMBEDDED_ICO[off + 15],
-                    ]) as usize;
-                    let img_sz = u32::from_le_bytes([
-                        EMBEDDED_ICO[off + 8],
-                        EMBEDDED_ICO[off + 9],
-                        EMBEDDED_ICO[off + 10],
-                        EMBEDDED_ICO[off + 11],
-                    ]) as usize;
-                    if img_off == id as usize && img_off + img_sz <= EMBEDDED_ICO.len() {
-                        res_size = img_sz;
-                        break;
-                    }
-                }
-                let start = id as usize;
-                if start + res_size <= EMBEDDED_ICO.len() {
-                    if let Ok(h) = CreateIconFromResourceEx(
-                        &EMBEDDED_ICO[start..start + res_size],
-                        true,
-                        0x0003_0000,
-                        32,
-                        32,
-                        LR_DEFAULTCOLOR,
-                    ) {
-                        if !h.is_invalid() {
-                            return (h, true);
-                        }
-                    }
+            ) {
+                if !h.is_invalid() {
+                    return (h, true);
                 }
             }
         }
@@ -195,6 +203,20 @@ pub fn show_context_menu(hwnd: HWND, state: IslandState, theme: ThemeId) {
             hwnd,
             None,
         );
+        // Required per KB Q135788 so popup closes properly when clicking outside.
+        let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
         let _ = DestroyMenu(menu);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_raw_icondir_entries_and_embedded_icon() {
+        assert!(select_ico_entry(EMBEDDED_ICO, 16).is_some());
+        assert!(select_ico_entry(EMBEDDED_ICO, 32).is_some());
+        assert!(select_ico_entry(&[0, 0, 2, 0, 1, 0], 16).is_none());
     }
 }

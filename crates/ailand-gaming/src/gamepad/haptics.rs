@@ -6,8 +6,28 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::System::Threading::CreateEventW;
+
 use super::sony_hid::write_sony_rumble;
 use super::xinput::{SetStateFn, XInputVibration};
+
+struct OwnedWriteEvent(HANDLE);
+
+impl OwnedWriteEvent {
+    fn new() -> Self {
+        let h = unsafe { CreateEventW(None, true, false, None) }.unwrap_or_default();
+        Self(h)
+    }
+}
+
+impl Drop for OwnedWriteEvent {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() && !self.0.0.is_null() {
+            unsafe { let _ = CloseHandle(self.0); }
+        }
+    }
+}
 
 /// Calibrated tactile feedback patterns for Game Bar & controller navigation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,6 +78,7 @@ fn apply_rumble(
     xinput_set_addr: Option<usize>,
     xinput_slots: &[u32],
     sony_targets: &[(isize, bool, bool, usize)],
+    write_ev: HANDLE,
     left: f32,
     right: f32,
 ) {
@@ -74,7 +95,7 @@ fn apply_rumble(
         }
     }
     for &(h, is_ds, is_bt, out_len) in sony_targets {
-        write_sony_rumble(h, is_ds, is_bt, out_len, left, right);
+        write_sony_rumble(h, write_ev, is_ds, is_bt, out_len, left, right);
     }
 }
 
@@ -105,18 +126,19 @@ impl HapticEngine {
             .name("ailand-haptics".into())
             .stack_size(256 * 1024)
             .spawn(move || {
+                let write_ev = OwnedWriteEvent::new();
                 let mut current: Option<HapticCommand> = None;
                 let mut step_idx = 0usize;
                 loop {
                     let wait = if let Some(ref cmd) = current {
                         if let Some(&(l, r, ms)) = cmd.pattern.steps().get(step_idx) {
                             if cmd.seq == seq_w.load(Ordering::Relaxed) {
-                                apply_rumble(cmd.xinput_set_addr, &cmd.xinput_slots, &cmd.sony_targets, l, r);
+                                apply_rumble(cmd.xinput_set_addr, &cmd.xinput_slots, &cmd.sony_targets, write_ev.0, l, r);
                             }
                             step_idx += 1;
                             Some(Duration::from_millis(ms))
                         } else {
-                            apply_rumble(cmd.xinput_set_addr, &cmd.xinput_slots, &cmd.sony_targets, 0.0, 0.0);
+                            apply_rumble(cmd.xinput_set_addr, &cmd.xinput_slots, &cmd.sony_targets, write_ev.0, 0.0, 0.0);
                             current = None;
                             step_idx = 0;
                             None
@@ -149,6 +171,7 @@ impl HapticEngine {
                                             prev.xinput_set_addr,
                                             &prev.xinput_slots,
                                             &prev.sony_targets,
+                                            write_ev.0,
                                             0.0,
                                             0.0,
                                         );
@@ -169,6 +192,7 @@ impl HapticEngine {
                                         prev.xinput_set_addr,
                                         &prev.xinput_slots,
                                         &prev.sony_targets,
+                                        write_ev.0,
                                         0.0,
                                         0.0,
                                     );
@@ -176,7 +200,7 @@ impl HapticEngine {
                                 current = None;
                                 step_idx = 0;
                                 if !xinput_slots.is_empty() || !sony_targets.is_empty() {
-                                    apply_rumble(xinput_set_addr, &xinput_slots, &sony_targets, 0.0, 0.0);
+                                    apply_rumble(xinput_set_addr, &xinput_slots, &sony_targets, write_ev.0, 0.0, 0.0);
                                 }
                                 if let Some(done) = ack {
                                     let _ = done.send(());
@@ -184,7 +208,7 @@ impl HapticEngine {
                             }
                             WorkerMsg::Shutdown => {
                                 if let Some(ref c) = current {
-                                    apply_rumble(c.xinput_set_addr, &c.xinput_slots, &c.sony_targets, 0.0, 0.0);
+                                    apply_rumble(c.xinput_set_addr, &c.xinput_slots, &c.sony_targets, write_ev.0, 0.0, 0.0);
                                 }
                                 break;
                             }

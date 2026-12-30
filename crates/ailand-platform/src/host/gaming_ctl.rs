@@ -3,7 +3,7 @@
 
 use std::time::{Duration, Instant};
 
-use ailand_core::{DisplayAudioProfile, GameBarTab, IslandState, ToastKind};
+use ailand_core::{normalize_game_key, DisplayAudioProfile, GameBarTab, IslandState, ToastKind};
 use ailand_gaming::{
     apply_profile, toggle_monitor_hdr, ControllerEvent, ForegroundKind, GameTracker, GamepadInput,
     HapticPattern,
@@ -50,6 +50,25 @@ impl AppState {
 
     pub(super) fn stop_gaming_monitors(&mut self) {
         self.sync_foreground_tracker();
+        if self.raw_input_registered {
+            unregister_gamepad_raw_input();
+            self.raw_input_registered = false;
+        }
+        self.set_gp_combo_timer(false);
+        self.set_gamebar_input_timer(false);
+        if let Some(ref gp) = self.gamepad {
+            gp.stop_rumble();
+        }
+        self.gamepad = None;
+        self.gamepad_initialized = false;
+    }
+
+    /// Unconditional teardown used during `WM_DESTROY` / `WM_ENDSESSION` so `GameTracker`
+    /// WinEvent hooks are always unhooked even when `mod_gaming` is enabled.
+    pub(super) fn shutdown_gaming_monitors(&mut self) {
+        self.game_tracker = None;
+        self.cancel_fg_debounce();
+        self.pending_fg_kind = None;
         if self.raw_input_registered {
             unregister_gamepad_raw_input();
             self.raw_input_registered = false;
@@ -146,7 +165,9 @@ impl AppState {
 
         if let ForegroundKind::Game(name) = kind {
             self.cancel_fg_debounce();
-            if self.active_discord_game.as_deref() == Some(name.as_str()) {
+            self.reconcile_guard_liveness();
+            let norm = normalize_game_key(&name);
+            if self.active_discord_game.as_deref() == Some(norm.as_str()) {
                 self.cancel_discord_exit_check();
             }
             let triggers = if self.model.settings.discord_trigger_games.trim().is_empty() {
@@ -155,15 +176,15 @@ impl AppState {
                 self.model.settings.discord_trigger_games.as_str()
             };
             let discord_hit = self.model.settings.mod_discord
-                && ailand_gaming::matches_discord_trigger_game(&name, triggers)
-                && self.active_discord_game.as_deref() != Some(name.as_str());
+                && ailand_gaming::matches_discord_trigger_game(&norm, triggers)
+                && self.active_discord_game.as_deref() != Some(norm.as_str());
             self.model.gamebar.game_name = name.clone();
             self.model.smart_peek_active = false;
             if self.guard_attached_game.is_none() {
                 self.check_prelaunch_battery_alerts();
             }
             if discord_hit && self.guard_attached_game.is_none() {
-                self.active_discord_game = Some(name.clone());
+                self.active_discord_game = Some(norm);
                 self.notify_discord_game_started(&name);
             }
             let showing_discord_toast = self.model.state == IslandState::Toast
@@ -244,6 +265,7 @@ impl AppState {
     }
 
     fn maybe_prompt_discord_exit(&mut self) -> bool {
+        self.reconcile_guard_liveness();
         if self.guard_attached_game.is_some() {
             return false;
         }
@@ -326,9 +348,10 @@ impl AppState {
             return;
         }
         let guard = std::sync::Arc::clone(&self.display_switching);
+        let guard_err = std::sync::Arc::clone(&self.display_switching);
         let tx = self.async_tx.clone();
         let hwnd_raw = self.hwnd.0 as isize;
-        let _ = std::thread::Builder::new()
+        let spawned = std::thread::Builder::new()
             .name("ailand-display".into())
             .stack_size(256 * 1024)
             .spawn(move || {
@@ -341,6 +364,9 @@ impl AppState {
                 });
                 unsafe { let _ = PostMessageW(Some(HWND(hwnd_raw as *mut _)), WM_APP_ASYNC_TOAST, WPARAM(0), LPARAM(0)); }
             });
+        if spawned.is_err() {
+            guard_err.store(false, std::sync::atomic::Ordering::Release);
+        }
     }
 
     pub(super) fn spawn_hdr_toggle(&self) {
@@ -352,9 +378,10 @@ impl AppState {
             return;
         }
         let guard = std::sync::Arc::clone(&self.display_switching);
+        let guard_err = std::sync::Arc::clone(&self.display_switching);
         let tx = self.async_tx.clone();
         let hwnd_raw = self.hwnd.0 as isize;
-        let _ = std::thread::Builder::new()
+        let spawned = std::thread::Builder::new()
             .name("ailand-hdr".into())
             .stack_size(256 * 1024)
             .spawn(move || {
@@ -367,5 +394,8 @@ impl AppState {
                 });
                 unsafe { let _ = PostMessageW(Some(HWND(hwnd_raw as *mut _)), WM_APP_ASYNC_TOAST, WPARAM(0), LPARAM(0)); }
             });
+        if spawned.is_err() {
+            guard_err.store(false, std::sync::atomic::Ordering::Release);
+        }
     }
 }

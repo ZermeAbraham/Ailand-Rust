@@ -163,7 +163,10 @@ pub(super) fn maybe_downscale_bgra(w: u32, h: u32, bgra: Vec<u8>, max_dim: u32) 
     let scale = max_dim as f32 / max_side as f32;
     let nw = ((w as f32 * scale).round() as u32).max(1);
     let nh = ((h as f32 * scale).round() as u32).max(1);
-    let mut out = vec![0u8; (nw * nh * 4) as usize];
+    let Some(out_len) = (nw as usize).checked_mul(nh as usize).and_then(|px| px.checked_mul(4)) else {
+        return (w, h, bgra);
+    };
+    let mut out = vec![0u8; out_len];
     for y in 0..nh {
         let sy = ((y as u64 * h as u64) / nh as u64).min(h as u64 - 1) as usize;
         for x in 0..nw {
@@ -178,7 +181,9 @@ pub(super) fn maybe_downscale_bgra(w: u32, h: u32, bgra: Vec<u8>, max_dim: u32) 
 
 /// Encodes top-down 32bpp BGRA pixels to PNG bytes using WIC, honoring exact `IStream::Stat().cbSize`.
 pub fn encode_bgra_to_png(width: u32, height: u32, bgra: &[u8]) -> Option<Vec<u8>> {
-    if width == 0 || height == 0 || bgra.len() < (width * height * 4) as usize {
+    let needed = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
+    let stride = width.checked_mul(4)?;
+    if width == 0 || height == 0 || bgra.len() < needed {
         return None;
     }
     unsafe {
@@ -194,7 +199,7 @@ pub fn encode_bgra_to_png(width: u32, height: u32, bgra: &[u8]) -> Option<Vec<u8
         frame.SetSize(width, height).ok()?;
         let mut fmt = GUID_WICPixelFormat32bppBGRA;
         frame.SetPixelFormat(&mut fmt).ok()?;
-        frame.WritePixels(height, width * 4, bgra).ok()?;
+        frame.WritePixels(height, stride, bgra).ok()?;
         frame.Commit().ok()?;
         encoder.Commit().ok()?;
 
@@ -250,9 +255,11 @@ pub(super) fn decode_png_to_dib(path: &Path) -> Option<Vec<u8>> {
         let src: IWICBitmapSource = scaler.cast().ok()?;
         let conv = factory.CreateFormatConverter().ok()?;
         conv.Initialize(&src, &GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom).ok()?;
-        let stride = (dw * 4) as usize;
-        let mut top_down = vec![0u8; stride * dh as usize];
-        conv.CopyPixels(ptr::null(), dw * 4, &mut top_down).ok()?;
+        let stride_u32 = dw.checked_mul(4)?;
+        let stride = stride_u32 as usize;
+        let total_len = stride.checked_mul(dh as usize)?;
+        let mut top_down = vec![0u8; total_len];
+        conv.CopyPixels(ptr::null(), stride_u32, &mut top_down).ok()?;
 
         let img_bytes = top_down.len();
         let mut dib = Vec::with_capacity(40 + img_bytes);

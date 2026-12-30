@@ -196,6 +196,14 @@ impl AppState {
     }
 
     pub(super) fn spawn_imap_test(&mut self) {
+        if self
+            .imap_test_in_flight
+            .compare_exchange(false, true, std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::Relaxed)
+            .is_err()
+        {
+            self.push_settings_update("Ya hay una prueba IMAP en curso…".into());
+            return;
+        }
         let s = &self.model.settings;
         let cfg = ImapConfig {
             provider: s.imap_provider.clone(),
@@ -206,10 +214,14 @@ impl AppState {
                 .ensure_storage()
                 .and_then(|db| db.get_secret(SECRET_IMAP_PASS))
                 .unwrap_or_default(),
+            initial_uidvalidity: None,
+            initial_last_uid: None,
         };
+        let busy = std::sync::Arc::clone(&self.imap_test_in_flight);
+        let busy_err = std::sync::Arc::clone(&self.imap_test_in_flight);
         let tx = self.async_tx.clone();
         let hwnd_raw = self.hwnd.0 as isize;
-        let _ = std::thread::Builder::new()
+        let spawned = std::thread::Builder::new()
             .name("ailand-imap-test".into())
             .stack_size(256 * 1024)
             .spawn(move || {
@@ -217,6 +229,7 @@ impl AppState {
                     Ok(ok_msg) => ("IMAP OK".into(), ok_msg),
                     Err(err) => ("Error IMAP".into(), err),
                 };
+                busy.store(false, std::sync::atomic::Ordering::Release);
                 let _ = tx.send(AsyncToast::Show { title, body, tv_state: None });
                 unsafe {
                     let _ = PostMessageW(
@@ -224,6 +237,9 @@ impl AppState {
                     );
                 }
             });
+        if spawned.is_err() {
+            busy_err.store(false, std::sync::atomic::Ordering::Release);
+        }
     }
 
     fn spawn_weather_city_lookup(&self, query: String) {

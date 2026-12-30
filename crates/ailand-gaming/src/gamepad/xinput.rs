@@ -137,7 +137,7 @@ impl XInputBackend {
             return (None, false, "XInput");
         }
         match info.battery_type {
-            BATTERY_TYPE_WIRED => (Some(100), true, "USB / XInput"),
+            BATTERY_TYPE_WIRED => (None, false, "USB / XInput"),
             BATTERY_TYPE_DISCONNECTED | BATTERY_TYPE_UNKNOWN => (None, false, "XInput"),
             _ => {
                 let pct = match info.battery_level {
@@ -152,19 +152,23 @@ impl XInputBackend {
     }
 
     pub(super) fn slot_snapshots(&self) -> Vec<ControllerSnapshot> {
-        let mut out = Vec::new();
-        for slot in 0..XINPUT_MAX_SLOTS {
-            let mut st = XInputState::default();
-            if unsafe { (self.get_state)(slot, &mut st) } == ERROR_SUCCESS {
-                let (pct, chg, transport) = self.read_battery(slot);
-                out.push(ControllerSnapshot {
-                    key: format!("xinput:{slot}"),
-                    name: super::raw_devices::friendly_xinput_name(slot),
-                    transport,
-                    battery_percent: pct,
-                    battery_charging: chg,
-                });
-            }
+        let active_slots = self.active_slots();
+        let names = super::raw_devices::friendly_xinput_names(&active_slots);
+        let mut out = Vec::with_capacity(active_slots.len());
+        for slot in active_slots {
+            let (pct, chg, transport) = self.read_battery(slot);
+            let name = names
+                .iter()
+                .find(|(s, _)| *s == slot)
+                .map(|(_, n)| n.clone())
+                .unwrap_or_else(|| format!("Mando XInput {}", slot + 1));
+            out.push(ControllerSnapshot {
+                key: format!("xinput:{slot}"),
+                name,
+                transport,
+                battery_percent: pct,
+                battery_charging: chg,
+            });
         }
         out
     }

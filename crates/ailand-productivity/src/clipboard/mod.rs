@@ -10,20 +10,44 @@ use std::time::{Duration, Instant};
 use ailand_core::{sha256_hex, ClipboardFilter, ClipboardItem, ClipboardItemKind};
 use ailand_storage::{unix_now_sec, Storage};
 use windows::Win32::Foundation::HWND;
+use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 use windows::Win32::System::DataExchange::{EmptyClipboard, IsClipboardFormatAvailable};
 
 pub use dib::{decode_dib_to_bgra, dib_to_png_bytes, encode_bgra_to_png, MAX_IMAGE_DIM};
 use dib::{decode_png_to_dib, maybe_downscale_bgra};
 pub use win32::is_clipboard_excluded_from_monitor;
 use win32::{
-    read_global_bytes, read_hdrop_files_locked, read_unicode_text_locked, write_global_bytes,
-    ClipboardGuard, CF_DIB, CF_DIBV5, CF_HDROP, CF_UNICODETEXT,
+    is_clipboard_excluded_locked, read_global_bytes, read_hdrop_files_locked,
+    read_unicode_text_locked, write_global_bytes, ClipboardGuard, CF_DIB, CF_DIBV5, CF_HDROP,
+    CF_UNICODETEXT,
 };
 
 pub const DEFAULT_MAX_TEXTS: usize = 30;
 pub const DEFAULT_MAX_IMAGES: usize = 10;
 pub const MAX_TEXT_CHARS: usize = 20_000;
 const IGNORE_HASH_TTL: Duration = Duration::from_millis(2500);
+
+/// Raw clipboard snapshot captured quickly on the UI thread under `ClipboardGuard` so heavy
+/// decode/downscale/SHA-256/WIC/SQLite work can execute off the UI thread.
+pub enum RawClipboardCapture {
+    Text(String),
+    Dib(Vec<u8>),
+}
+
+struct ComGuard(bool);
+impl ComGuard {
+    fn init_mta() -> Self {
+        let ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
+        Self(ok)
+    }
+}
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { CoUninitialize() };
+        }
+    }
+}
 
 /// Data extracted when pasting clipboard contents directly into the floating Shelf.
 pub enum ShelfPasteData {
@@ -74,7 +98,7 @@ impl ClipboardService {
         self.ignore_hash = Some((hash, Instant::now() + IGNORE_HASH_TTL));
     }
 
-    fn consume_if_ignored(&mut self, hash: &str) -> bool {
+    pub fn consume_if_ignored(&mut self, hash: &str) -> bool {
         let Some((ref h, until)) = self.ignore_hash else { return false };
         if Instant::now() > until {
             self.ignore_hash = None;
@@ -85,6 +109,15 @@ impl ClipboardService {
             return true;
         }
         false
+    }
+
+    pub fn active_ignore_hash(&mut self) -> Option<String> {
+        let (h, until) = self.ignore_hash.as_ref()?;
+        if Instant::now() > *until {
+            self.ignore_hash = None;
+            return None;
+        }
+        Some(h.clone())
     }
 
     pub fn cleanup_orphans_once(&mut self, storage: &Storage) {
@@ -109,19 +142,16 @@ impl ClipboardService {
         }
     }
 
-    pub fn capture_from_os_clipboard(
-        &mut self,
-        hwnd: HWND,
-        storage: &Storage,
-        max_texts: usize,
-        max_images: usize,
-    ) -> Option<ClipboardItem> {
-        if self.incognito || is_clipboard_excluded_from_monitor() {
+    /// Fast UI-thread snapshot under `ClipboardGuard` (checks `CanIncludeInClipboardHistory == 0`
+    /// inside the lock and bounds `CF_UNICODETEXT` reads before cloning).
+    pub fn snapshot_os_clipboard(&mut self, hwnd: HWND) -> Option<RawClipboardCapture> {
+        if self.incognito {
             return None;
         }
-        self.cleanup_orphans_once(storage);
         let _guard = ClipboardGuard::open(hwnd)?;
-
+        if is_clipboard_excluded_locked() {
+            return None;
+        }
         let dib = unsafe {
             if IsClipboardFormatAvailable(CF_DIBV5).is_ok() {
                 read_global_bytes(CF_DIBV5).or_else(|| read_global_bytes(CF_DIB))
@@ -132,14 +162,58 @@ impl ClipboardService {
             }
         };
         if let Some(raw_dib) = dib {
-            if let Some((w, h, bgra)) = decode_dib_to_bgra(&raw_dib) {
+            return Some(RawClipboardCapture::Dib(raw_dib));
+        }
+        if unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT) }.is_ok() {
+            let text = read_unicode_text_locked(MAX_TEXT_CHARS)?;
+            return Some(RawClipboardCapture::Text(text));
+        }
+        None
+    }
+
+    /// Heavy off-UI-thread processing: decode DIB, downscale, SHA-256, WIC PNG encode, SQLite upsert.
+    pub fn process_raw_capture(
+        raw: RawClipboardCapture,
+        ignore_hash: Option<&str>,
+        storage: &Storage,
+        max_texts: usize,
+        max_images: usize,
+    ) -> Option<ClipboardItem> {
+        match raw {
+            RawClipboardCapture::Dib(raw_dib) => {
+                let _com = ComGuard::init_mta();
+                let (w, h, bgra) = decode_dib_to_bgra(&raw_dib)?;
                 let (dw, dh, scaled) = maybe_downscale_bgra(w, h, bgra, MAX_IMAGE_DIM);
                 let raw_hex = sha256_hex(&scaled);
                 let digest = sha256_hex(format!("{dw}x{dh}:{raw_hex}").as_bytes());
-                if self.consume_if_ignored(&digest) { return None; }
+                if ignore_hash == Some(digest.as_str()) {
+                    return None;
+                }
                 let label = format!("Imagen {dw}×{dh} px");
                 let (id, image_path) = if let Some(hit) = storage.touch_clipboard_by_hash(ClipboardItemKind::Image, &digest) {
-                    hit
+                    if !hit.1.is_empty() && Path::new(&hit.1).exists() {
+                        hit
+                    } else {
+                        // Cached PNG file was removed externally; re-encode and restore it.
+                        let png = encode_bgra_to_png(dw, dh, &scaled)?;
+                        let target = if !hit.1.is_empty() {
+                            PathBuf::from(&hit.1)
+                        } else {
+                            let dir = clipboard_images_dir()?;
+                            let _ = std::fs::create_dir_all(&dir);
+                            dir.join(format!("clip_{}.png", &digest[..12]))
+                        };
+                        if let Some(parent) = target.parent() {
+                            let _ = std::fs::create_dir_all(parent);
+                        }
+                        std::fs::write(&target, &png).ok()?;
+                        let out_str = target.to_string_lossy().into_owned();
+                        let (new_id, pruned) = storage.upsert_clipboard_item(
+                            ClipboardItemKind::Image, &digest, &label, &out_str, dw, dh, max_images.max(1),
+                        )?;
+                        unlink_paths(&pruned);
+                        (new_id, out_str)
+                    }
                 } else {
                     let png = encode_bgra_to_png(dw, dh, &scaled)?;
                     let dir = clipboard_images_dir()?;
@@ -153,29 +227,46 @@ impl ClipboardService {
                     unlink_paths(&pruned);
                     (new_id, out_str)
                 };
-                return Some(ClipboardItem {
+                Some(ClipboardItem {
                     id, kind: ClipboardItemKind::Image, content_text: label, image_path,
                     content_hash: digest, width: dw, height: dh, pinned: false, created_at: unix_now_sec(),
-                });
+                })
+            }
+            RawClipboardCapture::Text(mut text) => {
+                if text.chars().count() > MAX_TEXT_CHARS {
+                    text = text.chars().take(MAX_TEXT_CHARS).collect();
+                }
+                let digest = sha256_hex(text.as_bytes());
+                if ignore_hash == Some(digest.as_str()) {
+                    return None;
+                }
+                let (id, _) = storage.upsert_clipboard_item(
+                    ClipboardItemKind::Text, &digest, &text, "", 0, 0, max_texts.max(1),
+                )?;
+                Some(ClipboardItem {
+                    id, kind: ClipboardItemKind::Text, content_text: text, image_path: String::new(),
+                    content_hash: digest, width: 0, height: 0, pinned: false, created_at: unix_now_sec(),
+                })
             }
         }
+    }
 
-        if unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT) }.is_ok() {
-            let mut text = read_unicode_text_locked()?;
-            if text.chars().count() > MAX_TEXT_CHARS {
-                text = text.chars().take(MAX_TEXT_CHARS).collect();
-            }
-            let digest = sha256_hex(text.as_bytes());
-            if self.consume_if_ignored(&digest) { return None; }
-            let (id, _) = storage.upsert_clipboard_item(
-                ClipboardItemKind::Text, &digest, &text, "", 0, 0, max_texts.max(1),
-            )?;
-            return Some(ClipboardItem {
-                id, kind: ClipboardItemKind::Text, content_text: text, image_path: String::new(),
-                content_hash: digest, width: 0, height: 0, pinned: false, created_at: unix_now_sec(),
-            });
+    pub fn capture_from_os_clipboard(
+        &mut self,
+        hwnd: HWND,
+        storage: &Storage,
+        max_texts: usize,
+        max_images: usize,
+    ) -> Option<ClipboardItem> {
+        if self.incognito {
+            return None;
         }
-        None
+        self.cleanup_orphans_once(storage);
+        let raw = self.snapshot_os_clipboard(hwnd)?;
+        let ignore = self.active_ignore_hash();
+        let item = Self::process_raw_capture(raw, ignore.as_deref(), storage, max_texts, max_images)?;
+        let _ = self.consume_if_ignored(&item.content_hash);
+        Some(item)
     }
 
     pub fn list_items(&self, storage: &Storage, filter: ClipboardFilter) -> Vec<ClipboardItem> {
@@ -234,7 +325,7 @@ impl ClipboardService {
                 }
             }
             if IsClipboardFormatAvailable(CF_UNICODETEXT).is_ok() {
-                if let Some(text) = read_unicode_text_locked() {
+                if let Some(text) = read_unicode_text_locked(MAX_TEXT_CHARS) {
                     return Some(ShelfPasteData::Text(text));
                 }
             }

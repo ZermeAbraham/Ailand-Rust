@@ -16,9 +16,9 @@ pub mod zip_writer;
 
 pub use clipboard::{
     decode_dib_to_bgra, dib_to_png_bytes, encode_bgra_to_png, is_clipboard_excluded_from_monitor,
-    ClipboardService, ShelfPasteData,
+    ClipboardService, RawClipboardCapture, ShelfPasteData,
 };
-pub use gemini::{probe_gemini_once, spawn_gemini_sse, GeminiStreamEvent};
+pub use gemini::{probe_gemini_once, spawn_gemini_sse, GeminiCancel, GeminiStreamEvent};
 pub use imap::{
     probe_imap_diagnostics, test_imap_connection, ImapConfig, ImapEvent, ImapOtpWatcher,
 };

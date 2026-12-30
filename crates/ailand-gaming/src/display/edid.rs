@@ -5,7 +5,7 @@ use windows::Win32::Devices::Display::{
     DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME, DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO,
     DISPLAYCONFIG_TARGET_DEVICE_NAME, QUERY_DISPLAY_CONFIG_FLAGS,
 };
-use windows::Win32::Foundation::LUID;
+use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, LUID};
 
 pub(super) const GENERIC_MONITOR_NAMES: &[&str] = &[
     "",
@@ -55,31 +55,38 @@ pub(super) fn is_generic_name(name: &str) -> bool {
 pub(super) fn query_config(
     flags: QUERY_DISPLAY_CONFIG_FLAGS,
 ) -> std::result::Result<(Vec<DISPLAYCONFIG_PATH_INFO>, Vec<DISPLAYCONFIG_MODE_INFO>), i32> {
-    let mut num_paths = 0u32;
-    let mut num_modes = 0u32;
-    unsafe {
-        let rc = GetDisplayConfigBufferSizes(flags, &mut num_paths, &mut num_modes).0 as i32;
-        if rc != 0 {
-            return Err(rc);
+    let insufficient = ERROR_INSUFFICIENT_BUFFER.0 as i32;
+    for _attempt in 0..5 {
+        let mut num_paths = 0u32;
+        let mut num_modes = 0u32;
+        unsafe {
+            let rc = GetDisplayConfigBufferSizes(flags, &mut num_paths, &mut num_modes).0 as i32;
+            if rc != 0 {
+                return Err(rc);
+            }
+            let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); num_paths.max(1) as usize];
+            let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); num_modes.max(1) as usize];
+            let rc2 = QueryDisplayConfig(
+                flags,
+                &mut num_paths,
+                paths.as_mut_ptr(),
+                &mut num_modes,
+                modes.as_mut_ptr(),
+                None,
+            )
+            .0 as i32;
+            if rc2 == insufficient {
+                continue;
+            }
+            if rc2 != 0 {
+                return Err(rc2);
+            }
+            paths.truncate(num_paths as usize);
+            modes.truncate(num_modes as usize);
+            return Ok((paths, modes));
         }
-        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); num_paths.max(1) as usize];
-        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); num_modes.max(1) as usize];
-        let rc2 = QueryDisplayConfig(
-            flags,
-            &mut num_paths,
-            paths.as_mut_ptr(),
-            &mut num_modes,
-            modes.as_mut_ptr(),
-            None,
-        )
-        .0 as i32;
-        if rc2 != 0 {
-            return Err(rc2);
-        }
-        paths.truncate(num_paths as usize);
-        modes.truncate(num_modes as usize);
-        Ok((paths, modes))
     }
+    Err(insufficient)
 }
 
 pub(super) fn get_target_name(adapter_id: LUID, target_id: u32) -> (String, String) {

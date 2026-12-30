@@ -12,12 +12,15 @@ use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::System::Threading::{CreateEventW, ResetEvent, SetEvent};
 
 use super::events::{
-    emit, handle_push_frame, is_urgent_cmd, push_voice, sort_discord_cmds, DiscordCmd,
+    emit, is_urgent_cmd, push_voice, sort_discord_cmds, DiscordCmd,
     DiscordConfig, DiscordEvent, LiveVoice,
 };
 use super::ipc::{DiscordIpcClient, IpcError};
-use super::worker::{do_launch_and_join, do_leave_and_close};
-use super::worker_auth::{connect_and_auth, ensure_client, fetch_channels_if_needed, handle_authorize_cmd, sync_initial_state};
+use super::worker::{do_launch_and_join, do_leave_and_close, wait_cancelable};
+use super::worker_auth::{
+    connect_and_auth, ensure_client, fetch_channels_if_needed, handle_armed_frame,
+    handle_authorize_cmd, sync_initial_state, unsubscribe_voice_channel,
+};
 use super::is_discord_ipc_available;
 
 const IDLE_TEARDOWN: Duration = Duration::from_secs(30);
@@ -117,6 +120,7 @@ impl DiscordService {
 
 impl Drop for DiscordService {
     fn drop(&mut self) {
+        self.urgent_pending.store(true, Ordering::Relaxed);
         unsafe {
             let _ = SetEvent(self.stop_ev);
             let _ = SetEvent(self.cmd_ev);
@@ -188,7 +192,7 @@ fn run_discord_worker(
             discord_running: is_discord_ipc_available(),
             hint: "Conectando con Discord…".into(),
         });
-        match connect_and_auth(&mut cfg, &tx, hwnd_raw, msg) {
+        match connect_and_auth(&mut cfg, stop_ev, &tx, hwnd_raw, msg) {
             Ok(mut c) => {
                 sync_initial_state(&mut c, &mut voice, &tx, hwnd_raw, msg);
                 emit(&tx, hwnd_raw, msg, DiscordEvent::StatusChanged {
@@ -218,10 +222,7 @@ fn run_discord_worker(
         }
         if arm_failed {
             client = None;
-            voice.in_call = false;
-            voice.channel_id.clear();
-            voice.channel_name.clear();
-            voice.participants.clear();
+            voice = LiveVoice::default();
             push_voice(&tx, hwnd_raw, msg, &voice);
             emit(&tx, hwnd_raw, msg, DiscordEvent::StatusChanged {
                 status: DiscordStatus::DiscordClosed,
@@ -231,31 +232,7 @@ fn run_discord_worker(
             continue;
         }
         if ready_now {
-            let mut drop_client = false;
-            if let Some(ref mut c) = client {
-                match c.finish_armed_frame(2_000) {
-                    Ok(Some((_op, raw))) => {
-                        if handle_push_frame(&raw, &mut voice) {
-                            push_voice(&tx, hwnd_raw, msg, &voice);
-                        }
-                    }
-                    Ok(None) => {}
-                    Err(_) => drop_client = true,
-                }
-            }
-            if drop_client {
-                client = None;
-                voice.in_call = false;
-                voice.channel_id.clear();
-                voice.channel_name.clear();
-                voice.participants.clear();
-                push_voice(&tx, hwnd_raw, msg, &voice);
-                emit(&tx, hwnd_raw, msg, DiscordEvent::StatusChanged {
-                    status: DiscordStatus::DiscordClosed,
-                    discord_running: false,
-                    hint: "Discord se desconectó".into(),
-                });
-            }
+            handle_armed_frame(&mut client, &mut voice, &tx, hwnd_raw, msg);
             continue;
         }
         let wait_ms = if !tab_visible.load(Ordering::Relaxed) && !voice.in_call {
@@ -284,12 +261,15 @@ fn run_discord_worker(
             let batch = sort_discord_cmds(cmd_rx.try_iter().collect());
             urgent_pending.store(false, Ordering::Relaxed);
             for cmd in batch {
+                if wait_cancelable(stop_ev, 0) {
+                    break;
+                }
                 match cmd {
                     DiscordCmd::SetTabVisible(v) => {
                         if v { hidden_since = None; }
                     }
                     DiscordCmd::ConnectAndRefresh => {
-                        if ensure_client(&mut cfg, &mut client, &mut voice, &tx, hwnd_raw, msg) {
+                        if ensure_client(&mut cfg, &mut client, &mut voice, stop_ev, &tx, hwnd_raw, msg) {
                             if let Some(ref mut c) = client {
                                 sync_initial_state(c, &mut voice, &tx, hwnd_raw, msg);
                                 fetch_channels_if_needed(c, &tx, hwnd_raw, msg, &mut channels_loaded, true, None, &urgent_pending);
@@ -297,14 +277,14 @@ fn run_discord_worker(
                         }
                     }
                     DiscordCmd::LoadChannels => {
-                        if ensure_client(&mut cfg, &mut client, &mut voice, &tx, hwnd_raw, msg) {
+                        if ensure_client(&mut cfg, &mut client, &mut voice, stop_ev, &tx, hwnd_raw, msg) {
                             if let Some(ref mut c) = client {
                                 fetch_channels_if_needed(c, &tx, hwnd_raw, msg, &mut channels_loaded, true, None, &urgent_pending);
                             }
                         }
                     }
                     DiscordCmd::Authorize => {
-                        handle_authorize_cmd(&mut cfg, &mut client, &mut voice, &tx, hwnd_raw, msg);
+                        handle_authorize_cmd(&mut cfg, &mut client, &mut voice, stop_ev, &tx, hwnd_raw, msg);
                         if let Some(ref mut c) = client {
                             fetch_channels_if_needed(c, &tx, hwnd_raw, msg, &mut channels_loaded, true, None, &urgent_pending);
                         }
@@ -312,7 +292,7 @@ fn run_discord_worker(
                     DiscordCmd::ToggleMute | DiscordCmd::ToggleDeaf => {
                         let is_mute = matches!(cmd, DiscordCmd::ToggleMute);
                         for attempt in 0..2 {
-                            if !ensure_client(&mut cfg, &mut client, &mut voice, &tx, hwnd_raw, msg) { break; }
+                            if !ensure_client(&mut cfg, &mut client, &mut voice, stop_ev, &tx, hwnd_raw, msg) { break; }
                             let res = if is_mute {
                                 client.as_mut().unwrap().set_voice_mute(!voice.muted)
                             } else {
@@ -332,7 +312,7 @@ fn run_discord_worker(
                     }
                     DiscordCmd::JoinChannel(cid) => {
                         for attempt in 0..2 {
-                            if !ensure_client(&mut cfg, &mut client, &mut voice, &tx, hwnd_raw, msg) { break; }
+                            if !ensure_client(&mut cfg, &mut client, &mut voice, stop_ev, &tx, hwnd_raw, msg) { break; }
                             match client.as_mut().unwrap().select_voice_channel(Some(&cid)) {
                                 Ok(()) => {
                                     voice.in_call = true;
@@ -350,7 +330,12 @@ fn run_discord_worker(
                     }
                     DiscordCmd::LeaveChannel => {
                         for attempt in 0..2 {
-                            if !ensure_client(&mut cfg, &mut client, &mut voice, &tx, hwnd_raw, msg) { break; }
+                            if !ensure_client(&mut cfg, &mut client, &mut voice, stop_ev, &tx, hwnd_raw, msg) { break; }
+                            if let Some(old_sub) = voice.subscribed_channel_id.take() {
+                                if let Some(ref mut c) = client {
+                                    unsubscribe_voice_channel(c, &old_sub);
+                                }
+                            }
                             match client.as_mut().unwrap().select_voice_channel(None) {
                                 Ok(()) => {
                                     voice.in_call = false;
@@ -372,11 +357,11 @@ fn run_discord_worker(
                         }
                     }
                     DiscordCmd::LeaveAndClose => {
-                        do_leave_and_close(&mut cfg, &mut client, &mut voice, true, &tx, hwnd_raw, msg);
+                        do_leave_and_close(&mut cfg, &mut client, &mut voice, stop_ev, true, &tx, hwnd_raw, msg);
                         channels_loaded = false;
                     }
                     DiscordCmd::CloseDiscord => {
-                        do_leave_and_close(&mut cfg, &mut client, &mut voice, false, &tx, hwnd_raw, msg);
+                        do_leave_and_close(&mut cfg, &mut client, &mut voice, stop_ev, false, &tx, hwnd_raw, msg);
                         channels_loaded = false;
                     }
                     DiscordCmd::LaunchAndConnect => {
@@ -400,31 +385,7 @@ fn run_discord_worker(
                 }
             }
         } else if woke == WAIT_OBJECT_0.0 + 2 {
-            let mut drop_client = false;
-            if let Some(ref mut c) = client {
-                match c.finish_armed_frame(2_000) {
-                    Ok(Some((_op, raw))) => {
-                        if handle_push_frame(&raw, &mut voice) {
-                            push_voice(&tx, hwnd_raw, msg, &voice);
-                        }
-                    }
-                    Ok(None) => {}
-                    Err(_) => drop_client = true,
-                }
-            }
-            if drop_client {
-                client = None;
-                voice.in_call = false;
-                voice.channel_id.clear();
-                voice.channel_name.clear();
-                voice.participants.clear();
-                push_voice(&tx, hwnd_raw, msg, &voice);
-                emit(&tx, hwnd_raw, msg, DiscordEvent::StatusChanged {
-                    status: DiscordStatus::DiscordClosed,
-                    discord_running: false,
-                    hint: "Discord se desconectó".into(),
-                });
-            }
+            handle_armed_frame(&mut client, &mut voice, &tx, hwnd_raw, msg);
         }
     }
     drop(client);

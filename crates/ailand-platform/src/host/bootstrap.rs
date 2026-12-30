@@ -137,6 +137,7 @@ impl IslandApp {
                     state.model.theme = t;
                 }
             } else {
+                crate::services::sync_startup_exe_path();
                 state.load_persisted_state(opts.start_theme);
                 let (_resolved, met) =
                     crate::monitor::monitor_for_index(state.model.settings.monitor_index);

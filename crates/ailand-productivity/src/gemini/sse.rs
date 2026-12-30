@@ -1,6 +1,12 @@
-//! Gemini SSE streaming protocol helpers and line decoder.
+//! Gemini SSE streaming protocol helpers, multiline event framing, and error/safety decoder.
 
 use ailand_core::parse_json;
+
+pub(super) enum SseEventOutcome {
+    Continue,
+    Done,
+    Error(String),
+}
 
 /// Extracts non-thought text from a single Gemini SSE JSON object (`candidates[0].content.parts`).
 pub fn extract_gemini_sse_text(json: &str) -> Option<String> {
@@ -26,6 +32,44 @@ pub fn extract_gemini_sse_text(json: &str) -> Option<String> {
     (!out.is_empty()).then_some(out)
 }
 
+/// Detects in-stream Gemini API errors, `promptFeedback.blockReason`, or safety finish reasons.
+pub(super) fn extract_stream_error_or_block(json: &str) -> Option<String> {
+    let root = parse_json(json.trim())?;
+    if let Some(msg) = root
+        .get("error")
+        .and_then(|e| e.get("message"))
+        .and_then(|m| m.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let short: String = msg.chars().take(180).collect();
+        return Some(format!("Gemini error: {short}"));
+    }
+    if let Some(reason) = root
+        .get("promptFeedback")
+        .and_then(|pf| pf.get("blockReason"))
+        .and_then(|r| r.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        return Some(format!("Consulta bloqueada por seguridad ({reason})"));
+    }
+    if let Some(finish) = root
+        .get("candidates")
+        .and_then(|c| c.as_array())
+        .and_then(|arr| arr.first())
+        .and_then(|c| c.get("finishReason"))
+        .and_then(|f| f.as_str())
+    {
+        match finish {
+            "SAFETY" => return Some("Respuesta detenida por filtros de seguridad".into()),
+            "RECITATION" => return Some("Respuesta detenida por posible recitación".into()),
+            "PROHIBITED_CONTENT" => return Some("Contenido prohibido por las políticas de Gemini".into()),
+            _ => {}
+        }
+    }
+    None
+}
+
 /// Drains every complete `\n`-terminated line from `raw_buf` and decodes UTF-8 lossily so
 /// multi-byte characters split across `WinHttpReadData` chunks are never dropped.
 pub(super) fn drain_complete_sse_lines(raw_buf: &mut Vec<u8>) -> Vec<String> {
@@ -40,23 +84,51 @@ pub(super) fn drain_complete_sse_lines(raw_buf: &mut Vec<u8>) -> Vec<String> {
     lines
 }
 
-pub(super) fn handle_sse_line(
+/// Accumulates SSE `data:` lines into `event_data` and dispatches the complete JSON payload on
+/// a blank line (per W3C SSE spec).
+pub(super) fn feed_sse_line(
     line: &str,
+    event_data: &mut String,
     emitted: &mut bool,
     on_chunk: &mut impl FnMut(String),
-) -> bool {
-    let Some(json) = line.trim().strip_prefix("data:") else {
-        return false;
-    };
-    let json = json.trim();
-    if json == "[DONE]" {
-        return true;
+) -> SseEventOutcome {
+    if line.is_empty() {
+        return flush_sse_event(event_data, emitted, on_chunk);
     }
-    if let Some(piece) = extract_gemini_sse_text(json) {
+    if line.starts_with(':') {
+        return SseEventOutcome::Continue;
+    }
+    if let Some(rest) = line.strip_prefix("data:") {
+        let piece = rest.strip_prefix(' ').unwrap_or(rest);
+        if !event_data.is_empty() {
+            event_data.push('\n');
+        }
+        event_data.push_str(piece);
+    }
+    SseEventOutcome::Continue
+}
+
+pub(super) fn flush_sse_event(
+    event_data: &mut String,
+    emitted: &mut bool,
+    on_chunk: &mut impl FnMut(String),
+) -> SseEventOutcome {
+    let json = event_data.trim().to_string();
+    event_data.clear();
+    if json.is_empty() {
+        return SseEventOutcome::Continue;
+    }
+    if json == "[DONE]" {
+        return SseEventOutcome::Done;
+    }
+    if let Some(piece) = extract_gemini_sse_text(&json) {
         *emitted = true;
         on_chunk(piece);
     }
-    false
+    if let Some(err) = extract_stream_error_or_block(&json) {
+        return SseEventOutcome::Error(err);
+    }
+    SseEventOutcome::Continue
 }
 
 pub(super) fn extract_api_error_message(raw_body: &str) -> Option<String> {
@@ -105,6 +177,31 @@ mod tests {
 
         let sig_only = r#"{"candidates":[{"content":{"parts":[{"text":"","thoughtSignature":"EqQB"}],"role":"model"}}]}"#;
         assert_eq!(extract_gemini_sse_text(sig_only), None);
+    }
+
+    #[test]
+    fn accumulates_multiline_data_and_reports_errors_and_blocks() {
+        let mut buf = String::new();
+        let mut emitted = false;
+        let mut chunks = Vec::new();
+        let lines = [
+            "data: {\"candidates\":[{\"content\":",
+            "data: {\"parts\":[{\"text\":\"OK multi\"}]}}]}",
+            "",
+        ];
+        for line in lines {
+            let out = feed_sse_line(line, &mut buf, &mut emitted, &mut |c| chunks.push(c));
+            assert!(matches!(out, SseEventOutcome::Continue));
+        }
+        assert!(emitted);
+        assert_eq!(chunks, vec!["OK multi"]);
+
+        let err_json = r#"{"error":{"message":"Quota exceeded"}}"#;
+        assert!(extract_stream_error_or_block(err_json).unwrap().contains("Quota exceeded"));
+        let blocked_json = r#"{"promptFeedback":{"blockReason":"SAFETY"}}"#;
+        assert!(extract_stream_error_or_block(blocked_json).unwrap().contains("SAFETY"));
+        let safety_finish = r#"{"candidates":[{"finishReason":"SAFETY"}]}"#;
+        assert!(extract_stream_error_or_block(safety_finish).unwrap().contains("seguridad"));
     }
 
     #[test]

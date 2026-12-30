@@ -26,8 +26,7 @@ pub struct ParsedEmail {
     pub internal_ts: Option<i64>,
 }
 
-pub fn parse_imap_labeled_literals(raw: &str) -> Vec<(String, String)> {
-    let bytes = raw.as_bytes();
+pub fn parse_imap_labeled_literals(bytes: &[u8]) -> Vec<(String, String)> {
     let mut out = Vec::new();
     let (mut i, mut label_start) = (0usize, 0usize);
     while i < bytes.len() {
@@ -55,6 +54,29 @@ pub fn parse_imap_labeled_literals(raw: &str) -> Vec<(String, String)> {
         i += 1;
     }
     out
+}
+
+/// Returns the raw envelope prefix strictly before the first `{N}\r\n` literal so body text
+/// can never spoof `INTERNALDATE "..."`.
+fn envelope_prefix_before_literal(bytes: &[u8]) -> &[u8] {
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'{' {
+            if let Some(close_rel) = bytes[i + 1..].iter().position(|&b| b == b'}') {
+                let len_ok = std::str::from_utf8(&bytes[i + 1..i + 1 + close_rel])
+                    .ok()
+                    .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()));
+                let after = i + 1 + close_rel + 1;
+                let is_eol = bytes.get(after..after + 2) == Some(b"\r\n")
+                    || bytes.get(after) == Some(&b'\n');
+                if len_ok && is_eol {
+                    return &bytes[..i];
+                }
+            }
+        }
+        i += 1;
+    }
+    bytes
 }
 
 fn month_num(mon: &str) -> Option<u32> {
@@ -86,10 +108,12 @@ pub fn parse_internaldate_unix(raw: &str) -> Option<i64> {
     let mut tp = sp.next()?.split(':');
     let (h, m, s): (i64, i64, i64) = (tp.next()?.parse().ok()?, tp.next()?.parse().ok()?, tp.next()?.parse().ok()?);
     let tz = sp.next().unwrap_or("+0000");
-    let tz_off = if tz.len() >= 5 {
+    let tz_off = if tz.len() == 5 && tz.is_ascii() && matches!(tz.as_bytes()[0], b'+' | b'-') {
         let sign = if tz.starts_with('-') { -1i64 } else { 1i64 };
         sign * (tz[1..3].parse::<i64>().ok()? * 3600 + tz[3..5].parse::<i64>().ok()? * 60)
-    } else { 0 };
+    } else {
+        0
+    };
     Some(days_from_civil(year, mon, day) * 86_400 + h * 3_600 + m * 60 + s - tz_off)
 }
 
@@ -195,37 +219,49 @@ fn find_header_and_body(labeled: &[(String, String)]) -> (Option<&str>, Option<&
     (hdr, body)
 }
 
-pub fn parse_fetch_headers(raw_fetch: &str) -> ParsedHeaders {
-    let internal_ts = parse_internaldate_unix(raw_fetch);
+pub fn parse_fetch_headers(raw_fetch: &[u8]) -> ParsedHeaders {
+    let env_prefix = bytes_to_text_utf8_or_latin1(envelope_prefix_before_literal(raw_fetch));
+    let internal_ts = parse_internaldate_unix(&env_prefix);
     let labeled = parse_imap_labeled_literals(raw_fetch);
     let (hdr_opt, _) = find_header_and_body(&labeled);
     if let Some(h) = hdr_opt.or_else(|| labeled.first().map(|(_, c)| c.as_str())) {
         headers_from_raw_block(h, internal_ts)
     } else {
-        headers_from_raw_block(split_part_headers_body(raw_fetch).0, internal_ts)
+        let raw_text = bytes_to_text_utf8_or_latin1(raw_fetch);
+        headers_from_raw_block(split_part_headers_body(&raw_text).0, internal_ts)
     }
 }
 
-pub fn parse_fetch_body_with_headers(raw_fetch: &str, hdrs: &ParsedHeaders) -> String {
+pub fn parse_fetch_body_with_headers(raw_fetch: &[u8], hdrs: &ParsedHeaders) -> String {
     let labeled = parse_imap_labeled_literals(raw_fetch);
     let (_, body_opt) = find_header_and_body(&labeled);
-    let raw_body = body_opt
-        .or_else(|| labeled.first().map(|(_, c)| c.as_str()))
-        .unwrap_or_else(|| split_part_headers_body(raw_fetch).1);
+    let owned_fallback;
+    let raw_body = match body_opt.or_else(|| labeled.first().map(|(_, c)| c.as_str())) {
+        Some(s) => s,
+        None => {
+            owned_fallback = bytes_to_text_utf8_or_latin1(raw_fetch);
+            split_part_headers_body(&owned_fallback).1
+        }
+    };
     decode_mime_body(&hdrs.content_type, &hdrs.transfer_enc, raw_body, 0)
 }
 
 #[cfg(test)]
-pub fn extract_email_message(raw_fetch: &str) -> ParsedEmail {
-    let internal_ts = parse_internaldate_unix(raw_fetch);
+pub fn extract_email_message(raw_fetch: &[u8]) -> ParsedEmail {
+    let env_prefix = bytes_to_text_utf8_or_latin1(envelope_prefix_before_literal(raw_fetch));
+    let internal_ts = parse_internaldate_unix(&env_prefix);
     let labeled = parse_imap_labeled_literals(raw_fetch);
     let (hdr_opt, body_opt) = find_header_and_body(&labeled);
+    let owned_fallback;
     let (hdr_raw, body_raw) = match (hdr_opt, body_opt) {
         (Some(h), Some(b)) => (h, b),
         (Some(h), None) => (h, ""),
         (None, Some(b)) => ("", b),
         (None, None) if labeled.len() == 1 => split_part_headers_body(&labeled[0].1),
-        (None, None) => split_part_headers_body(raw_fetch),
+        (None, None) => {
+            owned_fallback = bytes_to_text_utf8_or_latin1(raw_fetch);
+            split_part_headers_body(&owned_fallback)
+        }
     };
     let hdrs = headers_from_raw_block(hdr_raw, internal_ts);
     let body = decode_mime_body(&hdrs.content_type, &hdrs.transfer_enc, body_raw, 0);
@@ -240,22 +276,45 @@ mod tests {
     fn decodes_rfc2047_base64_and_qp() {
         assert_eq!(decode_mime_header("=?UTF-8?B?Q8OzZGlnbyA0ODI5MTA=?="), "Código 482910");
         assert_eq!(decode_mime_header("=?UTF-8?Q?Tu_clave_de_acceso?="), "Tu clave de acceso");
+        // Adjacent encoded-words drop intervening linear whitespace (RFC 2047 §6.2)
+        assert_eq!(
+            decode_mime_header("=?ISO-8859-1?Q?C=F3d?= \t =?windows-1252?Q?igo_=80_123456?="),
+            "Código € 123456"
+        );
     }
 
     #[test]
     fn parses_two_step_header_and_body_fetch() {
         let hdr_raw = "From: Portal <noreply@example.edu>\r\nSubject: Verificacion\r\nContent-Type: multipart/alternative; boundary=\"b1\"\r\n\r\n";
         let step1 = format!("* 1 FETCH (UID 42082 INTERNALDATE \"27-Dec-2026 20:57:44 +0000\" BODY[HEADER.FIELDS (FROM SUBJECT DATE CONTENT-TYPE CONTENT-TRANSFER-ENCODING MIME-VERSION)] {{{}}}\r\n{hdr_raw})\r\nF1 OK\r\n", hdr_raw.len());
-        let hdrs = parse_fetch_headers(&step1);
+        let hdrs = parse_fetch_headers(step1.as_bytes());
         let b64 = "PGRpdj5UdSBjw7NkaWdvIGRlIGNvbmZpcm1hY2nDs24gZXMgPGI+NDgyOTEwPC9iPi48L2Rpdj4=";
         let body_part = format!("--b1\r\nContent-Type: text/html; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n{b64}\r\n--b1--\r\n");
         let step2 = format!("* 1 FETCH (UID 42082 BODY[TEXT]<0> {{{}}}\r\n{body_part})\r\nF2 OK\r\n", body_part.len());
-        assert!(parse_fetch_body_with_headers(&step2, &hdrs).contains("482910"));
+        assert!(parse_fetch_body_with_headers(step2.as_bytes(), &hdrs).contains("482910"));
+    }
+
+    #[test]
+    fn preserves_iso8859_literal_offsets_and_ignores_spoofed_internaldate() {
+        let hdr = b"From: Bank <no@b.com>\r\nSubject: Caf\xe9\r\n\r\n";
+        let body = b"INTERNALDATE \"01-Jan-2020 00:00:00 +0000\" code 123456";
+        let mut raw = Vec::new();
+        raw.extend_from_slice(format!("* 1 FETCH (UID 9 BODY[HEADER.FIELDS (FROM SUBJECT)] {{{}}}\r\n", hdr.len()).as_bytes());
+        raw.extend_from_slice(hdr);
+        raw.extend_from_slice(format!(" BODY[TEXT]<0> {{{}}}\r\n", body.len()).as_bytes());
+        raw.extend_from_slice(body);
+        raw.extend_from_slice(b")\r\nF1 OK\r\n");
+        let msg = extract_email_message(&raw);
+        assert_eq!(msg.subject, "Café");
+        assert!(msg.body.contains("123456"));
+        assert_eq!(msg.internal_ts, None);
     }
 
     #[test]
     fn parses_internaldate_and_latin1() {
         assert_eq!(parse_internaldate_unix("* 1 FETCH (INTERNALDATE \"01-Jan-1970 01:00:00 +0100\")"), Some(0));
+        // Must not panic on non-ASCII tz bytes
+        assert_eq!(parse_internaldate_unix("* 1 FETCH (INTERNALDATE \"01-Jan-1970 01:00:00 +é00\")"), Some(3600));
         assert_eq!(bytes_to_text_utf8_or_latin1(&[b'c', 0xF3, b'd', b'i', b'g', b'o']), "código");
     }
 }

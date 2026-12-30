@@ -29,6 +29,8 @@ pub(super) fn run_services_probe() -> String {
             port: settings.imap_port,
             email: settings.imap_email,
             password: pw,
+            initial_uidvalidity: None,
+            initial_last_uid: None,
         };
         match ailand_productivity::probe_imap_diagnostics(&cfg) {
             Ok(detail) => lines.push(format!("IMAP_PROBE | ok=true | detail={detail}")),

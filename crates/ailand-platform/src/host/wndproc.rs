@@ -18,17 +18,18 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_POPUP,
 };
 
-use crate::services::unregister_device_notifications;
 use crate::tray::{show_context_menu, TrayIcon, CMD_TOGGLE_EXPAND, WM_APP_TRAY};
 
 use super::{
-    AppState, WM_APP_ASYNC_TOAST, WM_APP_BT_BATTERY, WM_APP_DND, WM_APP_DOWNLOAD,
-    WM_APP_GAME_STATE, WM_APP_IMAP, WM_APP_LAUNCH, WM_APP_MEDIA, WM_APP_NOTIFICATION,
-    WM_APP_QUICK_ASK, WM_APP_SCREENSHOT, WM_APP_DISCORD, WM_APP_SETTINGS, WM_APP_SMOOTH_BRIDGE,
-    WM_APP_WEATHER,
+    AppState, WM_APP_ASYNC_TOAST, WM_APP_BT_BATTERY, WM_APP_CLIP_CAPTURED, WM_APP_DISCORD,
+    WM_APP_DND, WM_APP_DOWNLOAD, WM_APP_GAME_STATE, WM_APP_IMAP, WM_APP_LAUNCH, WM_APP_MEDIA,
+    WM_APP_NOTIFICATION, WM_APP_QUICK_ASK, WM_APP_SCREENSHOT, WM_APP_SETTINGS,
+    WM_APP_SMOOTH_BRIDGE, WM_APP_WEATHER,
 };
 
 const WM_ACTIVATE_MSG: u32 = 0x0006;
+const WM_QUERYENDSESSION_MSG: u32 = 0x0011;
+const WM_ENDSESSION_MSG: u32 = 0x0016;
 const WM_INPUT_MSG: u32 = 0x00FF;
 const WM_DISPLAYCHANGE_MSG: u32 = 0x007E;
 const WM_POWERBROADCAST_MSG: u32 = 0x0218;
@@ -36,11 +37,11 @@ const PBT_APMRESUMESUSPEND: usize = 0x0007;
 const PBT_APMPOWERSTATUSCHANGE: usize = 0x000A;
 const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
 
-fn taskbar_created_msg() -> u32 {
+pub(super) fn taskbar_created_msg() -> u32 {
     static MSG: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *MSG.get_or_init(|| unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) })
 }
-fn ailand_guard_msg() -> u32 {
+pub(super) fn ailand_guard_msg() -> u32 {
     static MSG: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *MSG.get_or_init(|| unsafe { RegisterWindowMessageW(w!("AilandGuard_Event")) })
 }
@@ -97,6 +98,7 @@ pub(super) fn create_island_hwnd(x: i32, y: i32, w: i32, h: i32) -> Result<HWND>
             std::mem::size_of::<BOOL>() as u32,
         );
     }
+    super::lifecycle::allow_uipi_messages(hwnd);
     Ok(hwnd)
 }
 
@@ -222,6 +224,16 @@ unsafe extern "system" fn wnd_proc(
                         .is_none_or(|t| std::time::Instant::now() >= t)
                 {
                     app.close_gamebar();
+                } else if app.model.clipboard_search_active {
+                    app.set_clipboard_search_focus(false);
+                    app.render_now(false);
+                }
+                return LRESULT(0);
+            }
+            WM_QUERYENDSESSION_MSG => return LRESULT(1),
+            WM_ENDSESSION_MSG => {
+                if wparam.0 != 0 {
+                    app.cleanup_on_exit(hwnd);
                 }
                 return LRESULT(0);
             }
@@ -240,6 +252,7 @@ unsafe extern "system" fn wnd_proc(
             WM_APP_DISCORD => { app.on_discord_events(); return LRESULT(0); }
             WM_APP_SMOOTH_BRIDGE => { app.on_smooth_bridge_events(); return LRESULT(0); }
             WM_APP_BT_BATTERY => { app.on_bt_battery_events(); return LRESULT(0); }
+            WM_APP_CLIP_CAPTURED => { app.on_clip_captured_ready(); return LRESULT(0); }
             WM_INPUT_MSG => { app.on_raw_input(lparam); return LRESULT(0); }
             WM_POWERBROADCAST_MSG => {
                 if wparam.0 == PBT_APMPOWERSTATUSCHANGE {
@@ -248,14 +261,20 @@ unsafe extern "system" fn wnd_proc(
                     if let Some(ref im) = app.imap_watcher {
                         im.reconnect_now();
                     }
+                    app.on_power_broadcast();
+                    app.refresh_gamepad_presence();
+                    app.on_minute_tick();
                 }
                 return LRESULT(0);
             }
             WM_DISPLAYCHANGE_MSG => {
-                let m = crate::monitor::primary_monitor_metrics();
+                let (_idx, m) = crate::monitor::monitor_for_index(app.model.settings.monitor_index);
                 app.screen = m.screen;
                 app.dpi = m.dpi;
                 app.scale = m.scale;
+                if let Some(ref handle) = app.dnd_handle {
+                    handle.set_dpi(app.scale);
+                }
                 app.force_stage_geometry(app.stage_mode);
                 app.render_now(true);
                 return LRESULT(0);
@@ -354,39 +373,7 @@ unsafe extern "system" fn wnd_proc(
                 return LRESULT(0);
             }
             WM_DESTROY => {
-                app.cancel_shot_delay();
-                app.kill_all_timers();
-                app.zip_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
-                if let Some(cancel) = app.quick_ask_cancel.take() {
-                    cancel.store(true, std::sync::atomic::Ordering::Relaxed);
-                }
-                if let Some(sc) = app.screenshot_win.take() {
-                    sc.close();
-                }
-                for pin in app.pin_windows.drain(..) {
-                    pin.close();
-                }
-                if let Some(sw) = app.settings_win.take() {
-                    sw.close();
-                }
-                app.stop_phase_c_services();
-                app.stop_smooth_bridge();
-                app.stop_battery_monitor();
-                app.stop_discord_service();
-                app.stop_gaming_monitors();
-                if let Some(h) = app.dev_notify_handle.take() {
-                    unregister_device_notifications(h);
-                }
-                app.unregister_hotkeys();
-                unsafe {
-                    let _ = windows::Win32::UI::Input::KeyboardAndMouse::UnregisterHotKey(
-                        Some(hwnd),
-                        super::quick_ask_ctl::HOTKEY_QUICK_ASK_ESC,
-                    );
-                }
-                app.disable_productivity_hooks();
-                app.media_service = None;
-                app.storage = None;
+                app.cleanup_on_exit(hwnd);
                 unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) };
                 unsafe { PostQuitMessage(0) };
                 return LRESULT(0);

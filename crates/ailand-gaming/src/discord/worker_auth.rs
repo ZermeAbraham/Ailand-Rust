@@ -3,17 +3,94 @@
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::Sender;
 
-use ailand_core::DiscordStatus;
+use ailand_core::{json_escape, DiscordStatus};
+use windows::Win32::Foundation::HANDLE;
 
-use super::events::{emit, push_voice, DiscordConfig, DiscordEvent, LiveVoice};
+use super::events::{emit, handle_push_frame, push_voice, DiscordConfig, DiscordEvent, LiveVoice};
 use super::ipc::{DiscordIpcClient, IpcError};
-use super::oauth::{exchange_code_for_tokens, refresh_access_token};
+use super::oauth::{exchange_code_for_tokens, refresh_access_token, zeroize_string};
 use super::{is_discord_ipc_available, launch_discord_minimized};
+
+const VOICE_CHANNEL_EVENTS: &[&str] = &[
+    "SPEAKING_START",
+    "SPEAKING_STOP",
+    "VOICE_STATE_CREATE",
+    "VOICE_STATE_UPDATE",
+    "VOICE_STATE_DELETE",
+];
+
+pub(super) fn subscribe_voice_channel(client: &mut DiscordIpcClient, cid: &str) {
+    let arg = format!(r#"{{"channel_id":"{}"}}"#, json_escape(cid));
+    for ev in VOICE_CHANNEL_EVENTS {
+        let _ = client.subscribe(ev, &arg);
+    }
+}
+
+pub(super) fn unsubscribe_voice_channel(client: &mut DiscordIpcClient, cid: &str) {
+    let arg = format!(r#"{{"channel_id":"{}"}}"#, json_escape(cid));
+    for ev in VOICE_CHANNEL_EVENTS {
+        let _ = client.unsubscribe(ev, &arg);
+    }
+}
+
+pub(super) fn handle_armed_frame(
+    client: &mut Option<DiscordIpcClient>,
+    voice: &mut LiveVoice,
+    tx: &Sender<DiscordEvent>,
+    hwnd_raw: isize,
+    msg: u32,
+) {
+    let mut drop_client = false;
+    let mut switched = false;
+    if let Some(ref mut c) = client {
+        match c.finish_armed_frame(2_000) {
+            Ok(Some((_op, raw))) => {
+                let res = handle_push_frame(&raw, voice);
+                switched = res.voice_channel_switched;
+                if res.changed && !switched {
+                    push_voice(tx, hwnd_raw, msg, voice);
+                }
+            }
+            Ok(None) => {}
+            Err(_) => drop_client = true,
+        }
+    }
+    if drop_client {
+        *client = None;
+        *voice = LiveVoice::default();
+        push_voice(tx, hwnd_raw, msg, voice);
+        emit(tx, hwnd_raw, msg, DiscordEvent::StatusChanged {
+            status: DiscordStatus::DiscordClosed,
+            discord_running: false,
+            hint: "Discord se desconectó".into(),
+        });
+        return;
+    }
+    if switched {
+        if let Some(ref mut c) = client {
+            if let Some(old_cid) = voice.subscribed_channel_id.take() {
+                unsubscribe_voice_channel(c, &old_cid);
+            }
+            if voice.in_call && !voice.channel_id.is_empty() {
+                if let Ok(Some((cid, cname, parts))) = c.get_selected_voice_channel() {
+                    voice.channel_id = cid;
+                    voice.channel_name = cname;
+                    voice.participants = parts;
+                }
+                let new_cid = voice.channel_id.clone();
+                subscribe_voice_channel(c, &new_cid);
+                voice.subscribed_channel_id = Some(new_cid);
+            }
+        }
+        push_voice(tx, hwnd_raw, msg, voice);
+    }
+}
 
 pub(super) fn ensure_client(
     cfg: &mut DiscordConfig,
     client: &mut Option<DiscordIpcClient>,
     voice: &mut LiveVoice,
+    stop_ev: HANDLE,
     tx: &Sender<DiscordEvent>,
     hwnd_raw: isize,
     msg: u32,
@@ -21,7 +98,7 @@ pub(super) fn ensure_client(
     if client.is_some() {
         return true;
     }
-    match connect_and_auth(cfg, tx, hwnd_raw, msg) {
+    match connect_and_auth(cfg, stop_ev, tx, hwnd_raw, msg) {
         Ok(mut c) => {
             sync_initial_state(&mut c, voice, tx, hwnd_raw, msg);
             emit(tx, hwnd_raw, msg, DiscordEvent::StatusChanged {
@@ -50,6 +127,7 @@ pub(super) fn ensure_client(
 
 pub(super) fn connect_and_auth(
     cfg: &mut DiscordConfig,
+    stop_ev: HANDLE,
     tx: &Sender<DiscordEvent>,
     hwnd_raw: isize,
     msg: u32,
@@ -60,7 +138,7 @@ pub(super) fn connect_and_auth(
     if cfg.client_id.trim().is_empty() {
         return Err(DiscordStatus::NeedsAuth);
     }
-    let mut client = DiscordIpcClient::connect(&cfg.client_id).map_err(|e| match e {
+    let mut client = DiscordIpcClient::connect_with_stop(&cfg.client_id, Some(stop_ev)).map_err(|e| match e {
         IpcError::NotRunning => DiscordStatus::DiscordClosed,
         other => DiscordStatus::Error(other.message()),
     })?;
@@ -84,6 +162,7 @@ pub(super) fn connect_and_auth(
                     Err(
                         e @ (IpcError::TransientStartup(_)
                         | IpcError::Timeout
+                        | IpcError::Cancelled
                         | IpcError::Closed),
                     ) => return Err(DiscordStatus::Error(e.message())),
                     Err(_) => {}
@@ -111,18 +190,23 @@ pub(super) fn sync_initial_state(
         voice.deaf = d;
     }
     if let Ok(sel) = client.get_selected_voice_channel() {
+        let old_sub = voice.subscribed_channel_id.take();
         match sel {
             Some((cid, cname, parts)) => {
+                if let Some(old) = old_sub.filter(|o| o != &cid) {
+                    unsubscribe_voice_channel(client, &old);
+                }
                 voice.in_call = true;
                 voice.channel_id = cid.clone();
                 voice.channel_name = cname;
                 voice.participants = parts;
-                let arg = format!(r#"{{"channel_id":"{cid}"}}"#);
-                for ev in ["SPEAKING_START", "SPEAKING_STOP", "VOICE_STATE_UPDATE"] {
-                    let _ = client.subscribe(ev, &arg);
-                }
+                subscribe_voice_channel(client, &cid);
+                voice.subscribed_channel_id = Some(cid);
             }
             None => {
+                if let Some(old) = old_sub {
+                    unsubscribe_voice_channel(client, &old);
+                }
                 voice.in_call = false;
                 voice.channel_id.clear();
                 voice.channel_name.clear();
@@ -160,6 +244,7 @@ pub(super) fn handle_authorize_cmd(
     cfg: &mut DiscordConfig,
     client: &mut Option<DiscordIpcClient>,
     voice: &mut LiveVoice,
+    stop_ev: HANDLE,
     tx: &Sender<DiscordEvent>,
     hwnd_raw: isize,
     msg: u32,
@@ -181,10 +266,10 @@ pub(super) fn handle_authorize_cmd(
         });
         return;
     }
-    let Ok(mut c) = DiscordIpcClient::connect(&cfg.client_id) else {
+    let Ok(mut c) = DiscordIpcClient::connect_with_stop(&cfg.client_id, Some(stop_ev)) else {
         return;
     };
-    let code = match c.authorize(&cfg.client_id) {
+    let mut code = match c.authorize(&cfg.client_id) {
         Ok(code) => code,
         Err(e) => {
             emit(tx, hwnd_raw, msg, DiscordEvent::StatusChanged {
@@ -195,7 +280,9 @@ pub(super) fn handle_authorize_cmd(
             return;
         }
     };
-    match exchange_code_for_tokens(&cfg.client_id, &cfg.client_secret, &code) {
+    let res = exchange_code_for_tokens(&cfg.client_id, &cfg.client_secret, &code);
+    zeroize_string(&mut code);
+    match res {
         Ok(toks) => {
             cfg.access_token = toks.access_token.clone();
             cfg.refresh_token = toks.refresh_token.clone();

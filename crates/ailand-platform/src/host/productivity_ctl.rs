@@ -19,7 +19,7 @@ use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 use crate::dnd::{register_drop_target, revoke_drop_target, DropEvent};
 use crate::telemetry::local_time_hhmm;
 
-use super::{AppState, AsyncToast, WM_APP_ASYNC_TOAST, WM_APP_DND};
+use super::{AppState, AsyncToast, WM_APP_ASYNC_TOAST, WM_APP_CLIP_CAPTURED, WM_APP_DND};
 
 impl AppState {
     pub(super) fn enable_productivity_hooks(&mut self) {
@@ -127,21 +127,70 @@ impl AppState {
         if self.demo_mode || !self.model.effective_mod_clipboard() || self.clipboard.is_incognito() {
             return;
         }
+        let Some(db) = self.ensure_storage() else {
+            return;
+        };
+        if self
+            .clip_capture_in_flight
+            .compare_exchange(false, true, std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        self.clipboard.cleanup_orphans_once(&db);
+        let Some(raw) = self.clipboard.snapshot_os_clipboard(self.hwnd) else {
+            self.clip_capture_in_flight.store(false, std::sync::atomic::Ordering::Release);
+            return;
+        };
+        let ignore_hash = self.clipboard.active_ignore_hash();
         let max_texts = self.model.settings.clipboard_max_texts;
         let max_images = self.model.settings.clipboard_max_images;
-        if let Some(db) = self.ensure_storage() {
-            if let Some(item) = self
-                .clipboard
-                .capture_from_os_clipboard(self.hwnd, &db, max_texts, max_images)
-            {
-                self.model.recent_clip = Some(item);
-                if self.model.state == IslandState::Expanded && !self.model.in_game_hidden {
-                    if self.model.active_tab == HubTab::Clipboard {
-                        self.reload_clipboard_list();
-                    }
-                    self.render_now(false);
+        let (tx, rx) = mpsc::channel();
+        self.clip_capture_rx = Some(rx);
+        let busy = Arc::clone(&self.clip_capture_in_flight);
+        let busy_err = Arc::clone(&self.clip_capture_in_flight);
+        let hwnd_raw = self.hwnd.0 as isize;
+        let spawned = std::thread::Builder::new()
+            .name("ailand-clip-cap".into())
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                let item = ClipboardService::process_raw_capture(
+                    raw,
+                    ignore_hash.as_deref(),
+                    &db,
+                    max_texts,
+                    max_images,
+                );
+                busy.store(false, std::sync::atomic::Ordering::Release);
+                let _ = tx.send(item);
+                unsafe {
+                    let _ = PostMessageW(
+                        Some(HWND(hwnd_raw as *mut _)), WM_APP_CLIP_CAPTURED, WPARAM(0), LPARAM(0),
+                    );
                 }
+            });
+        if spawned.is_err() {
+            busy_err.store(false, std::sync::atomic::Ordering::Release);
+            self.clip_capture_rx = None;
+        }
+    }
+
+    pub(super) fn on_clip_captured_ready(&mut self) {
+        let Some(rx) = self.clip_capture_rx.take() else {
+            return;
+        };
+        let Some(item) = rx.try_recv().ok().flatten() else {
+            return;
+        };
+        if self.clipboard.consume_if_ignored(&item.content_hash) {
+            return;
+        }
+        self.model.recent_clip = Some(item);
+        if self.model.state == IslandState::Expanded && !self.model.in_game_hidden {
+            if self.model.active_tab == HubTab::Clipboard {
+                self.reload_clipboard_list();
             }
+            self.render_now(false);
         }
     }
 
@@ -366,16 +415,33 @@ impl AppState {
             self.trigger_toast("Estante", "Añade archivos primero para crear un ZIP", 2.0);
             return;
         }
+        if self
+            .zip_in_flight
+            .compare_exchange(false, true, std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::Relaxed)
+            .is_err()
+        {
+            self.trigger_toast("Estante", "Ya hay una operación ZIP en curso", 2.0);
+            return;
+        }
         if let Some(out_zip) = self.shelf.next_zip_output_path(&local_time_hhmm().0) {
             self.zip_cancel.store(false, std::sync::atomic::Ordering::Relaxed);
             let cancel = Arc::clone(&self.zip_cancel);
+            let busy = Arc::clone(&self.zip_in_flight);
+            let busy_err = Arc::clone(&self.zip_in_flight);
             let tx = self.async_tx.clone();
             let hwnd_raw = self.hwnd.0 as isize;
             self.trigger_toast("Estante", "Comprimiendo (máx 1 GB / 5000 archivos)…", 2.0);
-            let _ = std::thread::Builder::new()
+            let spawned = std::thread::Builder::new()
                 .name("ailand-shelf-zip".into())
                 .stack_size(256 * 1024)
                 .spawn(move || {
+                    struct ResetGuard(Arc<std::sync::atomic::AtomicBool>);
+                    impl Drop for ResetGuard {
+                        fn drop(&mut self) {
+                            self.0.store(false, std::sync::atomic::Ordering::Release);
+                        }
+                    }
+                    let _g = ResetGuard(busy);
                     let msg = match compress_paths_to_zip(&paths, &out_zip, &cancel) {
                         Ok(n) => AsyncToast::ShelfZipReady { path: out_zip, ok: true, msg: format!("ZIP creado con {n} elemento(s)") },
                         Err(e) => AsyncToast::ShelfZipReady { path: out_zip, ok: false, msg: e },
@@ -387,6 +453,11 @@ impl AppState {
                         );
                     }
                 });
+            if spawned.is_err() {
+                busy_err.store(false, std::sync::atomic::Ordering::Release);
+            }
+        } else {
+            self.zip_in_flight.store(false, std::sync::atomic::Ordering::Release);
         }
     }
 }

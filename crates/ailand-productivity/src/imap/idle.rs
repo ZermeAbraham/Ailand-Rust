@@ -125,11 +125,30 @@ pub(super) fn run_idle_session(
     });
     post_notify(hwnd_raw, notify_msg);
 
-    let mut last_uid = mb.uidnext.saturating_sub(1);
+    let uidvalidity = mb.uidvalidity as u64;
+    let mut last_uid = match (cfg.initial_uidvalidity, cfg.initial_last_uid) {
+        (Some(uv), Some(lu)) if uv == uidvalidity && uidvalidity != 0 && lu > 0 => {
+            (lu as u32).min(mb.uidnext.saturating_sub(1))
+        }
+        _ => mb.uidnext.saturating_sub(1),
+    };
     let mut seen_uids: HashSet<u32> = HashSet::new();
     let mut seq = 10u32;
 
-    if last_uid > 0 && !suspended.load(Ordering::Relaxed) {
+    if mb.uidnext.saturating_sub(1) > last_uid && !suspended.load(Ordering::Relaxed) {
+        let gap_uids = search_new_uids(&mut stream, &mut buf, &mut seq, last_uid)?;
+        let skip = gap_uids.len().saturating_sub(5);
+        for uid in gap_uids.into_iter().skip(skip) {
+            last_uid = last_uid.max(uid);
+            seen_uids.insert(uid);
+            if let Ok(Some((source, subject, body))) =
+                fetch_uid_combined(&mut stream, &mut buf, &mut seq, uid, Some(LOOKBACK_MAX_AGE_SEC))
+            {
+                let _ = tx.send(ImapEvent::EmailArrived { source, subject, body });
+                post_notify(hwnd_raw, notify_msg);
+            }
+        }
+    } else if last_uid > 0 && !suspended.load(Ordering::Relaxed) {
         let start = last_uid.saturating_sub(LOOKBACK_UIDS.saturating_sub(1)).max(1);
         if let Ok(existing) =
             search_new_uids(&mut stream, &mut buf, &mut seq, start.saturating_sub(1))
@@ -145,6 +164,13 @@ pub(super) fn run_idle_session(
                 }
             }
         }
+    }
+    if uidvalidity != 0 {
+        let _ = tx.send(ImapEvent::CursorUpdated {
+            uidvalidity,
+            last_uid: last_uid as u64,
+        });
+        post_notify(hwnd_raw, notify_msg);
     }
 
     stream.set_read_timeout(Some(Duration::from_secs(4)));
@@ -227,6 +253,7 @@ pub(super) fn run_idle_session(
             followups.clear();
         }
         let skip = new_uids.len().saturating_sub(5);
+        let prev_last_uid = last_uid;
         for uid in new_uids.into_iter().skip(skip) {
             last_uid = last_uid.max(uid);
             if seen_uids.len() > 512 {
@@ -239,6 +266,13 @@ pub(super) fn run_idle_session(
                 let _ = tx.send(ImapEvent::EmailArrived { source, subject, body });
                 post_notify(hwnd_raw, notify_msg);
             }
+        }
+        if last_uid > prev_last_uid && uidvalidity != 0 {
+            let _ = tx.send(ImapEvent::CursorUpdated {
+                uidvalidity,
+                last_uid: last_uid as u64,
+            });
+            post_notify(hwnd_raw, notify_msg);
         }
     }
     Ok(())
@@ -272,7 +306,7 @@ mod tests {
             body.len(),
             hdr.len()
         );
-        let msg = extract_email_message(&raw);
+        let msg = extract_email_message(raw.as_bytes());
         let (code, reason) = diagnose_otp_extraction("imap_email", &format!("{} {}", msg.subject, msg.body), false);
         assert_eq!(code, Some("908172".into()), "reason={reason} body={}", msg.body);
     }

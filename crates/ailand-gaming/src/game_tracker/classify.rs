@@ -62,6 +62,8 @@ const NON_GAME_APP_EXES: &[&str] = &[
     "foobar2000.exe", "musicbee.exe", "discord.exe", "slack.exe", "teams.exe",
     "ms-teams.exe", "telegram.exe", "whatsapp.exe", "obs64.exe", "notion.exe",
     "obsidian.exe", "winword.exe", "excel.exe", "powerpnt.exe", "photoshop.exe",
+    "blender.exe", "unrealeditor.exe", "unity.exe", "aseprite.exe", "losslessscaling.exe",
+    "krita.exe",
 ];
 
 const GAME_DIR_MARKERS: &[&str] = &[
@@ -74,7 +76,6 @@ const GAME_DIR_MARKERS: &[&str] = &[
     r"\ea games\",
     r"\origin games\",
     r"\riot games\",
-    r"\battle.net\",
 ];
 
 const IGNORED_GAME_DIR_EXES: &[&str] = &[
@@ -83,10 +84,18 @@ const IGNORED_GAME_DIR_EXES: &[&str] = &[
     "easyanticheat.exe", "easyanticheat_eos.exe", "battleye.exe", "beservice.exe",
     "vcredist_x64.exe", "vcredist_x86.exe", "dxsetup.exe", "setup.exe",
     "unins000.exe", "updater.exe", "launcher.exe",
+    "riotclientux.exe", "riotclientuxrender.exe", "riotclientservices.exe",
+    "riotclientcrashhandler.exe", "battle.net.exe", "battle.net launcher.exe",
+    "blizzardbrowser.exe", "epicgameslauncher.exe", "epicwebhelper.exe",
+    "eadesktop.exe", "ealauncher.exe", "upc.exe", "ubisoftconnect.exe",
+    "galaxyclient.exe", "steam.exe", "steamwebhelper.exe",
 ];
 
 const GAME_ENGINE_CLASSES: &[&str] = &[
     "unrealwindow", "unitywndclass", "sdl_app", "glfw30", "grcwindow", "rage",
+    "valve001", "tankwindowclass", "gxwindowclass", "w2viewportclass", "cryengine",
+    "frostbite", "direct3dwindowclass", "launchunrealuwindowsclient", "lwjgl",
+    "respawn001", "snowdrop",
 ];
 
 pub(super) fn classify_window_meta(
@@ -126,7 +135,9 @@ pub(super) fn classify_window_meta(
         return Some(ForegroundKind::Normal);
     }
     let is_non_game = NON_GAME_APP_EXES.contains(&exe_name);
-    let in_game_dir = !is_non_game && GAME_DIR_MARKERS.iter().any(|m| low.contains(m));
+    let in_game_dir = !is_non_game
+        && !low.contains(r"\riot games\riot client\")
+        && GAME_DIR_MARKERS.iter().any(|m| low.contains(m));
     let is_shipping_game = !is_non_game && exe_name.ends_with("-win64-shipping.exe");
     let is_game_engine_cls = !is_non_game && GAME_ENGINE_CLASSES.contains(&cls.as_str());
     if in_game_dir
@@ -171,5 +182,9 @@ mod tests {
         assert_eq!(classify_window_meta("AppWin", r"C:\Apps\Viewer\viewer.exe", false, true, true, false), Some(ForegroundKind::TopEdgePeek));
         assert_eq!(classify_window_meta("HwndWrapper", r"C:\Playnite\Playnite.DesktopApp.exe", true, false, true, false), Some(ForegroundKind::Normal));
         assert_eq!(classify_window_meta("CrashWin", r"D:\steamapps\common\Game\crashpad_handler.exe", false, true, true, false), Some(ForegroundKind::Normal));
+        assert_eq!(classify_window_meta("Chrome_WidgetWin_1", r"C:\Riot Games\Riot Client\RiotClientUx.exe", false, false, false, false), Some(ForegroundKind::Normal));
+        assert_eq!(classify_window_meta("Qt5QWindowIcon", r"C:\Program Files (x86)\Battle.net\Battle.net.exe", false, false, false, false), Some(ForegroundKind::Normal));
+        assert_eq!(classify_window_meta("GHOST_WindowClass", r"D:\steamapps\common\Blender\blender.exe", false, true, true, false), Some(ForegroundKind::TopEdgePeek));
+        assert_eq!(classify_window_meta("Valve001", r"D:\Games\cs2.exe", false, true, true, false), Some(ForegroundKind::Game("cs2".into())));
     }
 }

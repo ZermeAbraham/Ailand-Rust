@@ -53,14 +53,42 @@ fn steam_root() -> Option<PathBuf> {
     fallback.exists().then_some(fallback)
 }
 
-fn extract_vdf_kv(line: &str) -> Option<(&str, &str)> {
-    let mut it = line.trim().split('"');
-    let _ = it.next()?;
-    let k = it.next()?;
-    if !it.next()?.trim().is_empty() {
+fn read_vdf_quoted(s: &str) -> Option<(String, &str)> {
+    let rest = s.trim_start().strip_prefix('"')?;
+    let mut out = String::new();
+    let mut chars = rest.char_indices();
+    while let Some((i, ch)) = chars.next() {
+        match ch {
+            '\\' => {
+                if let Some((_, esc)) = chars.next() {
+                    match esc {
+                        '"' => out.push('"'),
+                        '\\' => out.push('\\'),
+                        'n' => out.push('\n'),
+                        't' => out.push('\t'),
+                        other => out.push(other),
+                    }
+                } else {
+                    return None;
+                }
+            }
+            '"' => return Some((out, &rest[i + 1..])),
+            other => out.push(other),
+        }
+    }
+    None
+}
+
+fn extract_vdf_kv(line: &str) -> Option<(String, String)> {
+    let (k, after_k) = read_vdf_quoted(line)?;
+    if after_k.is_empty() || !after_k.starts_with(char::is_whitespace) {
         return None;
     }
-    let v = it.next()?;
+    let (v, tail) = read_vdf_quoted(after_k)?;
+    let tail_trim = tail.trim();
+    if !tail_trim.is_empty() && !tail_trim.starts_with("//") {
+        return None;
+    }
     Some((k, v))
 }
 
@@ -82,7 +110,7 @@ fn steam_libraries(root: &Path) -> Vec<PathBuf> {
         for line in raw.lines() {
             if let Some((k, v)) = extract_vdf_kv(line) {
                 if k.eq_ignore_ascii_case("path") {
-                    push_lib(PathBuf::from(v.replace("\\\\", "\\")));
+                    push_lib(PathBuf::from(v));
                 }
             }
         }
@@ -141,8 +169,10 @@ fn parse_localconfig_playtimes(root: &Path) -> HashMap<String, (u32, i64)> {
                     if k.eq_ignore_ascii_case("playtime") { cur_pt = v.parse().unwrap_or(0); }
                     else if k.eq_ignore_ascii_case("lastplayed") { cur_lp = v.parse().unwrap_or(0); }
                 }
-            } else if s.starts_with('"') && s.ends_with('"') && s.len() >= 2 {
-                pending = Some(s[1..s.len() - 1].to_string());
+            } else if let Some((tok, tail)) = read_vdf_quoted(s) {
+                if tail.trim().is_empty() {
+                    pending = Some(tok);
+                }
             }
         }
     }
@@ -186,15 +216,18 @@ pub(super) fn scan_steam_games() -> Vec<GameEntry> {
             let name = item.file_name().to_string_lossy().into_owned();
             if !(name.starts_with("appmanifest_") && name.ends_with(".acf")) { continue; }
             let Ok(raw) = std::fs::read_to_string(item.path()) else { continue };
-            let (mut appid, mut title, mut last_played) = (String::new(), String::new(), 0i64);
+            let (mut appid, mut title, mut last_played, mut state_flags) =
+                (String::new(), String::new(), 0i64, None::<u32>);
             for line in raw.lines() {
                 if let Some((k, v)) = extract_vdf_kv(line) {
-                    if k.eq_ignore_ascii_case("appid") { appid = v.to_string(); }
-                    else if k.eq_ignore_ascii_case("name") { title = v.to_string(); }
+                    if k.eq_ignore_ascii_case("appid") { appid = v; }
+                    else if k.eq_ignore_ascii_case("name") { title = v; }
                     else if k.eq_ignore_ascii_case("lastplayed") { last_played = v.parse().unwrap_or(0); }
+                    else if k.eq_ignore_ascii_case("stateflags") { state_flags = v.parse().ok(); }
                 }
             }
-            if appid.is_empty()
+            if !state_flags.is_some_and(|f| (f & 4) != 0)
+                || appid.is_empty()
                 || title.is_empty()
                 || IGNORED_APPIDS.contains(&appid.as_str())
                 || IGNORED_MARKERS.iter().any(|m| title.to_ascii_lowercase().contains(m))
@@ -217,4 +250,22 @@ pub(super) fn scan_steam_games() -> Vec<GameEntry> {
         }
     }
     entries
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vdf_parser_handles_escapes_and_comments() {
+        assert_eq!(
+            extract_vdf_kv(r#""name"  "Game \"Quoted\" \\ Path" // comment"#),
+            Some(("name".into(), "Game \"Quoted\" \\ Path".into()))
+        );
+        assert_eq!(
+            extract_vdf_kv(r#""path" "D:\\SteamLibrary""#),
+            Some(("path".into(), r"D:\SteamLibrary".into()))
+        );
+        assert_eq!(extract_vdf_kv(r#""only_key""#), None);
+    }
 }

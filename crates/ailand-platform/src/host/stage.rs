@@ -6,8 +6,6 @@ use ailand_core::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOZORDER};
 
-use crate::monitor::primary_monitor_metrics;
-
 use super::{AppState, AsyncToast};
 
 impl AppState {
@@ -212,7 +210,7 @@ impl AppState {
         if let Some(ref handle) = self.dnd_handle {
             handle.set_dpi(self.scale);
         }
-        self.screen = primary_monitor_metrics().screen;
+        self.screen = crate::monitor::monitor_for_index(self.model.settings.monitor_index).1.screen;
         self.force_stage_geometry(self.stage_mode);
         self.render_now(true);
     }

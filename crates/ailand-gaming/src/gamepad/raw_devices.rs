@@ -113,30 +113,61 @@ pub(super) fn has_any_hid_gamepad_raw() -> bool {
     false
 }
 
-/// Resolves a friendly name for an XInput slot via `IG_` RawInput HID paths.
-pub(super) fn friendly_xinput_name(slot: u32) -> String {
-    let mut ig_names: Vec<&'static str> = Vec::new();
+fn parse_ig_index(path_low: &str) -> Option<u32> {
+    let idx = path_low.find("ig_")?;
+    let digits: String = path_low[idx + 3..]
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    if digits.is_empty() {
+        None
+    } else {
+        digits.parse::<u32>().ok()
+    }
+}
+
+/// Resolves friendly names for all active XInput slots in ONE RawInput enumeration.
+/// Keeps unknown VID/PID `IG_` entries so indices never shift.
+pub(super) fn friendly_xinput_names(active_slots: &[u32]) -> Vec<(u32, String)> {
+    if active_slots.is_empty() {
+        return Vec::new();
+    }
+    let mut seen_paths = std::collections::HashSet::new();
+    let mut ig_devices: Vec<(Option<u32>, Option<&'static str>)> = Vec::new();
     for dev in list_raw_devices() {
         if !is_gamepad_hid(&dev) {
             continue;
         }
         let Some(low) = raw_device_path_low(&dev) else { continue };
-        if !low.contains("ig_") {
+        if !low.contains("ig_") || !seen_paths.insert(low.clone()) {
             continue;
         }
-        if let Some((vid, pid)) = parse_vid_pid(&low) {
-            if let Some(name) = friendly_name_from_vid_pid(vid, pid) {
-                ig_names.push(name);
-            }
-        }
+        let ig_idx = parse_ig_index(&low);
+        let name = parse_vid_pid(&low).and_then(|(v, p)| friendly_name_from_vid_pid(v, p));
+        ig_devices.push((ig_idx, name));
     }
-    if let Some(&name) = ig_names.get(slot as usize) {
-        if ig_names.len() > 1 {
-            format!("{name} #{}", slot + 1)
+
+    let distinct_ig = {
+        let mut s = std::collections::HashSet::new();
+        ig_devices.iter().all(|(idx, _)| idx.is_some_and(|i| s.insert(i)))
+            && ig_devices.len() > 1
+    };
+    let multi = active_slots.len() > 1;
+    let mut out = Vec::with_capacity(active_slots.len());
+    for (ord, &slot) in active_slots.iter().enumerate() {
+        let matched = if distinct_ig {
+            ig_devices.iter().find(|(idx, _)| *idx == Some(slot)).and_then(|(_, n)| *n)
+        } else if active_slots.len() == 1 && ig_devices.len() == 1 {
+            ig_devices[0].1
         } else {
-            name.to_string()
-        }
-    } else {
-        format!("Mando XInput {}", slot + 1)
+            ig_devices.get(ord).and_then(|(_, n)| *n)
+        };
+        let label = match matched {
+            Some(name) if multi => format!("{name} #{}", slot + 1),
+            Some(name) => name.to_string(),
+            None => format!("Mando XInput {}", slot + 1),
+        };
+        out.push((slot, label));
     }
+    out
 }

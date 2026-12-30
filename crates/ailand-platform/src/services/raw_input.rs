@@ -9,8 +9,10 @@ use windows::Win32::UI::Input::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     RegisterDeviceNotificationW, UnregisterDeviceNotification, DBT_DEVTYP_DEVICEINTERFACE,
-    DEVICE_NOTIFY_ALL_INTERFACE_CLASSES, DEVICE_NOTIFY_WINDOW_HANDLE, HDEVNOTIFY,
+    DEVICE_NOTIFY_WINDOW_HANDLE, HDEVNOTIFY,
 };
+
+const GUID_DEVINTERFACE_HID: GUID = GUID::from_u128(0x4D1E_55B2_F16F_11CF_88CB_0011_1100_0030);
 
 #[repr(C)]
 struct DevBroadcastDeviceInterfaceW {
@@ -52,10 +54,10 @@ pub fn register_device_notifications(hwnd: HWND) -> Option<isize> {
         dbcc_size: std::mem::size_of::<DevBroadcastDeviceInterfaceW>() as u32,
         dbcc_devicetype: DBT_DEVTYP_DEVICEINTERFACE.0,
         dbcc_reserved: 0,
-        dbcc_classguid: GUID::zeroed(),
+        dbcc_classguid: GUID_DEVINTERFACE_HID,
         dbcc_name: [0],
     };
-    let flags = DEVICE_NOTIFY_WINDOW_HANDLE | DEVICE_NOTIFY_ALL_INTERFACE_CLASSES;
+    let flags = DEVICE_NOTIFY_WINDOW_HANDLE;
     let h = unsafe {
         RegisterDeviceNotificationW(
             HANDLE(hwnd.0),
@@ -81,10 +83,10 @@ pub fn raw_input_is_consumer_home(lparam: LPARAM) -> bool {
     let header_sz = std::mem::size_of::<RAWINPUTHEADER>() as u32;
     let mut size = 0u32;
     let res = unsafe { GetRawInputData(hraw, RID_INPUT, None, &mut size, header_sz) };
-    if res != 0 || size == 0 || size > 64 {
+    if res != 0 || size == 0 || size > 256 {
         return false;
     }
-    let mut buf = [0u8; 64];
+    let mut buf = [0u8; 256];
     let copied = unsafe {
         GetRawInputData(
             hraw,

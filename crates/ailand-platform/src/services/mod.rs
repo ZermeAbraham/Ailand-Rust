@@ -16,5 +16,5 @@ pub use raw_input::{
     raw_input_is_consumer_home, register_device_notifications, register_gamepad_raw_input,
     unregister_device_notifications, unregister_gamepad_raw_input,
 };
-pub use smooth_bridge::{read_guard_state, SmoothBridgeService};
-pub use startup::{is_startup_enabled, set_startup_enabled};
+pub use smooth_bridge::{is_guard_payload_fresh, is_guard_pid_alive, read_guard_state, SmoothBridgeService};
+pub use startup::{is_startup_enabled, set_startup_enabled, sync_startup_exe_path};

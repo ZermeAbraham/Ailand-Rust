@@ -94,17 +94,16 @@ pub(super) fn find_complete_tag_line_end(buf: &[u8], tag: &str) -> Option<usize>
     None
 }
 
-pub(super) fn read_until_tag(
+pub(super) fn read_until_tag_bytes(
     stream: &mut SchannelStream,
     tag: &str,
     buf: &mut Vec<u8>,
     max_wait_s: u64,
-) -> Result<String, String> {
+) -> Result<Vec<u8>, String> {
     let deadline = Instant::now() + Duration::from_secs(max_wait_s);
     loop {
         if let Some(end) = find_complete_tag_line_end(buf, tag) {
-            let raw: Vec<u8> = buf.drain(..end).collect();
-            return Ok(String::from_utf8_lossy(&raw).into_owned());
+            return Ok(buf.drain(..end).collect());
         }
         if Instant::now() >= deadline {
             return Err("Tiempo de espera agotado del servidor IMAP".into());
@@ -114,6 +113,16 @@ pub(super) fn read_until_tag(
         }
         let _ = stream.read_some(buf)?;
     }
+}
+
+pub(super) fn read_until_tag(
+    stream: &mut SchannelStream,
+    tag: &str,
+    buf: &mut Vec<u8>,
+    max_wait_s: u64,
+) -> Result<String, String> {
+    let raw = read_until_tag_bytes(stream, tag, buf, max_wait_s)?;
+    Ok(String::from_utf8_lossy(&raw).into_owned())
 }
 
 pub(super) fn line_has_fetch(line: &str) -> bool {
@@ -217,11 +226,27 @@ pub(super) fn send_login_and_examine(
     let uidvalidity = parse_bracket_u32(&ex_resp, "UIDVALIDITY").unwrap_or(0);
     let mut uidnext = parse_bracket_u32(&ex_resp, "UIDNEXT").unwrap_or(0);
     if uidnext == 0 {
-        stream.write_all(b"A3 UID SEARCH ALL\r\n")?;
+        // Use UID FETCH * (UID) instead of UID SEARCH ALL to avoid >40k UIDs on large inboxes.
+        stream.write_all(b"A3 UID FETCH * (UID)\r\n")?;
         let sr = read_until_tag(stream, "A3", buf, 10)?;
-        uidnext = parse_search_uids(&sr, 0).last().copied().unwrap_or(0).saturating_add(1);
+        uidnext = parse_fetch_highest_uid(&sr).unwrap_or(0).saturating_add(1);
     }
     Ok(MailboxState { exists, uidvalidity, uidnext })
+}
+
+pub(super) fn parse_fetch_highest_uid(resp: &str) -> Option<u32> {
+    let upper = resp.to_ascii_uppercase();
+    let mut best: Option<u32> = None;
+    let mut rest = upper.as_str();
+    while let Some(pos) = rest.find("UID ") {
+        let after = &rest[pos + 4..];
+        let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if let Ok(uid) = digits.parse::<u32>() {
+            best = Some(best.map_or(uid, |b| b.max(uid)));
+        }
+        rest = after;
+    }
+    best
 }
 
 pub(super) fn search_new_uids(
@@ -250,7 +275,7 @@ pub(super) fn fetch_uid_combined(
         "{ft} UID FETCH {uid} (INTERNALDATE BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE CONTENT-TYPE CONTENT-TRANSFER-ENCODING MIME-VERSION)] BODY.PEEK[TEXT]<0.{FETCH_BODY_LIMIT_BYTES}>)\r\n"
     );
     stream.write_all(fcmd.as_bytes())?;
-    let resp = read_until_tag(stream, &ft, buf, 10)?;
+    let resp = read_until_tag_bytes(stream, &ft, buf, 10)?;
     let hdrs = parse_fetch_headers(&resp);
     if let Some(max_age) = max_age_sec {
         match hdrs.internal_ts {

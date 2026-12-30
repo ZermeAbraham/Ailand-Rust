@@ -1,11 +1,11 @@
 //! High-level Discord RPC commands (`AUTHORIZE`, `AUTHENTICATE`, voice, guilds, channels).
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
 
 use ailand_core::{json_escape, parse_json, DiscordParticipant, DiscordVoiceChannel};
 
-use super::ipc::{DiscordIpcClient, IpcError, IPC_OP_FRAME};
+use super::ipc::{DiscordIpcClient, IpcError};
+use super::oauth::zeroize_string;
 
 impl DiscordIpcClient {
     pub fn authorize(&mut self, client_id: &str) -> Result<String, IpcError> {
@@ -25,13 +25,13 @@ impl DiscordIpcClient {
     }
 
     pub fn authenticate(&mut self, access_token: &str) -> Result<(), IpcError> {
-        let args = format!(r#"{{"access_token":"{}"}}"#, json_escape(access_token.trim()));
-        let _ = self.send_cmd("AUTHENTICATE", &args, 6_000)?;
-        Ok(())
+        let mut args = format!(r#"{{"access_token":"{}"}}"#, json_escape(access_token.trim()));
+        let res = self.send_cmd("AUTHENTICATE", &args, 6_000);
+        zeroize_string(&mut args);
+        res.map(|_| ())
     }
 
     pub fn subscribe(&mut self, evt: &str, args_json: &str) -> Result<(), IpcError> {
-        self.cancel_armed_read();
         let nonce = self.next_nonce();
         let req = format!(
             r#"{{"cmd":"SUBSCRIBE","evt":"{}","args":{},"nonce":"{}"}}"#,
@@ -39,24 +39,18 @@ impl DiscordIpcClient {
             args_json,
             nonce
         );
-        self.write_frame(IPC_OP_FRAME, &req, 1_500)?;
-        let deadline = Instant::now() + Duration::from_millis(1_500);
-        for _ in 0..24 {
-            let rem = deadline.saturating_duration_since(Instant::now());
-            if rem.is_zero() {
-                return Err(IpcError::Timeout);
-            }
-            let (_op, resp) = self.read_frame(rem.as_millis().clamp(50, 1_500) as u32)?;
-            if let Some(val) = parse_json(&resp) {
-                let r_nonce = val.get("nonce").and_then(|x| x.as_str()).unwrap_or("");
-                if r_nonce == nonce {
-                    return Ok(());
-                }
-                continue;
-            }
-            return Ok(());
-        }
-        Err(IpcError::Timeout)
+        self.send_raw_and_wait(&req, &nonce, 1_500).map(|_| ())
+    }
+
+    pub fn unsubscribe(&mut self, evt: &str, args_json: &str) -> Result<(), IpcError> {
+        let nonce = self.next_nonce();
+        let req = format!(
+            r#"{{"cmd":"UNSUBSCRIBE","evt":"{}","args":{},"nonce":"{}"}}"#,
+            json_escape(evt),
+            args_json,
+            nonce
+        );
+        self.send_raw_and_wait(&req, &nonce, 1_500).map(|_| ())
     }
 
     pub fn get_voice_settings(&mut self) -> Result<(bool, bool), IpcError> {
@@ -128,7 +122,7 @@ impl DiscordIpcClient {
         preferred_guild_id: Option<&str>,
         abort: &AtomicBool,
     ) -> Result<Vec<DiscordVoiceChannel>, IpcError> {
-        if abort.load(Ordering::Relaxed) {
+        if self.is_stopped() || abort.load(Ordering::Relaxed) {
             return Ok(Vec::new());
         }
         let g_raw = self.send_cmd("GET_GUILDS", "{}", 2_500)?;
@@ -161,15 +155,17 @@ impl DiscordIpcClient {
             }
         }
         for (gid, gname) in ordered.into_iter().take(24) {
-            if out.len() >= max_total || abort.load(Ordering::Relaxed) {
+            if out.len() >= max_total || self.is_stopped() || abort.load(Ordering::Relaxed) {
                 break;
             }
-            let Ok(c_raw) = self.send_cmd(
+            let c_raw = match self.send_cmd(
                 "GET_CHANNELS",
                 &format!(r#"{{"guild_id":"{}"}}"#, json_escape(&gid)),
                 2_000,
-            ) else {
-                continue;
+            ) {
+                Ok(raw) => raw,
+                Err(IpcError::Cancelled | IpcError::Closed) => break,
+                Err(_) => continue,
             };
             let Some(c_val) = parse_json(&c_raw) else {
                 continue;

@@ -20,6 +20,20 @@ const OTP_DEDUP_TTL: Duration = Duration::from_secs(60);
 const OTP_DEDUP_CAP: usize = 64;
 pub(super) const SECRET_IMAP_PASS: &str = "otp_imap_password";
 
+fn imap_cursor_key(host: &str, email: &str) -> String {
+    let digest = sha256_hex(format!("{}:{}", host.trim().to_ascii_lowercase(), email.trim().to_ascii_lowercase()).as_bytes());
+    format!("imap_cursor_{}", &digest[..16])
+}
+
+fn parse_imap_cursor(raw: &str) -> (Option<u64>, Option<u64>) {
+    let Some((uv_s, lu_s)) = raw.split_once(':') else {
+        return (None, None);
+    };
+    let uv = uv_s.parse::<u64>().ok().filter(|&v| v > 0);
+    let lu = lu_s.parse::<u64>().ok().filter(|&v| v > 0);
+    (uv, lu)
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct ActiveOtp {
     pub(super) code: String,
@@ -82,17 +96,33 @@ impl AppState {
         let email = s.imap_email.trim().to_string();
         let provider = s.imap_provider.clone();
         let port = s.imap_port;
-        let password = self
-            .ensure_storage()
-            .and_then(|db| db.get_secret(SECRET_IMAP_PASS))
-            .unwrap_or_default();
+        let (password, initial_uidvalidity, initial_last_uid) = match self.ensure_storage() {
+            Some(db) => {
+                let pw = db.get_secret(SECRET_IMAP_PASS).unwrap_or_default();
+                let key = imap_cursor_key(&host, &email);
+                let (uv, lu) = db
+                    .get_setting(&key)
+                    .map(|raw| parse_imap_cursor(&raw))
+                    .unwrap_or((None, None));
+                (pw, uv, lu)
+            }
+            None => (String::new(), None, None),
+        };
         if host.is_empty() || password.is_empty() {
             self.imap_watcher = None;
             self.otp_diag.imap_status = "Falta contraseña de app".into();
             return;
         }
         self.imap_watcher = None;
-        let cfg = ImapConfig { provider, host, port, email, password };
+        let cfg = ImapConfig {
+            provider,
+            host,
+            port,
+            email,
+            password,
+            initial_uidvalidity,
+            initial_last_uid,
+        };
         self.otp_diag.imap_status = "Conectando…".into();
         self.imap_watcher = Some(ImapOtpWatcher::start(cfg, self.hwnd.0 as isize, WM_APP_IMAP));
     }
@@ -265,6 +295,12 @@ impl AppState {
                 ImapEvent::EmailArrived { source, subject, body } => {
                     let display_src = source.strip_prefix("imap_email:").unwrap_or("Correo IMAP");
                     let _ = self.process_otp_candidate("imap", "imap_email", display_src, &subject, &body);
+                }
+                ImapEvent::CursorUpdated { uidvalidity, last_uid } => {
+                    let key = imap_cursor_key(&self.model.settings.imap_host, &self.model.settings.imap_email);
+                    if let Some(db) = self.ensure_storage() {
+                        db.set_setting(&key, &format!("{uidvalidity}:{last_uid}"));
+                    }
                 }
             }
         }

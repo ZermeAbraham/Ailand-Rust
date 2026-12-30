@@ -1,17 +1,44 @@
 //! Floating Drag & Drop Shelf manager (files, folders, images, and text snippets).
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use ailand_core::{ShelfItem, ShelfKind};
 use windows::core::{w, HSTRING, PCWSTR};
-use windows::Win32::UI::Shell::ShellExecuteW;
-use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_APARTMENTTHREADED};
+use windows::Win32::UI::Shell::{ILCreateFromPathW, SHOpenFolderAndSelectItems, ShellExecuteW};
+use windows::Win32::UI::WindowsAndMessaging::{
+    MessageBoxW, IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_YESNO, SW_SHOWNORMAL,
+};
 
 use crate::clipboard::dib_to_png_bytes;
 
 static SHELF_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn sanitize_filename_token(raw: &str, fallback: &str) -> String {
+    let clean: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        .take(40)
+        .collect();
+    if clean.is_empty() {
+        fallback.to_string()
+    } else {
+        clean
+    }
+}
+
+fn is_executable_or_script(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "exe" | "bat" | "cmd" | "ps1" | "vbs" | "js" | "jse" | "wsf" | "msi" | "scr"
+                    | "com" | "pif" | "lnk" | "hta"
+            )
+        })
+}
 
 fn default_shelf_dir() -> PathBuf {
     let base = std::env::var_os("LOCALAPPDATA")
@@ -183,7 +210,8 @@ impl ShelfService {
             return None;
         }
         let seq = SHELF_SEQ.fetch_add(1, Ordering::Relaxed);
-        let name = format!("{prefix}_{seq}.png");
+        let safe_prefix = sanitize_filename_token(prefix, "Imagen");
+        let name = format!("{safe_prefix}_{seq}.png");
         let out = self.shelf_dir.join(&name);
         std::fs::write(&out, png_bytes).ok()?;
         let item = ShelfItem {
@@ -216,7 +244,7 @@ impl ShelfService {
         if !self.ensure_dir() {
             return None;
         }
-        let clean_stamp = stamp.replace(':', "").replace(' ', "_");
+        let clean_stamp = sanitize_filename_token(&stamp.replace(' ', "_"), "archivo");
         let base = self.shelf_dir.join(format!("Estante_{clean_stamp}.zip"));
         if !base.exists() {
             return Some(base);
@@ -253,8 +281,29 @@ impl ShelfService {
     }
 
     pub fn open_item(path: &str) {
-        if path.is_empty() || !Path::new(path).exists() {
+        let target = Path::new(path);
+        if path.is_empty() || !target.exists() {
             return;
+        }
+        if is_executable_or_script(target) {
+            let fname = target
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.to_string());
+            let prompt = HSTRING::from(format!(
+                "¿Seguro que quieres ejecutar este archivo?\n\n{fname}"
+            ));
+            let res = unsafe {
+                MessageBoxW(
+                    None,
+                    PCWSTR(prompt.as_ptr()),
+                    w!("Ailand — Confirmar ejecución"),
+                    MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+                )
+            };
+            if res != IDYES {
+                return;
+            }
         }
         let path_w = HSTRING::from(path);
         unsafe {
@@ -273,9 +322,18 @@ impl ShelfService {
         if path.is_empty() || !Path::new(path).exists() {
             return;
         }
-        let _ = Command::new("explorer.exe")
-            .arg(format!("/select,{path}"))
-            .spawn();
+        let path_w = HSTRING::from(path);
+        unsafe {
+            let com_ok = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+            let pidl = ILCreateFromPathW(PCWSTR(path_w.as_ptr()));
+            if !pidl.is_null() {
+                let _ = SHOpenFolderAndSelectItems(pidl, None, 0);
+                CoTaskMemFree(Some(pidl.cast()));
+            }
+            if com_ok {
+                CoUninitialize();
+            }
+        }
     }
 }
 
@@ -312,5 +370,14 @@ mod tests {
         assert!(!Path::new(&note.path).exists(), "managed note must be removed");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sanitizes_tokens_and_detects_executables() {
+        assert_eq!(sanitize_filename_token("../evil\\name:1", "fb"), "evilname1");
+        assert_eq!(sanitize_filename_token("///", "fb"), "fb");
+        assert!(is_executable_or_script(Path::new("tool.exe")));
+        assert!(is_executable_or_script(Path::new("run.PS1")));
+        assert!(!is_executable_or_script(Path::new("photo.png")));
     }
 }

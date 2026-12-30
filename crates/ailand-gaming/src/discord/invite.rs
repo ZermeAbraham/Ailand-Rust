@@ -38,45 +38,95 @@ pub struct ResolvedDiscordInvite {
     pub voice_channel_name: Option<String>,
 }
 
-/// Extracts an invite code from `discord.gg/CODE`, `discord.com/invite/CODE`,
-/// `discordapp.com/invite/CODE`, or a bare valid code.
+/// Extracts an invite code from strict `discord.gg/CODE`, `discord.com/invite/CODE`,
+/// `discordapp.com/invite/CODE` URLs (no spoofed hosts or userinfo) or a bare valid code.
 pub fn extract_discord_invite_code(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b <= 0x20 || b == 0x7F) {
         return None;
     }
-    let low = trimmed.to_ascii_lowercase();
-    let code_part = if let Some(idx) = low.find("discord.gg/") {
-        &trimmed[idx + "discord.gg/".len()..]
-    } else if let Some(idx) = low.find("discord.com/invite/") {
-        &trimmed[idx + "discord.com/invite/".len()..]
-    } else if let Some(idx) = low.find("discordapp.com/invite/") {
-        &trimmed[idx + "discordapp.com/invite/".len()..]
-    } else if !trimmed.contains('/') && !trimmed.contains(':') {
+    let code_part = if trimmed.contains("://")
+        || trimmed.to_ascii_lowercase().starts_with("discord.gg/")
+        || trimmed.to_ascii_lowercase().starts_with("www.discord.gg/")
+        || trimmed.to_ascii_lowercase().starts_with("discord.com/")
+        || trimmed.to_ascii_lowercase().starts_with("www.discord.com/")
+        || trimmed.to_ascii_lowercase().starts_with("ptb.discord.com/")
+        || trimmed.to_ascii_lowercase().starts_with("canary.discord.com/")
+        || trimmed.to_ascii_lowercase().starts_with("discordapp.com/")
+        || trimmed.to_ascii_lowercase().starts_with("www.discordapp.com/")
+    {
+        let without_scheme = if let Some(rest) = trimmed.strip_prefix("https://") {
+            rest
+        } else if let Some(rest) = trimmed.strip_prefix("http://") {
+            rest
+        } else if trimmed.contains("://") {
+            return None;
+        } else {
+            trimmed
+        };
+        let (host_raw, path_raw) = without_scheme.split_once('/')?;
+        if host_raw.contains('@') || host_raw.contains('\\') {
+            return None;
+        }
+        let host = host_raw.to_ascii_lowercase();
+        let path = path_raw.split(['?', '#']).next().unwrap_or("");
+        let rest_path = if matches!(host.as_str(), "discord.gg" | "www.discord.gg") {
+            path
+        } else if matches!(
+            host.as_str(),
+            "discord.com"
+                | "www.discord.com"
+                | "ptb.discord.com"
+                | "canary.discord.com"
+                | "discordapp.com"
+                | "www.discordapp.com"
+        ) {
+            path.strip_prefix("invite/")?
+        } else {
+            return None;
+        };
+        let seg = rest_path.trim_end_matches('/');
+        if seg.contains('/') {
+            return None;
+        }
+        seg
+    } else if !trimmed.contains(['/', ':', '?', '#', ' ', '@', '\\']) {
         trimmed
     } else {
         return None;
     };
-    let clean = code_part
-        .split(['/', '?', '#'])
-        .next()
-        .unwrap_or("")
-        .trim();
-    if clean.is_empty() || clean.len() > 64 {
+
+    let clean = code_part.trim();
+    if !(2..=64).contains(&clean.len()) {
         return None;
     }
-    if clean
+    let valid_chars = clean
         .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-    {
-        Some(clean.to_string())
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
+    let has_alnum = clean.bytes().any(|b| b.is_ascii_alphanumeric());
+    (valid_chars && has_alnum).then(|| clean.to_string())
+}
+
+fn is_valid_snowflake(s: &str) -> bool {
+    (15..=22).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn sanitize_label(raw: &str, fallback: &str) -> String {
+    let clean: String = raw
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(128)
+        .collect();
+    let trimmed = clean.trim();
+    if trimmed.is_empty() {
+        fallback.to_string()
     } else {
-        None
+        trimmed.to_string()
     }
 }
 
 /// Parses the JSON payload from `GET /api/v10/invites/{code}`.
-/// Only populates `voice_channel_id` when `channel.type` is Voice (`2`) or Stage (`13`).
+/// Validates numeric snowflakes and only populates `voice_channel_id` for Voice (`2`) / Stage (`13`).
 pub fn parse_invite_json(body: &str) -> Option<ResolvedDiscordInvite> {
     let val = parse_json(body)?;
     let guild = val.get("guild")?;
@@ -86,15 +136,13 @@ pub fn parse_invite_json(body: &str) -> Option<ResolvedDiscordInvite> {
         .unwrap_or("")
         .trim()
         .to_string();
-    if guild_id.is_empty() {
+    if !is_valid_snowflake(&guild_id) {
         return None;
     }
-    let guild_name = guild
-        .get("name")
-        .and_then(|v| v.as_str())
-        .unwrap_or("Servidor")
-        .trim()
-        .to_string();
+    let guild_name = sanitize_label(
+        guild.get("name").and_then(|v| v.as_str()).unwrap_or("Servidor"),
+        "Servidor",
+    );
 
     let (voice_channel_id, voice_channel_name) = match val.get("channel") {
         Some(ch) => {
@@ -106,16 +154,14 @@ pub fn parse_invite_json(body: &str) -> Option<ResolvedDiscordInvite> {
                     .unwrap_or("")
                     .trim()
                     .to_string();
-                let cname = ch
-                    .get("name")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("Voz")
-                    .trim()
-                    .to_string();
-                if cid.is_empty() {
-                    (None, None)
-                } else {
+                let cname = sanitize_label(
+                    ch.get("name").and_then(|v| v.as_str()).unwrap_or("Voz"),
+                    "Voz",
+                );
+                if is_valid_snowflake(&cid) {
                     (Some(cid), Some(cname))
+                } else {
+                    (None, None)
                 }
             } else {
                 (None, None)
@@ -183,14 +229,18 @@ pub fn resolve_discord_invite(url_or_code: &str) -> Option<ResolvedDiscordInvite
 
         let mut status_code = 0u32;
         let mut status_sz = 4u32;
-        let _ = WinHttpQueryHeaders(
+        if WinHttpQueryHeaders(
             req.0,
             WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
             PCWSTR::null(),
             Some((&mut status_code as *mut u32).cast()),
             &mut status_sz,
             ptr::null_mut(),
-        );
+        )
+        .is_err()
+        {
+            return None;
+        }
         if !(200..300).contains(&status_code) {
             return None;
         }
@@ -198,18 +248,19 @@ pub fn resolve_discord_invite(url_or_code: &str) -> Option<ResolvedDiscordInvite
         let mut out = Vec::new();
         let mut buf = [0u8; 4096];
         loop {
-            if out.len() >= MAX_INVITE_BYTES {
-                break;
-            }
             let mut read = 0u32;
-            if WinHttpReadData(req.0, buf.as_mut_ptr().cast(), buf.len() as u32, &mut read)
-                .is_err()
-                || read == 0
+            if WinHttpReadData(req.0, buf.as_mut_ptr().cast(), buf.len() as u32, &mut read).is_err()
             {
+                return None;
+            }
+            if read == 0 {
                 break;
             }
-            let take = (read as usize).min(MAX_INVITE_BYTES - out.len());
-            out.extend_from_slice(&buf[..take]);
+            let next_len = out.len().checked_add(read as usize)?;
+            if next_len > MAX_INVITE_BYTES {
+                return None;
+            }
+            out.extend_from_slice(&buf[..read as usize]);
         }
 
         let text = std::str::from_utf8(&out).ok()?;
@@ -237,6 +288,13 @@ mod tests {
         );
         assert_eq!(extract_discord_invite_code("XmfCky5ch"), Some("XmfCky5ch".into()));
         assert_eq!(extract_discord_invite_code("https://example.com/invite/nope"), None);
+        assert_eq!(extract_discord_invite_code("https://evil.com/discord.gg/abc"), None);
+        assert_eq!(extract_discord_invite_code("https://notdiscord.gg/abc"), None);
+        assert_eq!(extract_discord_invite_code("https://discord.gg@evil.com/abc"), None);
+        assert_eq!(extract_discord_invite_code("javascript:discord.gg/abc"), None);
+        assert_eq!(extract_discord_invite_code("abc?evil=1"), None);
+        assert_eq!(extract_discord_invite_code("a"), None);
+        assert_eq!(extract_discord_invite_code("---"), None);
         assert_eq!(extract_discord_invite_code("https://discord.gg/bad code!"), None);
     }
 
@@ -253,13 +311,16 @@ mod tests {
         assert_eq!(r_text.voice_channel_name, None);
 
         let voice_inv = r#"{
-            "guild": {"id": "111", "name": "Squad"},
-            "channel": {"id": "222", "name": "CS2", "type": 2}
+            "guild": {"id": "111222333444555666", "name": "Squad\u0007"},
+            "channel": {"id": "222333444555666777", "name": "CS2", "type": 2}
         }"#;
         let r_voice = parse_invite_json(voice_inv).expect("voice invite");
-        assert_eq!(r_voice.guild_id, "111");
+        assert_eq!(r_voice.guild_id, "111222333444555666");
         assert_eq!(r_voice.guild_name, "Squad");
-        assert_eq!(r_voice.voice_channel_id.as_deref(), Some("222"));
+        assert_eq!(r_voice.voice_channel_id.as_deref(), Some("222333444555666777"));
         assert_eq!(r_voice.voice_channel_name.as_deref(), Some("CS2"));
+
+        let bad_sf = r#"{"guild":{"id":"111","name":"TooShort"}}"#;
+        assert!(parse_invite_json(bad_sf).is_none());
     }
 }

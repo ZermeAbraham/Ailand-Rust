@@ -21,8 +21,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, GetWindowLongPtrW, IsWindow, LoadCursorW, PostMessageW,
     RegisterClassExW, SetForegroundWindow, SetWindowLongPtrW, ShowWindow, CS_HREDRAW, CS_VREDRAW,
-    GWLP_USERDATA, HMENU, IDC_ARROW, SW_SHOW, WNDCLASSEXW, WS_EX_NOREDIRECTIONBITMAP,
-    WS_EX_TOOLWINDOW, WS_POPUP,
+    GWLP_USERDATA, HMENU, IDC_ARROW, SW_SHOW, WNDCLASSEXW, WS_EX_APPWINDOW,
+    WS_EX_NOREDIRECTIONBITMAP, WS_MINIMIZEBOX, WS_POPUP,
 };
 
 use crate::telemetry::sample_memory;
@@ -79,6 +79,7 @@ pub(super) struct SettingsWinState {
     pub(super) hotkey_statuses: Vec<(HotkeyAction, bool, String)>,
     pub(super) status_message: String,
     pub(super) hover_id: Option<SettingsAction>,
+    pub(super) tracking_leave: bool,
 }
 
 impl SettingsWinState {
@@ -230,10 +231,10 @@ impl SettingsWindow {
 
         let hwnd = unsafe {
             CreateWindowExW(
-                WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP,
+                WS_EX_APPWINDOW | WS_EX_NOREDIRECTIONBITMAP,
                 class_name,
                 w!("Ailand — Configuración"),
-                WS_POPUP,
+                WS_POPUP | WS_MINIMIZEBOX,
                 x,
                 y,
                 pw,
@@ -294,6 +295,7 @@ impl SettingsWindow {
             hotkey_statuses: init.hotkey_statuses,
             status_message: String::new(),
             hover_id: None,
+            tracking_leave: false,
         };
         st.redraw();
         let raw: *mut RefCell<SettingsWinState> = Box::into_raw(Box::new(RefCell::new(st)));

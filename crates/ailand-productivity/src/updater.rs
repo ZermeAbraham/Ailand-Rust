@@ -2,12 +2,12 @@
 //! repo-pinned URL/redirect validation + mandatory SHA-256 + Base64-safe PowerShell self-replace).
 
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
-use ailand_core::{base64, ed25519_verify, parse_hex_bytes, parse_json, sha256_hex};
+use ailand_core::{base64, ed25519_verify, parse_hex_bytes, parse_json, Sha256Hasher};
 
-use crate::http::winhttp_get_bytes_validated;
+use crate::http::{winhttp_get_bytes_validated, winhttp_get_streaming_validated};
 pub use crate::updater_stage::stage_self_replace_update;
 
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -324,22 +324,44 @@ pub fn download_and_verify_update_with_pubkey(
     }
     let expected = match_expected_sha256(&raw_sha, fname)?;
 
-    let bytes = winhttp_get_bytes_validated(
-        &info.download_url,
-        None,
-        8_000,
-        MAX_UPDATE_BYTES,
-        is_allowed_redirect_url,
-    )?;
-    let actual_hex = sha256_hex(&bytes);
-    if actual_hex != expected {
-        return Err("Verificación SHA-256 fallida (archivo alterado o corrupto)".into());
-    }
-
     fs::create_dir_all(dest_dir).map_err(|e| e.to_string())?;
     let out_path = dest_dir.join(fname);
-    let mut f = File::create(&out_path).map_err(|e| e.to_string())?;
-    f.write_all(&bytes).map_err(|e| e.to_string())?;
+    let tmp_path = dest_dir.join(format!("{fname}.part"));
+    let _ = fs::remove_file(&tmp_path);
+
+    let mut hasher = Sha256Hasher::new();
+    let dl_res = (|| -> Result<(), String> {
+        let f = File::create(&tmp_path).map_err(|e| e.to_string())?;
+        let mut writer = BufWriter::with_capacity(32 * 1024, f);
+        winhttp_get_streaming_validated(
+            &info.download_url,
+            None,
+            15_000,
+            MAX_UPDATE_BYTES,
+            is_allowed_redirect_url,
+            |chunk| {
+                hasher.update(chunk);
+                writer.write_all(chunk).map_err(|e| e.to_string())
+            },
+        )?;
+        writer.flush().map_err(|e| e.to_string())?;
+        Ok(())
+    })();
+    if let Err(err) = dl_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    let actual_hex = hasher.finalize_hex();
+    if actual_hex != expected {
+        let _ = fs::remove_file(&tmp_path);
+        return Err("Verificación SHA-256 fallida (archivo alterado o corrupto)".into());
+    }
+    let _ = fs::remove_file(&out_path);
+    fs::rename(&tmp_path, &out_path).map_err(|e| {
+        let _ = fs::remove_file(&tmp_path);
+        e.to_string()
+    })?;
     Ok(out_path)
 }
 

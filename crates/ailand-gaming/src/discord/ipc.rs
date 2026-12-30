@@ -31,6 +31,7 @@ pub enum IpcError {
     NotRunning,
     AuthRequired(i64),
     TransientStartup(i64),
+    Cancelled,
     Closed,
     Timeout,
     Protocol(String),
@@ -42,6 +43,7 @@ impl IpcError {
             IpcError::NotRunning => "Discord de escritorio no está abierto".into(),
             IpcError::AuthRequired(c) => format!("Autorización requerida ({c})"),
             IpcError::TransientStartup(c) => format!("Discord iniciando ({c})"),
+            IpcError::Cancelled => "Operación Discord cancelada".into(),
             IpcError::Closed => "Discord cerró la tubería IPC".into(),
             IpcError::Timeout => "Discord IPC no respondió a tiempo".into(),
             IpcError::Protocol(s) => s.clone(),
@@ -49,10 +51,31 @@ impl IpcError {
     }
 }
 
+pub(super) fn parse_ipc_error(val: &ailand_core::JsonValue) -> IpcError {
+    let code = val
+        .get("data")
+        .and_then(|d| d.get("code"))
+        .and_then(|c| c.as_i64())
+        .unwrap_or(0);
+    let msg = val
+        .get("data")
+        .and_then(|d| d.get("message"))
+        .and_then(|m| m.as_str())
+        .unwrap_or("Error IPC");
+    if matches!(code, 4003 | 4006 | 4009 | 5000) {
+        return IpcError::AuthRequired(code);
+    }
+    if matches!(code, 1000 | 4005 | 5001 | 5002) {
+        return IpcError::TransientStartup(code);
+    }
+    IpcError::Protocol(format!("{msg} ({code})"))
+}
+
 pub struct DiscordIpcClient {
     pipe: HANDLE,
     read_ev: HANDLE,
     write_ev: HANDLE,
+    stop_ev: Option<HANDLE>,
     read_ov: Box<OVERLAPPED>,
     read_hdr: [u8; 8],
     hdr_pending: bool,
@@ -63,6 +86,13 @@ pub struct DiscordIpcClient {
 
 impl DiscordIpcClient {
     pub fn connect(client_id: &str) -> Result<Self, IpcError> {
+        Self::connect_with_stop(client_id, None)
+    }
+
+    pub fn connect_with_stop(client_id: &str, stop_ev: Option<HANDLE>) -> Result<Self, IpcError> {
+        if stop_ev.is_some_and(|ev| unsafe { WaitForSingleObject(ev, 0) } == WAIT_OBJECT_0) {
+            return Err(IpcError::Cancelled);
+        }
         let mut pipe = INVALID_HANDLE_VALUE;
         for idx in 0..10 {
             let name = HSTRING::from(format!(r"\\.\pipe\discord-ipc-{idx}"));
@@ -103,6 +133,7 @@ impl DiscordIpcClient {
             pipe,
             read_ev,
             write_ev,
+            stop_ev,
             read_ov: Box::new(OVERLAPPED {
                 hEvent: read_ev,
                 ..Default::default()
@@ -115,8 +146,40 @@ impl DiscordIpcClient {
         };
         let hs = format!(r#"{{"v":1,"client_id":"{}"}}"#, json_escape(client_id.trim()));
         client.write_frame(IPC_OP_HANDSHAKE, &hs, 2_500)?;
-        let (_op, _ready) = client.read_frame(5_000)?;
+        let (_op, ready) = client.read_frame(5_000)?;
+        let val = parse_json(&ready)
+            .ok_or_else(|| IpcError::Protocol("Handshake Discord IPC inválido".into()))?;
+        if val.get("evt").and_then(|x| x.as_str()) == Some("ERROR") {
+            return Err(parse_ipc_error(&val));
+        }
         Ok(client)
+    }
+
+    pub(super) fn is_stopped(&self) -> bool {
+        self.stop_ev
+            .is_some_and(|ev| unsafe { WaitForSingleObject(ev, 0) } == WAIT_OBJECT_0)
+    }
+
+    fn wait_io_or_stop(&self, io_ev: HANDLE, timeout_ms: u32) -> Result<(), IpcError> {
+        let woke = match self.stop_ev {
+            Some(sev) => unsafe { WaitForMultipleObjects(&[sev, io_ev], false, timeout_ms) }.0,
+            None => {
+                if unsafe { WaitForSingleObject(io_ev, timeout_ms) } == WAIT_OBJECT_0 {
+                    WAIT_OBJECT_0.0 + 1
+                } else {
+                    u32::MAX
+                }
+            }
+        };
+        if self.stop_ev.is_some() && woke == WAIT_OBJECT_0.0 {
+            Err(IpcError::Cancelled)
+        } else if (self.stop_ev.is_some() && woke == WAIT_OBJECT_0.0 + 1)
+            || (self.stop_ev.is_none() && woke == WAIT_OBJECT_0.0 + 1)
+        {
+            Ok(())
+        } else {
+            Err(IpcError::Timeout)
+        }
     }
 
     pub fn arm_header_read(&mut self) -> Result<bool, IpcError> {
@@ -243,6 +306,9 @@ impl DiscordIpcClient {
         json: &str,
         timeout_ms: u32,
     ) -> Result<(), IpcError> {
+        if self.is_stopped() {
+            return Err(IpcError::Cancelled);
+        }
         let payload = json.as_bytes();
         let mut frame = Vec::with_capacity(8 + payload.len());
         frame.extend_from_slice(&op.to_le_bytes());
@@ -255,29 +321,37 @@ impl DiscordIpcClient {
         });
         let mut written = 0u32;
         let res = unsafe { WriteFile(self.pipe, Some(&frame), Some(&mut written), Some(&mut *ov)) };
-        if res.is_err() {
+        let io_res = if res.is_err() {
             if unsafe { GetLastError() } != ERROR_IO_PENDING {
-                return Err(IpcError::Closed);
-            }
-            if unsafe { WaitForSingleObject(self.write_ev, timeout_ms) } != WAIT_OBJECT_0 {
+                Err(IpcError::Closed)
+            } else if let Err(err) = self.wait_io_or_stop(self.write_ev, timeout_ms) {
                 unsafe {
                     let _ = CancelIoEx(self.pipe, Some(&*ov));
                     let mut n = 0u32;
                     let _ = GetOverlappedResult(self.pipe, &*ov, &mut n, true);
                 }
-                return Err(IpcError::Timeout);
+                Err(err)
+            } else if unsafe { GetOverlappedResult(self.pipe, &*ov, &mut written, false) }.is_err() {
+                Err(IpcError::Closed)
+            } else {
+                Ok(())
             }
-            if unsafe { GetOverlappedResult(self.pipe, &*ov, &mut written, false) }.is_err() {
-                return Err(IpcError::Closed);
-            }
-        }
-        if written as usize != frame.len() {
+        } else {
+            Ok(())
+        };
+        let frame_len = frame.len();
+        super::oauth::zeroize_bytes(&mut frame);
+        io_res?;
+        if written as usize != frame_len {
             return Err(IpcError::Protocol("Escritura incompleta en Discord IPC".into()));
         }
         Ok(())
     }
 
     fn read_chunk(&self, dst: &mut [u8], timeout_ms: u32) -> Result<usize, IpcError> {
+        if self.is_stopped() {
+            return Err(IpcError::Cancelled);
+        }
         unsafe { let _ = ResetEvent(self.read_ev); }
         let mut ov = Box::new(OVERLAPPED {
             hEvent: self.read_ev,
@@ -289,13 +363,13 @@ impl DiscordIpcClient {
             if unsafe { GetLastError() } != ERROR_IO_PENDING {
                 return Err(IpcError::Closed);
             }
-            if unsafe { WaitForSingleObject(self.read_ev, timeout_ms) } != WAIT_OBJECT_0 {
+            if let Err(err) = self.wait_io_or_stop(self.read_ev, timeout_ms) {
                 unsafe {
                     let _ = CancelIoEx(self.pipe, Some(&*ov));
                     let mut tmp = 0u32;
                     let _ = GetOverlappedResult(self.pipe, &*ov, &mut tmp, true);
                 }
-                return Err(IpcError::Timeout);
+                return Err(err);
             }
             if unsafe { GetOverlappedResult(self.pipe, &*ov, &mut n, false) }.is_err() {
                 return Err(IpcError::Closed);
@@ -343,60 +417,68 @@ impl DiscordIpcClient {
         format!("ailand-{}-{}", self.nonce_seq, Instant::now().elapsed().subsec_nanos())
     }
 
+    pub(super) fn push_buffered_frame(&mut self, frame: (u32, String)) {
+        if self.buffered_frames.len() >= 32 {
+            let _ = self.buffered_frames.pop_front();
+        }
+        self.buffered_frames.push_back(frame);
+    }
+
+    pub(super) fn send_raw_and_wait(
+        &mut self,
+        req: &str,
+        nonce: &str,
+        timeout_ms: u32,
+    ) -> Result<String, IpcError> {
+        self.cancel_armed_read();
+        self.write_frame(IPC_OP_FRAME, req, 2_500.min(timeout_ms.max(500)))?;
+        let deadline = Instant::now() + std::time::Duration::from_millis(timeout_ms as u64);
+        for _ in 0..40 {
+            if self.is_stopped() {
+                return Err(IpcError::Cancelled);
+            }
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Err(IpcError::Timeout);
+            }
+            let (op, resp) =
+                self.read_frame(rem.as_millis().clamp(50, timeout_ms as u128) as u32)?;
+            let Some(val) = parse_json(&resp) else {
+                return Err(IpcError::Protocol("Respuesta Discord IPC JSON inválida".into()));
+            };
+            let r_nonce = val.get("nonce").and_then(|x| x.as_str()).unwrap_or("");
+            let evt = val.get("evt").and_then(|x| x.as_str());
+            if r_nonce.is_empty() && evt.is_some() && evt != Some("ERROR") {
+                self.push_buffered_frame((op, resp));
+                continue;
+            }
+            if !r_nonce.is_empty() && r_nonce != nonce {
+                continue;
+            }
+            if evt == Some("ERROR") {
+                return Err(parse_ipc_error(&val));
+            }
+            return Ok(resp);
+        }
+        Err(IpcError::Timeout)
+    }
+
     pub fn send_cmd(
         &mut self,
         cmd: &str,
         args_json: &str,
         timeout_ms: u32,
     ) -> Result<String, IpcError> {
-        self.cancel_armed_read();
         let nonce = self.next_nonce();
-        let req = format!(
+        let mut req = format!(
             r#"{{"cmd":"{}","args":{},"nonce":"{}"}}"#,
             json_escape(cmd),
             args_json,
             nonce
         );
-        self.write_frame(IPC_OP_FRAME, &req, 2_500)?;
-        let deadline = Instant::now() + std::time::Duration::from_millis(timeout_ms as u64);
-        for _ in 0..40 {
-            let rem = deadline.saturating_duration_since(Instant::now());
-            if rem.is_zero() {
-                return Err(IpcError::Timeout);
-            }
-            let (_op, resp) = self.read_frame(rem.as_millis().clamp(50, timeout_ms as u128) as u32)?;
-            if let Some(val) = parse_json(&resp) {
-                let r_nonce = val.get("nonce").and_then(|x| x.as_str()).unwrap_or("");
-                let evt = val.get("evt").and_then(|x| x.as_str());
-                if !r_nonce.is_empty() && r_nonce != nonce {
-                    continue;
-                }
-                if r_nonce != nonce && evt.is_some() && evt != Some("ERROR") {
-                    continue;
-                }
-                if evt == Some("ERROR") {
-                    let code = val
-                        .get("data")
-                        .and_then(|d| d.get("code"))
-                        .and_then(|c| c.as_i64())
-                        .unwrap_or(0);
-                    let msg = val
-                        .get("data")
-                        .and_then(|d| d.get("message"))
-                        .and_then(|m| m.as_str())
-                        .unwrap_or("Error IPC");
-                    if matches!(code, 4003 | 4006 | 4009 | 5000) {
-                        return Err(IpcError::AuthRequired(code));
-                    }
-                    if matches!(code, 1000 | 4005 | 5001 | 5002) {
-                        return Err(IpcError::TransientStartup(code));
-                    }
-                    return Err(IpcError::Protocol(format!("{msg} ({code})")));
-                }
-            }
-            return Ok(resp);
-        }
-        Err(IpcError::Timeout)
+        let res = self.send_raw_and_wait(&req, &nonce, timeout_ms);
+        super::oauth::zeroize_string(&mut req);
+        res
     }
 
     /// Blocks via `WaitForMultipleObjects` at 0% CPU until stop, command, or pipe read event.
@@ -410,7 +492,9 @@ impl Drop for DiscordIpcClient {
     fn drop(&mut self) {
         self.cancel_armed_read();
         if self.pipe != INVALID_HANDLE_VALUE {
-            let _ = self.write_frame(IPC_OP_CLOSE, "{}", 250);
+            if !self.is_stopped() {
+                let _ = self.write_frame(IPC_OP_CLOSE, "{}", 150);
+            }
             unsafe {
                 let _ = CloseHandle(self.pipe);
                 let _ = CloseHandle(self.write_ev);

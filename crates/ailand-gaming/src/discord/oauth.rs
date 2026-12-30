@@ -1,8 +1,10 @@
 //! Discord Local RPC OAuth2 token exchange & refresh via Windows `winhttp.dll`.
-//! Zero redirects allowed, strict 64 KB response cap, HTTP 2xx check, RAII handles.
+//! Zero redirects allowed, strict 64 KB response cap, HTTP 2xx check, RAII handles, zeroized secrets.
 
 use std::ffi::c_void;
+use std::fmt;
 use std::ptr;
+use std::sync::atomic::{compiler_fence, Ordering};
 
 use ailand_core::parse_json;
 use windows::core::{HSTRING, PCWSTR};
@@ -18,6 +20,35 @@ const DISCORD_HOST: &str = "discord.com";
 const TOKEN_PATH: &str = "/api/oauth2/token";
 const MAX_TOKEN_BYTES: usize = 64 * 1024;
 
+pub(super) fn zeroize_bytes(bytes: &mut [u8]) {
+    for b in bytes {
+        unsafe { ptr::write_volatile(b, 0) };
+    }
+    compiler_fence(Ordering::SeqCst);
+}
+
+pub(super) fn zeroize_string(s: &mut String) {
+    // Safety: writing ASCII NUL bytes produces valid UTF-8.
+    unsafe {
+        zeroize_bytes(s.as_bytes_mut());
+    }
+    s.clear();
+}
+
+struct ZeroizeVec(Vec<u8>);
+impl Drop for ZeroizeVec {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.0);
+    }
+}
+
+struct ZeroizeBuf<const N: usize>([u8; N]);
+impl<const N: usize> Drop for ZeroizeBuf<N> {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.0);
+    }
+}
+
 struct WinHttpHandle(*mut c_void);
 
 impl Drop for WinHttpHandle {
@@ -31,10 +62,26 @@ impl Drop for WinHttpHandle {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct DiscordTokens {
     pub access_token: String,
     pub refresh_token: String,
+}
+
+impl fmt::Debug for DiscordTokens {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DiscordTokens")
+            .field("access_token", &"<redacted>")
+            .field("refresh_token", &"<redacted>")
+            .finish()
+    }
+}
+
+impl Drop for DiscordTokens {
+    fn drop(&mut self) {
+        zeroize_string(&mut self.access_token);
+        zeroize_string(&mut self.refresh_token);
+    }
 }
 
 fn form_encode(s: &str) -> String {
@@ -103,46 +150,45 @@ fn post_token_form(body: &str) -> Result<DiscordTokens, String> {
         )
         .is_ok()
             && WinHttpReceiveResponse(req.0, ptr::null_mut()).is_ok();
-
-        let mut status_code = 0u32;
-        let mut status_sz = 4u32;
-        if sent {
-            let _ = WinHttpQueryHeaders(
-                req.0,
-                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                PCWSTR::null(),
-                Some((&mut status_code as *mut u32).cast()),
-                &mut status_sz,
-                ptr::null_mut(),
-            );
-        }
-
-        let mut out = Vec::new();
-        if sent {
-            let mut buf = [0u8; 4096];
-            loop {
-                if out.len() >= MAX_TOKEN_BYTES {
-                    break;
-                }
-                let mut read = 0u32;
-                if WinHttpReadData(req.0, buf.as_mut_ptr().cast(), buf.len() as u32, &mut read)
-                    .is_err()
-                    || read == 0
-                {
-                    break;
-                }
-                let take = (read as usize).min(MAX_TOKEN_BYTES - out.len());
-                out.extend_from_slice(&buf[..take]);
-            }
-        }
-
         if !sent {
             return Err("Error de red o timeout OAuth2 Discord (HTTP 0)".into());
         }
+
+        let mut status_code = 0u32;
+        let mut status_sz = 4u32;
+        if WinHttpQueryHeaders(
+            req.0,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            PCWSTR::null(),
+            Some((&mut status_code as *mut u32).cast()),
+            &mut status_sz,
+            ptr::null_mut(),
+        )
+        .is_err()
+        {
+            return Err("No se pudo leer estado HTTP de OAuth2 Discord".into());
+        }
+
+        let mut out = ZeroizeVec(Vec::new());
+        let mut buf = ZeroizeBuf([0u8; 4096]);
+        loop {
+            if out.0.len() >= MAX_TOKEN_BYTES {
+                return Err("Respuesta OAuth2 Discord demasiado grande".into());
+            }
+            let mut read = 0u32;
+            WinHttpReadData(req.0, buf.0.as_mut_ptr().cast(), buf.0.len() as u32, &mut read)
+                .map_err(|_| "Error de lectura en respuesta OAuth2 Discord".to_string())?;
+            if read == 0 {
+                break;
+            }
+            let take = (read as usize).min(MAX_TOKEN_BYTES - out.0.len());
+            out.0.extend_from_slice(&buf.0[..take]);
+        }
+
         if !(200..300).contains(&status_code) {
             return Err(format!("OAuth2 Discord rechazado (HTTP {status_code})"));
         }
-        let text = std::str::from_utf8(&out).map_err(|_| "Respuesta OAuth2 inválida")?;
+        let text = std::str::from_utf8(&out.0).map_err(|_| "Respuesta OAuth2 inválida")?;
         let val = parse_json(text).ok_or("JSON OAuth2 inválido")?;
         let access_token = val
             .get("access_token")
@@ -172,13 +218,15 @@ pub fn exchange_code_for_tokens(
     if client_id.trim().is_empty() || client_secret.trim().is_empty() || code.trim().is_empty() {
         return Err("Faltan Client ID, Client Secret o código OAuth2".into());
     }
-    let body = format!(
+    let mut body = format!(
         "client_id={}&client_secret={}&grant_type=authorization_code&code={}",
         form_encode(client_id.trim()),
         form_encode(client_secret.trim()),
         form_encode(code.trim()),
     );
-    post_token_form(&body)
+    let res = post_token_form(&body);
+    zeroize_string(&mut body);
+    res
 }
 
 pub fn refresh_access_token(
@@ -192,11 +240,13 @@ pub fn refresh_access_token(
     {
         return Err("Faltan credenciales para renovar token Discord".into());
     }
-    let body = format!(
+    let mut body = format!(
         "client_id={}&client_secret={}&grant_type=refresh_token&refresh_token={}",
         form_encode(client_id.trim()),
         form_encode(client_secret.trim()),
         form_encode(refresh_token.trim()),
     );
-    post_token_form(&body)
+    let res = post_token_form(&body);
+    zeroize_string(&mut body);
+    res
 }

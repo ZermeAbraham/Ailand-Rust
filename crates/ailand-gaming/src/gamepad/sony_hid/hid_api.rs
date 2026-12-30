@@ -25,6 +25,7 @@ pub(in crate::gamepad) struct HiddAttributes {
 }
 
 /// Win32 `HIDP_CAPS` = 32 `u16` fields (64 bytes exact).
+/// `rest[2]` is `NumberInputValueCaps` (offset 48).
 #[repr(C)]
 #[derive(Default)]
 pub(in crate::gamepad) struct HidpCaps {
@@ -38,6 +39,39 @@ pub(in crate::gamepad) struct HidpCaps {
 }
 
 const _: () = assert!(std::mem::size_of::<HidpCaps>() == 64);
+
+/// Win32 `HIDP_VALUE_CAPS` (72 bytes exact).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub(in crate::gamepad) struct HidpValueCaps {
+    pub usage_page: u16,
+    pub report_id: u8,
+    pub is_alias: u8,
+    pub bit_field: u16,
+    pub link_collection: u16,
+    pub link_usage: u16,
+    pub link_usage_page: u16,
+    pub is_range: u8,
+    pub is_string_range: u8,
+    pub is_designator_range: u8,
+    pub is_absolute: u8,
+    pub has_null: u8,
+    pub reserved: u8,
+    pub bit_size: u16,
+    pub report_count: u16,
+    pub reserved2: [u16; 5],
+    pub units_exp: u32,
+    pub units: u32,
+    pub logical_min: i32,
+    pub logical_max: i32,
+    pub physical_min: i32,
+    pub physical_max: i32,
+    pub usage_min: u16,
+    pub usage_max: u16,
+    pub tail: [u16; 6],
+}
+
+const _: () = assert!(std::mem::size_of::<HidpValueCaps>() == 72);
 
 pub(super) type SetupDiGetClassDevsWFn =
     unsafe extern "system" fn(*const GUID, windows::core::PCWSTR, *mut c_void, u32) -> HANDLE;
@@ -76,6 +110,12 @@ pub(super) type HidPGetUsageValueFn = unsafe extern "system" fn(
     *mut u8,
     u32,
 ) -> i32;
+pub(super) type HidPGetValueCapsFn = unsafe extern "system" fn(
+    i32,
+    *mut HidpValueCaps,
+    *mut u16,
+    *mut c_void,
+) -> i32;
 
 pub(in crate::gamepad) struct HidApi {
     _setupapi: HMODULE,
@@ -90,10 +130,12 @@ pub(in crate::gamepad) struct HidApi {
     pub free_preparsed: HidDFreePreparsedDataFn,
     pub get_caps: HidPGetCapsFn,
     pub get_feature: HidDGetFeatureFn,
+    #[allow(dead_code)]
     pub flush_queue: HidDFlushQueueFn,
     pub get_product_string: HidDGetProductStringFn,
     pub get_usages: HidPGetUsagesFn,
     pub get_usage_value: HidPGetUsageValueFn,
+    pub get_value_caps: HidPGetValueCapsFn,
 }
 
 impl HidApi {
@@ -138,6 +180,7 @@ impl HidApi {
                 get_product_string: load_fn!(hid, "HidD_GetProductString", HidDGetProductStringFn),
                 get_usages: load_fn!(hid, "HidP_GetUsages", HidPGetUsagesFn),
                 get_usage_value: load_fn!(hid, "HidP_GetUsageValue", HidPGetUsageValueFn),
+                get_value_caps: load_fn!(hid, "HidP_GetValueCaps", HidPGetValueCapsFn),
             })
         }
     }

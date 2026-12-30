@@ -118,7 +118,7 @@ pub(super) fn do_launch_and_join(
         let tries = if just_launched { 20 } else { 4 };
         let mut last_st = DiscordStatus::DiscordClosed;
         for i in 0..tries {
-            match connect_and_auth(cfg, tx, hwnd_raw, msg) {
+            match connect_and_auth(cfg, stop_ev, tx, hwnd_raw, msg) {
                 Ok(c) => {
                     *client = Some(c);
                     break;
@@ -159,22 +159,20 @@ pub(super) fn do_launch_and_join(
                 if let Ok(chans) = c.load_voice_channels(24, Some(gid), urgent_abort) {
                     if !chans.is_empty() {
                         *channels_loaded = true;
-                        let picked = chans
-                            .iter()
-                            .find(|ch| ch.guild_id == *gid)
-                            .cloned()
-                            .unwrap_or_else(|| chans[0].clone());
+                        let picked = chans.iter().find(|ch| ch.guild_id == *gid).cloned();
                         emit(tx, hwnd_raw, msg, DiscordEvent::ChannelsLoaded(chans));
-                        emit(tx, hwnd_raw, msg, DiscordEvent::AutoSelectedTarget {
-                            guild_name: if picked.guild_name.is_empty() {
-                                gname.clone()
-                            } else {
-                                picked.guild_name.clone()
-                            },
-                            channel_id: picked.channel_id.clone(),
-                            channel_name: picked.channel_name.clone(),
-                        });
-                        chan_opt = Some(picked.channel_id);
+                        if let Some(picked) = picked {
+                            emit(tx, hwnd_raw, msg, DiscordEvent::AutoSelectedTarget {
+                                guild_name: if picked.guild_name.is_empty() {
+                                    gname.clone()
+                                } else {
+                                    picked.guild_name.clone()
+                                },
+                                channel_id: picked.channel_id.clone(),
+                                channel_name: picked.channel_name.clone(),
+                            });
+                            chan_opt = Some(picked.channel_id);
+                        }
                     }
                 }
             }
@@ -194,7 +192,7 @@ pub(super) fn do_launch_and_join(
         let mut last_err = String::new();
         let tries = if just_launched { 12 } else { 3 };
         for i in 0..tries {
-            if client.is_none() && !ensure_client(cfg, client, voice, tx, hwnd_raw, msg) {
+            if client.is_none() && !ensure_client(cfg, client, voice, stop_ev, tx, hwnd_raw, msg) {
                 if i + 1 < tries && wait_cancelable(stop_ev, 500) { return; }
                 continue;
             }
@@ -257,10 +255,12 @@ pub(super) fn do_launch_and_join(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn do_leave_and_close(
     cfg: &mut DiscordConfig,
     client: &mut Option<DiscordIpcClient>,
     voice: &mut LiveVoice,
+    stop_ev: HANDLE,
     leave_first: bool,
     tx: &Sender<DiscordEvent>,
     hwnd_raw: isize,
@@ -269,7 +269,7 @@ pub(super) fn do_leave_and_close(
     if leave_first && (client.is_some() || is_discord_ipc_available()) {
         for attempt in 0..2 {
             if client.is_none() {
-                if let Ok(c) = connect_and_auth(cfg, tx, hwnd_raw, msg) {
+                if let Ok(c) = connect_and_auth(cfg, stop_ev, tx, hwnd_raw, msg) {
                     *client = Some(c);
                 } else {
                     break;
@@ -283,7 +283,7 @@ pub(super) fn do_leave_and_close(
         }
     }
     *client = None;
-    std::thread::sleep(Duration::from_millis(150));
+    let _ = wait_cancelable(stop_ev, 150);
     let _ = close_discord_cleanly(true);
     *voice = LiveVoice::default();
     push_voice(tx, hwnd_raw, msg, voice);

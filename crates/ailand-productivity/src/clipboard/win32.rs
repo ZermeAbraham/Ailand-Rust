@@ -19,6 +19,31 @@ pub(super) const CF_HDROP: u32 = 15;
 pub(super) const CF_DIBV5: u32 = 17;
 
 /// Checks Windows standard exclusion formats set by password managers & Win+V OTP.
+/// Must be called **while holding** `ClipboardGuard` when reading `CanIncludeInClipboardHistory`.
+pub(super) fn is_clipboard_excluded_locked() -> bool {
+    unsafe {
+        for name in [
+            w!("ExcludeClipboardContentFromMonitorProcessing"),
+            w!("Clipboard Viewer Ignore"),
+        ] {
+            let fmt = RegisterClipboardFormatW(name);
+            if fmt != 0 && IsClipboardFormatAvailable(fmt).is_ok() {
+                return true;
+            }
+        }
+        let hist_fmt = RegisterClipboardFormatW(w!("CanIncludeInClipboardHistory"));
+        if hist_fmt != 0 && IsClipboardFormatAvailable(hist_fmt).is_ok() {
+            if let Some(bytes) = read_global_bytes_bounded(hist_fmt, 16) {
+                if bytes.len() >= 4 && u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) == 0 {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Checks Windows standard exclusion formats without opening clipboard (best-effort pre-check).
 pub fn is_clipboard_excluded_from_monitor() -> bool {
     unsafe {
         for name in [
@@ -58,7 +83,7 @@ impl Drop for ClipboardGuard {
     }
 }
 
-pub(super) fn read_global_bytes(fmt: u32) -> Option<Vec<u8>> {
+pub(super) fn read_global_bytes_bounded(fmt: u32, max_bytes: usize) -> Option<Vec<u8>> {
     unsafe {
         let handle = GetClipboardData(fmt).ok()?;
         let hmem = HGLOBAL(handle.0);
@@ -66,25 +91,34 @@ pub(super) fn read_global_bytes(fmt: u32) -> Option<Vec<u8>> {
         if size == 0 || size > 64 * 1024 * 1024 {
             return None;
         }
+        let take = size.min(max_bytes);
         let ptr = GlobalLock(hmem);
         if ptr.is_null() {
             return None;
         }
-        let out = std::slice::from_raw_parts(ptr.cast::<u8>(), size).to_vec();
+        let out = std::slice::from_raw_parts(ptr.cast::<u8>(), take).to_vec();
         let _ = GlobalUnlock(hmem);
         Some(out)
     }
 }
 
-pub(super) fn read_unicode_text_locked() -> Option<String> {
-    let bytes = read_global_bytes(CF_UNICODETEXT)?;
-    let mut wide = Vec::with_capacity(bytes.len() / 2);
+pub(super) fn read_global_bytes(fmt: u32) -> Option<Vec<u8>> {
+    read_global_bytes_bounded(fmt, 64 * 1024 * 1024)
+}
+
+pub(super) fn read_unicode_text_locked(max_chars: usize) -> Option<String> {
+    let byte_cap = max_chars.saturating_mul(4);
+    let bytes = read_global_bytes_bounded(CF_UNICODETEXT, byte_cap)?;
+    let mut wide = Vec::with_capacity((bytes.len() / 2).min(max_chars + 1));
     for pair in bytes.as_chunks::<2>().0 {
         let code = u16::from_le_bytes([pair[0], pair[1]]);
         if code == 0 {
             break;
         }
         wide.push(code);
+        if wide.len() >= max_chars.saturating_mul(2) {
+            break;
+        }
     }
     let text = String::from_utf16_lossy(&wide);
     (!text.trim().is_empty()).then_some(text)

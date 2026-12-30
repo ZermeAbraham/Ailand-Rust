@@ -1,14 +1,13 @@
 //! In-island Quick Ask controller (`IslandState::QuickAsk` — zero extra windows, 0 MB closed).
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
 
 use ailand_core::{evaluate_quick_query, IslandState, QuickAskHit};
 use ailand_gaming::{read_clipboard_text_win32, write_clipboard_text_plain};
 use ailand_productivity::{
-    search_local_shortcuts, spawn_gemini_sse, spawn_prefetch_local_index, GeminiStreamEvent,
-    ShelfService,
+    search_local_shortcuts, spawn_gemini_sse, spawn_prefetch_local_index, GeminiCancel,
+    GeminiStreamEvent, ShelfService,
 };
 use ailand_render::QuickAskHitAction;
 use windows::Win32::Foundation::HWND;
@@ -179,11 +178,17 @@ impl AppState {
         }
         let back = self.idle_return_state();
         self.transition_to(back);
+        let in_game = self.game_tracker.as_ref().is_some_and(|gt| {
+            matches!(gt.current_state(), ailand_gaming::ForegroundKind::Game(_))
+        });
+        if in_game && self.model.settings.game_mode_hide_island {
+            self.hide_island_for_game();
+        }
     }
 
     fn cancel_quick_ask_stream(&mut self) {
         if let Some(c) = self.quick_ask_cancel.take() {
-            c.store(true, Ordering::Relaxed);
+            c.cancel();
         }
         self.quick_ask_ai_rx = None;
     }
@@ -240,7 +245,7 @@ impl AppState {
             return;
         };
         self.cancel_quick_ask_stream();
-        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel = Arc::new(GeminiCancel::new());
         let (tx, rx) = mpsc::channel();
         self.quick_ask_cancel = Some(Arc::clone(&cancel));
         self.quick_ask_ai_rx = Some(rx);

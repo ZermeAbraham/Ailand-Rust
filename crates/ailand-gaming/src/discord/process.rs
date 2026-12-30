@@ -136,7 +136,7 @@ pub fn close_discord_cleanly(force_after_grace: bool) -> bool {
     unsafe {
         let _ = EnumWindows(Some(enum_close), LPARAM(&pids as *const Vec<u32> as isize));
     }
-    let deadline = Instant::now() + Duration::from_millis(600);
+    let deadline = Instant::now() + Duration::from_millis(1_200);
     let mut leftover = find_discord_pids();
     while !leftover.is_empty() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(50));

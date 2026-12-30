@@ -5,12 +5,9 @@
 use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{BufReader, Read, Seek, SeekFrom, Write};
-use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 pub const MAX_ZIP_FILES: usize = 5_000;
 pub const MAX_ZIP_TOTAL_BYTES: u64 = 1024 * 1024 * 1024; // 1 GiB
 const STREAM_BUF_BYTES: usize = 64 * 1024;
@@ -134,72 +131,12 @@ pub fn compress_paths_to_zip(
         let _ = fs::create_dir_all(parent);
     }
 
-    // Fast path: Windows 11 native bsdtar produces real DEFLATE ZIPs (only after passing limits).
-    if !cancel.load(Ordering::Relaxed) && try_native_tar_zip(&valid, out_zip, cancel) {
-        if cancel.load(Ordering::Relaxed) {
-            let _ = fs::remove_file(out_zip);
-            return Err("Compresión cancelada".into());
-        }
-        return Ok(entries.len());
-    }
-    let _ = fs::remove_file(out_zip);
-    if cancel.load(Ordering::Relaxed) {
-        return Err("Compresión cancelada".into());
-    }
+    // Always stream the exact pre-validated, deduplicated, symlink-free entry list.
     let res = write_store_zip_streaming(&entries, out_zip, cancel);
     if res.is_err() {
         let _ = fs::remove_file(out_zip);
     }
     res
-}
-
-fn try_native_tar_zip(paths: &[&Path], out_zip: &Path, cancel: &AtomicBool) -> bool {
-    let mut cmd = Command::new(crate::zip_inspect::system32_tar_path());
-    cmd.arg("-a").arg("-c").arg("-f").arg(out_zip);
-    for p in paths {
-        let (Some(parent), Some(name)) = (p.parent(), p.file_name()) else {
-            return false;
-        };
-        // Reject leading `-` (option injection) and `@` (bsdtar archive-include directive).
-        let name_s = name.to_string_lossy();
-        if name_s.starts_with('-') || name_s.starts_with('@') {
-            return false;
-        }
-        // Bail out to streaming Rust writer if any directory contains symlinks.
-        if let Ok(meta) = fs::symlink_metadata(p) {
-            if meta.file_type().is_symlink() {
-                return false;
-            }
-        }
-        if parent.as_os_str().is_empty() {
-            cmd.arg("--").arg(name);
-        } else {
-            cmd.arg("-C").arg(parent).arg("--").arg(name);
-        }
-    }
-    cmd.creation_flags(CREATE_NO_WINDOW);
-    let Ok(mut child) = cmd.spawn() else {
-        return false;
-    };
-    loop {
-        if cancel.load(Ordering::Relaxed) {
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = fs::remove_file(out_zip);
-            return false;
-        }
-        match child.try_wait() {
-            Ok(Some(st)) => {
-                return st.success() && out_zip.metadata().is_ok_and(|m| m.len() >= 22);
-            }
-            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(25)),
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return false;
-            }
-        }
-    }
 }
 
 fn crc32_update(mut crc: u32, data: &[u8]) -> u32 {

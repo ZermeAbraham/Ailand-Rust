@@ -8,7 +8,8 @@ use ailand_core::{HubTab, IslandState};
 use ailand_productivity::extract_zip_safely;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetWindowLongPtrW, PostMessageW, SetForegroundWindow, SetWindowLongPtrW, GWL_EXSTYLE,
+    GetWindowLongPtrW, PostMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
+    GWL_EXSTYLE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
     WS_EX_NOACTIVATE,
 };
 
@@ -58,6 +59,15 @@ impl AppState {
                 ex | (WS_EX_NOACTIVATE.0 as isize)
             };
             SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, next);
+            let _ = SetWindowPos(
+                self.hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
             if active {
                 let _ = SetForegroundWindow(self.hwnd);
             }
@@ -126,13 +136,30 @@ impl AppState {
             self.trigger_toast("Estante", "Archivo ZIP no encontrado", 2.4);
             return;
         }
+        if self
+            .zip_in_flight
+            .compare_exchange(false, true, std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::Relaxed)
+            .is_err()
+        {
+            self.trigger_toast("Estante", "Ya hay una operación ZIP en curso", 2.0);
+            return;
+        }
+        let busy = std::sync::Arc::clone(&self.zip_in_flight);
+        let busy_err = std::sync::Arc::clone(&self.zip_in_flight);
         let tx = self.async_tx.clone();
         let hwnd_raw = self.hwnd.0 as isize;
         self.trigger_toast("Estante", "Extrayendo ZIP de forma segura…", 2.0);
-        let _ = std::thread::Builder::new()
+        let spawned = std::thread::Builder::new()
             .name("ailand-shelf-unzip".into())
             .stack_size(256 * 1024)
             .spawn(move || {
+                struct ResetGuard(std::sync::Arc<std::sync::atomic::AtomicBool>);
+                impl Drop for ResetGuard {
+                    fn drop(&mut self) {
+                        self.0.store(false, std::sync::atomic::Ordering::Release);
+                    }
+                }
+                let _g = ResetGuard(busy);
                 let msg = match extract_zip_safely(&zip_path, None) {
                     Ok((dir, n)) => {
                         ailand_productivity::ShelfService::open_item(&dir.to_string_lossy());
@@ -155,5 +182,8 @@ impl AppState {
                     );
                 }
             });
+        if spawned.is_err() {
+            busy_err.store(false, std::sync::atomic::Ordering::Release);
+        }
     }
 }

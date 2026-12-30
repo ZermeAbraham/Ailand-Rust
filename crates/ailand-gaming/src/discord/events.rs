@@ -1,5 +1,6 @@
 //! Discord RPC types, commands, events, and push-frame reducer.
 
+use std::fmt;
 use std::sync::mpsc::Sender;
 
 use ailand_core::{parse_json, DiscordParticipant, DiscordStatus, DiscordVoiceChannel};
@@ -7,14 +8,33 @@ use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 use super::commands::parse_participant;
-use super::oauth::DiscordTokens;
+use super::oauth::{zeroize_string, DiscordTokens};
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct DiscordConfig {
     pub client_id: String,
     pub client_secret: String,
     pub access_token: String,
     pub refresh_token: String,
+}
+
+impl fmt::Debug for DiscordConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DiscordConfig")
+            .field("client_id", &self.client_id)
+            .field("client_secret", &"<redacted>")
+            .field("access_token", &"<redacted>")
+            .field("refresh_token", &"<redacted>")
+            .finish()
+    }
+}
+
+impl Drop for DiscordConfig {
+    fn drop(&mut self) {
+        zeroize_string(&mut self.client_secret);
+        zeroize_string(&mut self.access_token);
+        zeroize_string(&mut self.refresh_token);
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -64,9 +84,15 @@ pub(super) struct LiveVoice {
     pub in_call: bool,
     pub channel_id: String,
     pub channel_name: String,
+    pub subscribed_channel_id: Option<String>,
     pub muted: bool,
     pub deaf: bool,
     pub participants: Vec<DiscordParticipant>,
+}
+
+pub(super) struct PushResult {
+    pub changed: bool,
+    pub voice_channel_switched: bool,
 }
 
 pub(super) fn emit(tx: &Sender<DiscordEvent>, hwnd_raw: isize, msg: u32, ev: DiscordEvent) {
@@ -94,37 +120,46 @@ pub(super) fn push_voice(tx: &Sender<DiscordEvent>, hwnd_raw: isize, msg: u32, v
     );
 }
 
-pub(super) fn handle_push_frame(raw: &str, voice: &mut LiveVoice) -> bool {
+pub(super) fn handle_push_frame(raw: &str, voice: &mut LiveVoice) -> PushResult {
+    let none = PushResult {
+        changed: false,
+        voice_channel_switched: false,
+    };
     let Some(val) = parse_json(raw) else {
-        return false;
+        return none;
     };
     let evt = val.get("evt").and_then(|v| v.as_str()).unwrap_or("");
     let Some(data) = val.get("data") else {
-        return false;
+        return none;
     };
     match evt {
         "VOICE_SETTINGS_UPDATE" => {
             voice.muted = data.get("mute").and_then(|v| v.as_bool()).unwrap_or(voice.muted);
             voice.deaf = data.get("deaf").and_then(|v| v.as_bool()).unwrap_or(voice.deaf);
-            true
+            PushResult { changed: true, voice_channel_switched: false }
         }
         "VOICE_CHANNEL_SELECT" => {
             let cid = data.get("channel_id").and_then(|v| v.as_str()).unwrap_or("");
+            let switched = cid != voice.channel_id;
             if cid.is_empty() {
                 voice.in_call = false;
                 voice.channel_id.clear();
                 voice.channel_name.clear();
                 voice.participants.clear();
             } else {
+                if switched {
+                    voice.channel_name.clear();
+                    voice.participants.clear();
+                }
                 voice.in_call = true;
                 voice.channel_id = cid.to_string();
             }
-            true
+            PushResult { changed: true, voice_channel_switched: switched }
         }
         "VOICE_STATE_CREATE" | "VOICE_STATE_UPDATE" => {
             let p = parse_participant(data);
             if p.id.is_empty() {
-                return false;
+                return none;
             }
             if let Some(existing) = voice.participants.iter_mut().find(|x| x.id == p.id) {
                 existing.name = p.name;
@@ -133,7 +168,7 @@ pub(super) fn handle_push_frame(raw: &str, voice: &mut LiveVoice) -> bool {
             } else if voice.participants.len() < 6 {
                 voice.participants.push(p);
             }
-            true
+            PushResult { changed: true, voice_channel_switched: false }
         }
         "VOICE_STATE_DELETE" => {
             let uid = data
@@ -143,18 +178,21 @@ pub(super) fn handle_push_frame(raw: &str, voice: &mut LiveVoice) -> bool {
                 .unwrap_or("");
             let before = voice.participants.len();
             voice.participants.retain(|p| p.id != uid);
-            voice.participants.len() != before
+            PushResult {
+                changed: voice.participants.len() != before,
+                voice_channel_switched: false,
+            }
         }
         "SPEAKING_START" | "SPEAKING_STOP" => {
             let uid = data.get("user_id").and_then(|v| v.as_str()).unwrap_or("");
             let sp = evt == "SPEAKING_START";
             if let Some(p) = voice.participants.iter_mut().find(|p| p.id == uid) {
                 p.speaking = sp;
-                return true;
+                return PushResult { changed: true, voice_channel_switched: false };
             }
-            false
+            none
         }
-        _ => false,
+        _ => none,
     }
 }
 

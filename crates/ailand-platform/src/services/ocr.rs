@@ -8,21 +8,30 @@ use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITH
 
 /// Recognizes text from a 32bpp premultiplied BGRA buffer using the user's installed OCR language.
 pub fn recognize_pbgra_ocr(width: u32, height: u32, pbgra: &[u8]) -> Result<String, String> {
-    if width == 0 || height == 0 || pbgra.len() < (width * height * 4) as usize {
+    if width == 0 || height == 0 || width > i32::MAX as u32 || height > i32::MAX as u32 {
+        return Err("Imagen inválida para OCR".into());
+    }
+    let Some(expected_len) = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4))
+    else {
+        return Err("Imagen inválida para OCR".into());
+    };
+    if pbgra.len() < expected_len {
         return Err("Imagen inválida para OCR".into());
     }
     let com_ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
-    let res = run_ocr_inner(width, height, pbgra);
+    let res = run_ocr_inner(width, height, expected_len, pbgra);
     if com_ok {
         unsafe { CoUninitialize() };
     }
     res
 }
 
-fn run_ocr_inner(width: u32, height: u32, pbgra: &[u8]) -> Result<String, String> {
+fn run_ocr_inner(width: u32, height: u32, expected_len: usize, pbgra: &[u8]) -> Result<String, String> {
     let writer = DataWriter::new().map_err(|e| format!("DataWriter: {e}"))?;
     writer
-        .WriteBytes(&pbgra[..(width * height * 4) as usize])
+        .WriteBytes(&pbgra[..expected_len])
         .map_err(|e| format!("WriteBytes: {e}"))?;
     let buf = writer
         .DetachBuffer()

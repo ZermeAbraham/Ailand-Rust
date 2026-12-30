@@ -18,17 +18,77 @@ pub fn format_startup_command(exe_path: &Path) -> String {
     format!("\"{}\"", exe_path.display())
 }
 
-pub fn is_startup_enabled() -> bool {
+fn read_startup_command() -> Option<String> {
     unsafe {
         let mut hkey = HKEY::default();
         if RegOpenKeyExW(HKEY_CURRENT_USER, RUN_SUBKEY, Some(0), KEY_READ, &mut hkey).is_err() {
-            return false;
+            return None;
         }
         let mut size = 0u32;
-        let exists = RegQueryValueExW(hkey, RUN_VALUE, None, None, None, Some(&mut size)).is_ok()
-            && size > 2;
+        if RegQueryValueExW(hkey, RUN_VALUE, None, None, None, Some(&mut size)).is_err()
+            || size < 2
+        {
+            let _ = RegCloseKey(hkey);
+            return None;
+        }
+        let mut buf = vec![0u16; (size as usize).div_ceil(2)];
+        let ok = RegQueryValueExW(
+            hkey,
+            RUN_VALUE,
+            None,
+            None,
+            Some(buf.as_mut_ptr().cast::<u8>()),
+            Some(&mut size),
+        )
+        .is_ok();
         let _ = RegCloseKey(hkey);
-        exists
+        if !ok {
+            return None;
+        }
+        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        let s = String::from_utf16_lossy(&buf[..end]).trim().to_string();
+        (!s.is_empty()).then_some(s)
+    }
+}
+
+pub(crate) fn extract_startup_exe(reg_cmd: &str) -> String {
+    let t = reg_cmd.trim();
+    let raw = if let Some(after_q) = t.strip_prefix('"') {
+        after_q.split('"').next().unwrap_or("")
+    } else if let Some(idx) = t.to_ascii_lowercase().find(".exe") {
+        &t[..idx + 4]
+    } else {
+        t.split_whitespace().next().unwrap_or("")
+    };
+    raw.trim().replace('/', "\\")
+}
+
+pub(crate) fn command_matches_exe(reg_cmd: &str, exe_path: &Path) -> bool {
+    let reg_exe = extract_startup_exe(reg_cmd).to_ascii_lowercase();
+    let cur_exe = exe_path.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
+    !reg_exe.is_empty() && reg_exe == cur_exe
+}
+
+pub fn is_startup_enabled() -> bool {
+    let Some(reg_cmd) = read_startup_command() else {
+        return false;
+    };
+    if let Ok(cur) = std::env::current_exe() {
+        return command_matches_exe(&reg_cmd, &cur);
+    }
+    Path::new(&extract_startup_exe(&reg_cmd)).is_file()
+}
+
+/// If Windows autostart is already registered but points to an old path, rewrite it to `current_exe()`.
+pub fn sync_startup_exe_path() {
+    let Some(reg_cmd) = read_startup_command() else {
+        return;
+    };
+    let Ok(cur) = std::env::current_exe() else {
+        return;
+    };
+    if !command_matches_exe(&reg_cmd, &cur) {
+        let _ = set_startup_enabled(true);
     }
 }
 
@@ -79,5 +139,8 @@ mod tests {
     fn quotes_startup_command_cleanly() {
         let p = PathBuf::from(r"C:\Program Files\Ailand\ailand.exe");
         assert_eq!(format_startup_command(&p), r#""C:\Program Files\Ailand\ailand.exe""#);
+        assert!(command_matches_exe(r#""C:\Program Files\Ailand\ailand.exe" --silent"#, &p));
+        assert!(command_matches_exe(r#"c:/program files/ailand/ailand.exe"#, &p));
+        assert!(!command_matches_exe(r#""C:\Old\ailand.exe""#, &p));
     }
 }

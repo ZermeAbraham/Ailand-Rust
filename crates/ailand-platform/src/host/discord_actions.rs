@@ -2,7 +2,7 @@
 
 use std::time::{Duration, Instant};
 
-use ailand_core::{ColorRgba, ExpandedAction, GameBarTab, HubTab, IslandState, StageMode, ToastData, ToastKind};
+use ailand_core::{normalize_game_key, ColorRgba, ExpandedAction, GameBarTab, HubTab, IslandState, StageMode, ToastData, ToastKind};
 use ailand_gaming::{
     focus_discord_window, is_discord_ipc_available, is_process_name_running,
     launch_discord_minimized, DiscordCmd, ForegroundKind,
@@ -68,6 +68,7 @@ impl AppState {
         unsafe {
             let _ = KillTimer(Some(self.hwnd), TIMER_DISCORD_EXIT_CHECK);
         }
+        self.reconcile_guard_liveness();
         if self.guard_attached_game.is_some() {
             self.discord_exit_check_step = 0;
             return;
@@ -79,7 +80,7 @@ impl AppState {
         let is_fg = self
             .game_tracker
             .as_ref()
-            .is_some_and(|gt| matches!(gt.current_state(), ForegroundKind::Game(ref n) if n == &game));
+            .is_some_and(|gt| matches!(gt.current_state(), ForegroundKind::Game(ref n) if normalize_game_key(n) == game));
         if is_fg {
             self.discord_exit_check_step = 0;
             return;

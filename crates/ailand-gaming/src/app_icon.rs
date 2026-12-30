@@ -7,11 +7,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use ailand_core::MediaArtwork;
 use windows::core::{HSTRING, PCWSTR};
 use windows::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, GetObjectW, BITMAP, BITMAPINFO,
-    BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
+    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDIBits, GetObjectW,
+    SelectObject, BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP,
 };
 use windows::Win32::UI::Shell::{SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON};
-use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, ICONINFO};
+use windows::Win32::UI::WindowsAndMessaging::{
+    DestroyIcon, DrawIconEx, GetIconInfo, DI_NORMAL, HICON, ICONINFO,
+};
 
 static ICON_SEQ: AtomicU64 = AtomicU64::new(900_000);
 
@@ -43,10 +45,91 @@ pub fn extract_exe_icon_pbgra(exe_path: &str, size_hint: u32) -> Option<MediaArt
     out
 }
 
-unsafe fn icon_to_pbgra(
-    hicon: windows::Win32::UI::WindowsAndMessaging::HICON,
-    _size_hint: u32,
+unsafe fn render_monochrome_icon_pbgra(
+    hicon: HICON,
+    hbm_mask: HBITMAP,
+    size_hint: u32,
 ) -> Option<MediaArtwork> {
+    let mut bm = BITMAP::default();
+    let got = unsafe {
+        GetObjectW(
+            hbm_mask.into(),
+            size_of::<BITMAP>() as i32,
+            Some((&mut bm as *mut BITMAP).cast()),
+        )
+    };
+    let (w, h) = if got > 0 && bm.bmWidth > 0 && bm.bmHeight >= 2 {
+        ((bm.bmWidth as u32).clamp(1, 256), ((bm.bmHeight / 2) as u32).clamp(1, 256))
+    } else {
+        let s = size_hint.clamp(16, 256);
+        (s, s)
+    };
+    let px_count = (w as usize).checked_mul(h as usize)?;
+    let byte_len = px_count.checked_mul(4)?;
+    let render_on_bg = |bg: u8| -> Option<Vec<u8>> {
+        let hdc = unsafe { CreateCompatibleDC(None) };
+        if hdc.is_invalid() {
+            return None;
+        }
+        let bi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w as i32,
+                biHeight: -(h as i32),
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+        let Ok(dib) = (unsafe { CreateDIBSection(Some(hdc), &bi, DIB_RGB_COLORS, &mut bits, None, 0) }) else {
+            unsafe { let _ = DeleteDC(hdc); }
+            return None;
+        };
+        if bits.is_null() {
+            unsafe {
+                let _ = DeleteObject(dib.into());
+                let _ = DeleteDC(hdc);
+            }
+            return None;
+        }
+        unsafe {
+            std::slice::from_raw_parts_mut(bits.cast::<u8>(), byte_len).fill(bg);
+            let old = SelectObject(hdc, dib.into());
+            let _ = DrawIconEx(hdc, 0, 0, hicon, w as i32, h as i32, 0, None, DI_NORMAL);
+            let out = std::slice::from_raw_parts(bits.cast::<u8>(), byte_len).to_vec();
+            let _ = SelectObject(hdc, old);
+            let _ = DeleteObject(dib.into());
+            let _ = DeleteDC(hdc);
+            Some(out)
+        }
+    };
+
+    let mut black = render_on_bg(0x00)?;
+    let white = render_on_bg(0xFF)?;
+    let mut any_opaque = false;
+    for (bpx, wpx) in black.as_chunks_mut::<4>().0.iter_mut().zip(white.as_chunks::<4>().0.iter()) {
+        if bpx[0] == 0 && bpx[1] == 0 && bpx[2] == 0 && wpx[0] == 255 && wpx[1] == 255 && wpx[2] == 255 {
+            *bpx = [0, 0, 0, 0];
+        } else if bpx[0] == 255 && bpx[1] == 255 && bpx[2] == 255 && wpx[0] == 0 && wpx[1] == 0 && wpx[2] == 0 {
+            *bpx = [255, 255, 255, 255];
+            any_opaque = true;
+        } else {
+            bpx[3] = 255;
+            any_opaque = true;
+        }
+    }
+    any_opaque.then(|| MediaArtwork {
+        id: ICON_SEQ.fetch_add(1, Ordering::Relaxed),
+        width: w,
+        height: h,
+        pbgra: black,
+    })
+}
+
+unsafe fn icon_to_pbgra(hicon: HICON, size_hint: u32) -> Option<MediaArtwork> {
     let mut ii = ICONINFO::default();
     if unsafe { GetIconInfo(hicon, &mut ii) }.is_err() {
         return None;
@@ -148,6 +231,8 @@ unsafe fn icon_to_pbgra(
         } else {
             None
         }
+    } else if !ii.hbmMask.is_invalid() {
+        unsafe { render_monochrome_icon_pbgra(hicon, ii.hbmMask, size_hint) }
     } else {
         None
     };

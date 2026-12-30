@@ -205,6 +205,9 @@ impl AppState {
                     self.screen = met.screen;
                     self.dpi = met.dpi;
                     self.scale = met.scale;
+                    if let Some(ref handle) = self.dnd_handle {
+                        handle.set_dpi(self.scale);
+                    }
                     self.model.settings.monitor_index = m_idx as i32;
                     let mon_center_x = met.screen.left + met.screen.width / 2;
                     self.x_offset_dip = (pt.x - mon_center_x) as f32 / self.scale;

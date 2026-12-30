@@ -10,6 +10,7 @@ mod gamebar;
 mod home;
 mod onboarding;
 mod peek;
+mod peek_geom;
 mod quick_ask;
 mod shelf;
 mod shell;
@@ -65,7 +66,16 @@ pub fn paint_frame(d2d: &mut D2dContext, model: &IslandModel) -> Result<()> {
         d2d.dc.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
     }
 
-    let is_peek_visual = model.state == IslandState::Peek && pill.h <= 18.0;
+    let shell_alpha = if model.state == IslandState::Peek
+        || matches!(
+            model.ferro.phase,
+            ailand_core::FerroPhase::Dropping | ailand_core::FerroPhase::Retracting
+        )
+    {
+        model.ferro.pill_op.value.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
     if model.state == IslandState::Peek || model.ferro.has_visual_effect() {
         peek::paint_oled_filament_and_ferrofluid(
             &d2d.dc,
@@ -77,7 +87,7 @@ pub fn paint_frame(d2d: &mut D2dContext, model: &IslandModel) -> Result<()> {
             model,
         );
     }
-    if !is_peek_visual {
+    if shell_alpha > 0.015 {
         shell::paint_shell_chrome(
             &d2d.dc,
             &d2d.solid_brush,
@@ -90,13 +100,49 @@ pub fn paint_frame(d2d: &mut D2dContext, model: &IslandModel) -> Result<()> {
             aura_override,
             hover,
             d2d.wash_cache.as_ref(),
+            shell_alpha,
         )?;
     }
 
     match model.state {
-        IslandState::Peek => {}
+        IslandState::Peek => {
+            let alpha = shell_alpha * ((pill.h - 20.0) / 14.0).clamp(0.0, 1.0);
+            if alpha > 0.03 && pill.w >= 92.0 && pill.h >= 20.0 {
+                if model.media.has_media && pill.w >= 170.0 {
+                    compact::paint_compact_media_nusa(
+                        &d2d.dc,
+                        &d2d.solid_brush,
+                        &mut d2d.utf16_scratch,
+                        &d2d.formats,
+                        pill,
+                        model,
+                        theme,
+                        accent_col,
+                        translucent,
+                        alpha,
+                        d2d.artwork_cache.as_ref(),
+                    )?;
+                } else {
+                    compact::paint_compact_idle(
+                        &d2d.dc,
+                        &d2d.solid_brush,
+                        &d2d.shared.vectors.moon_crescent,
+                        &mut d2d.utf16_scratch,
+                        &mut d2d.text_scratch,
+                        &d2d.formats,
+                        pill,
+                        model,
+                        theme,
+                        accent_col,
+                        translucent,
+                        hover,
+                        alpha,
+                    )?;
+                }
+            }
+        }
         IslandState::Compact => {
-            let alpha = ((72.0 - pill.h) / 24.0).clamp(0.0, 1.0);
+            let alpha = ((72.0 - pill.h) / 24.0).clamp(0.0, 1.0) * shell_alpha;
             if alpha > 0.04 && pill.w >= 110.0 && pill.h >= 24.0 {
                 if model.media.has_media && pill.w >= 180.0 {
                     compact::paint_compact_media_nusa(

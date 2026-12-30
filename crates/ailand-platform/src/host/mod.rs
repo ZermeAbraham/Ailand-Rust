@@ -17,6 +17,7 @@ mod hotkeys;
 mod input;
 mod lifecycle;
 mod media_ctl;
+mod pointer_hook;
 mod probe;
 mod productivity_ctl;
 mod quick_ask_ctl;
@@ -128,6 +129,10 @@ pub(super) struct AppState {
     pub(super) dpi: f32,
     pub(super) scale: f32,
     pub(super) stage_mode: StageMode,
+    pub(super) stage_origin_phys: (i32, i32),
+    pub(super) click_through: bool,
+    pub(super) peek_in_hitbox: bool,
+    pub(super) peek_prox_active: bool,
     pub(super) anim_timer_active: bool,
     pub(super) media_timer_active: bool,
     pub(super) media_timer_ms: u32,
@@ -289,6 +294,10 @@ impl AppState {
             dpi,
             scale,
             stage_mode: initial_mode,
+            stage_origin_phys: (0, 0),
+            click_through: false,
+            peek_in_hitbox: false,
+            peek_prox_active: false,
             anim_timer_active: false,
             media_timer_active: false,
             media_timer_ms: 0,

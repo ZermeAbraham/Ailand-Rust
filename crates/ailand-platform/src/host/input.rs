@@ -22,7 +22,7 @@ use super::drag_out::{is_ctrl_down, resolve_shelf_mouse_down, PendingDrag, Shelf
 use super::AppState;
 
 fn in_top_hover_corridor(pill: RectF, px: f32, py: f32) -> bool {
-    px >= pill.x - 16.0 && px <= pill.right() + 16.0 && py >= 0.0 && py <= pill.bottom() + 8.0
+    px >= pill.x - 16.0 && px <= pill.right() + 16.0 && py >= 0.0 && py <= pill.bottom()
 }
 
 impl AppState {
@@ -70,15 +70,16 @@ impl AppState {
         if rounded_rect_contains(pill.rect, pill.radius, px, py) {
             return true;
         }
-        let corridor_active = self.model.hovered
-            || self.model.peek_hover_wake
-            || self.peek_wake_until.is_some_and(|t| Instant::now() < t)
-            || !self.model.pill_spring.is_settled();
-        corridor_active
-            && px >= pill.rect.x - 6.0
-            && px <= pill.rect.right() + 6.0
-            && py >= 0.0
-            && py <= pill.rect.bottom() + 4.0
+        if self.model.state == IslandState::Compact {
+            let wake_bridge = self.model.peek_hover_wake
+                || self.peek_wake_until.is_some_and(|t| Instant::now() < t);
+            return wake_bridge
+                && px >= pill.rect.x + 8.0
+                && px <= pill.rect.right() - 8.0
+                && py >= 0.0
+                && py <= pill.rect.y + 2.0;
+        }
+        false
     }
 
     pub(super) fn desired_cursor_is_hand(&self) -> bool {

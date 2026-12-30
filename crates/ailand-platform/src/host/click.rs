@@ -41,6 +41,12 @@ impl AppState {
             }
             return;
         }
+        if self.model.state == IslandState::Peek {
+            if self.peek_hitbox_rect().contains(px, py) {
+                self.transition_to(IslandState::Expanded);
+            }
+            return;
+        }
         if !rounded_rect_contains(pill.rect, pill.radius, px, py) {
             return;
         }

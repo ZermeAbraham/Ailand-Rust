@@ -13,6 +13,7 @@ impl AppState {
         self.stage_mode = mode;
         let (x, y, phys_w, phys_h) =
             compute_stage_bounds_for_mode(mode, self.screen, self.scale, self.x_offset_dip);
+        self.stage_origin_phys = (x, y);
         let (dip_w, dip_h) = stage_size_for_mode(mode);
         self.model.sync_stage_size(dip_w, dip_h);
         let flags = if matches!(
@@ -101,11 +102,16 @@ impl AppState {
         }
         if next == IslandState::Peek {
             self.model.peek_hover_wake = false;
+        } else {
+            self.peek_in_hitbox = false;
+            self.peek_prox_active = false;
+            self.cancel_peek_dwell();
         }
         self.refresh_telemetry();
         self.render_now(true);
         self.sync_anim_timer();
         self.sync_media_timer();
+        self.refresh_click_through_at_cursor();
     }
 
     pub(super) fn sync_clipboard_thumbs(&mut self) {

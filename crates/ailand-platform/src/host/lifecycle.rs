@@ -33,6 +33,7 @@ impl AppState {
         }
         self.shutdown_done = true;
 
+        super::pointer_hook::clear_hook_state_ptr();
         self.cancel_shot_delay();
         self.kill_all_timers();
         self.zip_cancel.store(true, Ordering::Relaxed);

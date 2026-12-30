@@ -30,7 +30,12 @@ pub(super) fn paint_shell_chrome(
     aura_override: Option<ColorRgba>,
     hover: f32,
     wash_bmp: Option<&CachedBitmap>,
+    shell_alpha: f32,
 ) -> Result<()> {
+    let sa = shell_alpha.clamp(0.0, 1.0);
+    if sa <= 0.004 {
+        return Ok(());
+    }
     // 1. Discreet quadratic contact shadow outside glass blur (5 steps for WARP budget)
     if theme.shadow_alpha > 0.01 {
         const STEPS: usize = 5;
@@ -38,7 +43,7 @@ pub(super) fn paint_shell_chrome(
             let t = i as f32 / (STEPS - 1) as f32;
             let spread = 7.0 * (1.0 - t) + 0.7 * t;
             let y_off = 3.0 * (1.0 - t) + 0.5 * t;
-            let a = theme.shadow_alpha * 0.25 * (1.0 - t * 0.75).powf(2.1) * (0.5 + 0.5 * t);
+            let a = theme.shadow_alpha * 0.25 * (1.0 - t * 0.75).powf(2.1) * (0.5 + 0.5 * t) * sa;
             let sr = RectF::new(
                 pill.x - spread,
                 pill.y - spread * 0.25 + y_off,
@@ -64,21 +69,24 @@ pub(super) fn paint_shell_chrome(
 
     // 2. Neutral smoked translucent tint + cached sheen
     unsafe {
-        dc.FillRoundedRectangle(&rounded_rect(pill, r), set_color(brush, theme.glass_tint));
+        dc.FillRoundedRectangle(
+            &rounded_rect(pill, r),
+            set_color(brush, theme.glass_tint.with_alpha(theme.glass_tint.a * sa)),
+        );
     }
-    aura::paint_glass_sheen(dc, brushes, pill, r, theme.sheen_top, theme.sheen_bottom)?;
+    aura::paint_glass_sheen(dc, brushes, pill, r, theme.sheen_top, theme.sheen_bottom, sa)?;
 
     // 3. Reactive Album Aura wash (skip completely when user sets aura_intensity == 0)
     if model.settings.aura_intensity > 0
         && model.theme.supports_album_aura()
         && model.media.has_media
     {
-        aura::paint_reactive_album_aura(dc, brushes, pill, r, model, theme, wash_bmp)?;
+        aura::paint_reactive_album_aura(dc, brushes, pill, r, model, theme, wash_bmp, sa)?;
     }
 
     // 4. Cursor spotlight
     if translucent {
-        aura::paint_cursor_spotlight(dc, brushes, pill, r, model.cursor_dip, hover)?;
+        aura::paint_cursor_spotlight(dc, brushes, pill, r, model.cursor_dip, hover, sa)?;
     }
 
     // 5. Hairline double rim
@@ -99,5 +107,6 @@ pub(super) fn paint_shell_chrome(
         model.aura_bass,
         model.aura_high,
         reactive_int,
+        sa,
     )
 }

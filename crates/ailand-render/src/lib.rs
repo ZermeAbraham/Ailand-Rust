@@ -217,7 +217,12 @@ impl RenderEngine {
         let effective_theme_id = model.effective_theme_id();
         let spec = theme_spec(effective_theme_id);
         let pill = model.current_pill();
-        let hide_blur_for_filament = model.state == ailand_core::IslandState::Peek && pill.rect.h <= 12.0;
+        let hide_blur_for_filament = (model.state == ailand_core::IslandState::Peek
+            || matches!(
+                model.ferro.phase,
+                ailand_core::FerroPhase::Dropping | ailand_core::FerroPhase::Retracting
+            ))
+            && model.ferro.pill_op.value < 0.45;
         self.host.set_backdrop_theme(
             effective_theme_id.uses_backdrop_blur() && !hide_blur_for_filament,
             spec.blur_sigma,

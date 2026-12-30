@@ -13,6 +13,7 @@ use crate::theme::ColorRgba;
 
 pub use ferrofluid::{
     AilandReactiveConfig, FerroPhase, FerrofluidState, AILAND_REACTIVE_CONFIG, SPRING_FERRO,
+    SPRING_FERRO_RETRACT,
 };
 pub use model::IslandModel;
 

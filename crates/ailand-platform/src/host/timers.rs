@@ -168,13 +168,14 @@ impl AppState {
 
     pub(super) fn on_peek_dwell_tick(&mut self) {
         self.cancel_peek_dwell();
-        if self.model.state == IslandState::Peek && self.tracking_leave {
+        if self.model.state == IslandState::Peek && self.peek_in_hitbox {
             self.peek_wake_until = Some(Instant::now() + std::time::Duration::from_millis(600));
             self.model.peek_hover_wake = true;
             self.model.set_hovered(true);
             self.transition_to(IslandState::Compact);
             self.arm_hover_open();
             self.apply_cursor();
+            self.refresh_click_through_at_cursor();
         }
     }
 

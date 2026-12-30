@@ -19,19 +19,31 @@ pub const AILAND_REACTIVE_CONFIG: AilandReactiveConfig = AilandReactiveConfig {
     filament_brightness: 1.05,
     music_reactivity: 1.20,
     gap_y_px: 14.0,
-    dwell_time_ms: 80,
-    spring_stiffness: 360.0,
-    spring_damping: 24.0,
-    hitbox_size: (160.0, 24.0),
+    dwell_time_ms: 100,
+    spring_stiffness: 350.0,
+    spring_damping: 25.0,
+    hitbox_size: (108.0, 7.0),
 };
 
 pub const SPRING_FERRO: SpringParams = SpringParams {
     stiffness: AILAND_REACTIVE_CONFIG.spring_stiffness,
     damping: AILAND_REACTIVE_CONFIG.spring_damping,
 };
+pub const SPRING_FERRO_RETRACT: SpringParams = SpringParams {
+    stiffness: 300.0,
+    damping: 28.0,
+};
 pub const SPRING_FERRO_DROOP: SpringParams = SpringParams {
     stiffness: 280.0,
     damping: 20.0,
+};
+pub const SPRING_FERRO_OFFSET_X: SpringParams = SpringParams {
+    stiffness: 220.0,
+    damping: 22.0,
+};
+pub const SPRING_FERRO_OP: SpringParams = SpringParams {
+    stiffness: 280.0,
+    damping: 25.0,
 };
 pub const SPRING_FERRO_REMNANT: SpringParams = SpringParams {
     stiffness: 460.0,
@@ -61,6 +73,8 @@ pub enum FerroPhase {
 pub struct FerrofluidState {
     pub phase: FerroPhase,
     pub droop: Spring1D,
+    pub offset_x: Spring1D,
+    pub pill_op: Spring1D,
     pub remnant: Spring1D,
     pub fil_vis: Spring1D,
     pub neck_attached: bool,
@@ -76,10 +90,14 @@ impl Default for FerrofluidState {
 }
 
 impl FerrofluidState {
+    pub const PROXIMITY_RADIUS_DIP: f32 = 85.0;
+
     pub fn new_floating() -> Self {
         Self {
             phase: FerroPhase::Floating,
             droop: Spring1D::new(0.0),
+            offset_x: Spring1D::new(0.0),
+            pill_op: Spring1D::new(1.0),
             remnant: Spring1D::new(0.0),
             fil_vis: Spring1D::new(0.0),
             neck_attached: false,
@@ -92,6 +110,8 @@ impl FerrofluidState {
     pub fn snap_idle(&mut self) {
         self.phase = FerroPhase::Idle;
         self.droop.snap(0.0);
+        self.offset_x.snap(0.0);
+        self.pill_op.snap(0.0);
         self.remnant.snap(0.0);
         self.fil_vis.snap(1.0);
         self.neck_attached = true;
@@ -100,14 +120,44 @@ impl FerrofluidState {
     pub fn snap_floating(&mut self) {
         self.phase = FerroPhase::Floating;
         self.droop.snap(0.0);
+        self.offset_x.snap(0.0);
+        self.pill_op.snap(1.0);
         self.remnant.snap(0.0);
         self.fil_vis.snap(0.0);
         self.neck_attached = false;
     }
 
+    pub fn update_magnetic_proximity(&mut self, dx: f32, dy: f32) {
+        if self.phase != FerroPhase::Idle {
+            return;
+        }
+        let dist = dx.hypot(dy.max(0.0));
+        if dist < Self::PROXIMITY_RADIUS_DIP {
+            let prox = (1.0 - dist / Self::PROXIMITY_RADIUS_DIP).clamp(0.0, 1.0);
+            self.droop.set_target(prox * 3.6);
+            self.offset_x.set_target((dx * 0.10).clamp(-8.0, 8.0));
+        } else {
+            self.clear_magnetic_proximity();
+        }
+    }
+
+    pub fn clear_magnetic_proximity(&mut self) {
+        if self.phase == FerroPhase::Idle {
+            self.droop.set_target(0.0);
+            self.offset_x.set_target(0.0);
+        }
+    }
+
+    pub fn update_tension_offset(&mut self, dx: f32) {
+        if self.phase == FerroPhase::Tension {
+            self.offset_x.set_target((dx * 0.08).clamp(-6.0, 6.0));
+        }
+    }
+
     pub fn begin_tension(&mut self) {
         self.phase = FerroPhase::Tension;
         self.droop.set_target(6.5);
+        self.pill_op.set_target(0.0);
         self.fil_vis.set_target(1.15);
         self.neck_attached = true;
     }
@@ -115,6 +165,8 @@ impl FerrofluidState {
     pub fn cancel_tension(&mut self) {
         self.phase = FerroPhase::Idle;
         self.droop.set_target(0.0);
+        self.offset_x.set_target(0.0);
+        self.pill_op.set_target(0.0);
         self.fil_vis.set_target(1.0);
     }
 
@@ -122,6 +174,9 @@ impl FerrofluidState {
         self.phase = FerroPhase::Dropping;
         self.neck_attached = true;
         self.droop.set_target(0.0);
+        self.offset_x.set_target(0.0);
+        self.pill_op.snap(0.0);
+        self.pill_op.set_target(1.0);
         self.fil_vis.set_target(0.0);
     }
 
@@ -129,6 +184,8 @@ impl FerrofluidState {
         self.phase = FerroPhase::Retracting;
         self.neck_attached = true;
         self.droop.set_target(0.0);
+        self.offset_x.set_target(0.0);
+        self.pill_op.set_target(0.0);
         self.fil_vis.set_target(1.0);
     }
 
@@ -163,10 +220,14 @@ impl FerrofluidState {
     ) -> bool {
         let dt = dt_sec.clamp(0.0, 0.033);
         self.droop.step(dt, SPRING_FERRO_DROOP);
+        self.offset_x.step(dt, SPRING_FERRO_OFFSET_X);
+        self.pill_op.step(dt, SPRING_FERRO_OP);
         self.remnant.step(dt, SPRING_FERRO_REMNANT);
         self.fil_vis.step(dt, SPRING_FERRO_VIS);
 
         let d_done = self.droop.settle_if_close(0.02, 0.08);
+        let ox_done = self.offset_x.settle_if_close(0.02, 0.08);
+        let op_done = self.pill_op.settle_if_close(0.01, 0.05);
         let r_done = self.remnant.settle_if_close(0.02, 0.08);
         let v_done = self.fil_vis.settle_if_close(0.02, 0.08);
 
@@ -176,7 +237,7 @@ impl FerrofluidState {
             self.remnant.velocity = -28.0;
             self.remnant.target = 0.0;
             self.phase = FerroPhase::Floating;
-        } else if self.phase == FerroPhase::Retracting && pill_y <= 1.0 {
+        } else if self.phase == FerroPhase::Retracting && pill_y <= 1.2 && self.pill_op.value <= 0.06 {
             self.phase = FerroPhase::Idle;
         }
 
@@ -199,11 +260,13 @@ impl FerrofluidState {
         let c2_m = lerp3(&mut self.color_c2, tc2);
         let cc_m = lerp3(&mut self.color_core, tcore);
 
-        !d_done || !r_done || !v_done || c1_m || c2_m || cc_m
+        !d_done || !ox_done || !op_done || !r_done || !v_done || c1_m || c2_m || cc_m
     }
 
     pub fn is_settled(&self) -> bool {
         self.droop.is_settled(0.02, 0.08)
+            && self.offset_x.is_settled(0.02, 0.08)
+            && self.pill_op.is_settled(0.01, 0.05)
             && self.remnant.is_settled(0.02, 0.08)
             && self.fil_vis.is_settled(0.02, 0.08)
     }
@@ -212,6 +275,7 @@ impl FerrofluidState {
         self.fil_vis.value > 0.02
             || self.droop.value > 0.25
             || self.remnant.value > 0.25
+            || self.offset_x.value.abs() > 0.1
             || matches!(
                 self.phase,
                 FerroPhase::Dropping | FerroPhase::Retracting | FerroPhase::Tension
@@ -228,6 +292,7 @@ mod tests {
         let mut f = FerrofluidState::new_floating();
         f.snap_idle();
         assert_eq!(f.phase, FerroPhase::Idle);
+        assert_eq!(f.pill_op.value, 0.0);
         assert!(f.is_settled());
 
         f.begin_tension();
@@ -241,9 +306,12 @@ mod tests {
         f.begin_drop();
         assert_eq!(f.phase, FerroPhase::Dropping);
         assert!(f.neck_attached);
+        assert_eq!(f.pill_op.value, 0.0);
+        assert_eq!(f.pill_op.target, 1.0);
         // Before break_dist, neck stays attached
         f.step(1.0 / 60.0, 8.0, 14.0, false, None, ColorRgba::from_hex(0xFFFFFF, 1.0));
         assert!(f.neck_attached);
+        assert!(f.pill_op.value > 0.0);
         // Past break_dist, clean pinch-off + remnant rebound
         f.step(1.0 / 60.0, 15.0, 14.0, false, None, ColorRgba::from_hex(0xFFFFFF, 1.0));
         assert!(!f.neck_attached);
@@ -254,16 +322,43 @@ mod tests {
             f.step(1.0 / 60.0, 24.0, 14.0, false, None, ColorRgba::from_hex(0xFFFFFF, 1.0));
         }
         assert!(f.is_settled());
+        assert!((f.pill_op.value - 1.0).abs() < 0.02);
 
         f.begin_retract();
         assert_eq!(f.phase, FerroPhase::Retracting);
+        // While pill_op is still high, stays in Retracting even near y = 0
         f.step(1.0 / 60.0, 0.5, 14.0, false, None, ColorRgba::from_hex(0xFFFFFF, 1.0));
+        assert_eq!(f.phase, FerroPhase::Retracting);
+        for _ in 0..180 {
+            f.step(1.0 / 60.0, 0.0, 14.0, false, None, ColorRgba::from_hex(0xFFFFFF, 1.0));
+        }
         assert_eq!(f.phase, FerroPhase::Idle);
+        assert!(f.is_settled());
+        assert_eq!(f.pill_op.value, 0.0);
+        assert_eq!(f.color_core, CALM_CORE);
+    }
+
+    #[test]
+    fn magnetic_proximity_pulls_and_settles_cleanly() {
+        let mut f = FerrofluidState::new_floating();
+        f.snap_idle();
+        f.update_magnetic_proximity(40.0, 20.0);
+        assert!(f.droop.target > 1.0);
+        assert!(f.offset_x.target > 3.0);
+        for _ in 0..60 {
+            f.step(1.0 / 60.0, 0.0, 14.0, false, None, ColorRgba::from_hex(0xFFFFFF, 1.0));
+        }
+        assert!(f.droop.value > 1.0);
+        assert!(f.offset_x.value > 3.0);
+        assert!(f.has_visual_effect());
+
+        f.clear_magnetic_proximity();
         for _ in 0..180 {
             f.step(1.0 / 60.0, 0.0, 14.0, false, None, ColorRgba::from_hex(0xFFFFFF, 1.0));
         }
         assert!(f.is_settled());
-        assert_eq!(f.color_core, CALM_CORE);
+        assert_eq!(f.droop.value, 0.0);
+        assert_eq!(f.offset_x.value, 0.0);
     }
 
     #[test]

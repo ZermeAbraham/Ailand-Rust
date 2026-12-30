@@ -21,6 +21,7 @@ pub(super) fn paint_glass_sheen(
     radius: f32,
     top_col: ColorRgba,
     bottom_col: ColorRgba,
+    shell_alpha: f32,
 ) -> Result<()> {
     if top_col.a <= 0.004 && bottom_col.a <= 0.004 {
         return Ok(());
@@ -34,7 +35,7 @@ pub(super) fn paint_glass_sheen(
             top: top_col,
             mid: ColorRgba::new(1.0, 1.0, 1.0, 0.0),
             bottom: bottom_col,
-            opacity: 1.0,
+            opacity: shell_alpha.clamp(0.0, 1.0),
             stroke_only: false,
         },
     )
@@ -49,10 +50,12 @@ pub(super) fn paint_reactive_album_aura(
     model: &IslandModel,
     theme: ThemeSpec,
     wash_bmp: Option<&CachedBitmap>,
+    shell_alpha: f32,
 ) -> Result<()> {
     if model.settings.aura_intensity == 0 {
         return Ok(());
     }
+    let sa = shell_alpha.clamp(0.0, 1.0);
     let intensity = (model.settings.aura_intensity as f32 / 100.0).clamp(0.0, 1.0);
     let int_gain = 0.18 + 1.05 * intensity.powf(0.85);
     let oled_scale = if model.theme == ThemeId::OledPure { 0.88 } else { 1.0 };
@@ -71,7 +74,8 @@ pub(super) fn paint_reactive_album_aura(
     let drive = (b * 0.62 + m * 0.30 + hi * 0.14).clamp(0.0, 1.0);
     let glow_scale = (AURA_MIN_OPACITY + (AURA_MAX_OPACITY - AURA_MIN_OPACITY) * drive)
         * int_gain
-        * oled_scale;
+        * oled_scale
+        * sa;
 
     if let Some(wb) = wash_bmp {
         let wash_opacity = if is_compact {
@@ -79,7 +83,7 @@ pub(super) fn paint_reactive_album_aura(
         } else {
             (0.14 + 0.10 * drive) * int_gain * oled_scale
         };
-        let op = wash_opacity.min(if is_compact { 0.52 } else { 0.30 });
+        let op = wash_opacity.min(if is_compact { 0.52 } else { 0.30 }) * sa;
         if let Some(ref bb) = wb.brush {
             paint_rounded_bitmap_cached(dc, &wb.bmp, bb, pill, radius, op);
         } else {
@@ -165,7 +169,7 @@ pub(super) fn paint_reactive_album_aura(
                 top: ColorRgba::new(0.027, 0.035, 0.055, 0.56),
                 mid: ColorRgba::new(0.031, 0.039, 0.062, 0.24),
                 bottom: ColorRgba::new(0.0, 0.0, 0.0, 0.0),
-                opacity: 1.0,
+                opacity: sa,
                 stroke_only: false,
             },
         )?;
@@ -176,7 +180,7 @@ pub(super) fn paint_reactive_album_aura(
         } else {
             0.0
         };
-        let exp_gain = 0.48 + 0.72 * intensity.powf(0.85);
+        let exp_gain = (0.48 + 0.72 * intensity.powf(0.85)) * sa;
         let bass_boost = 1.0 + 0.48 * b;
         brushes.fill_soft_spot(
             dc,
@@ -224,6 +228,7 @@ pub(super) fn paint_cursor_spotlight(
     radius: f32,
     cursor_dip: Option<(f32, f32)>,
     hover: f32,
+    shell_alpha: f32,
 ) -> Result<()> {
     if hover <= 0.02 {
         return Ok(());
@@ -241,7 +246,7 @@ pub(super) fn paint_cursor_spotlight(
         rad,
         rad,
         ColorRgba::new(1.0, 1.0, 1.0, 1.0),
-        0.065 * hover,
+        0.065 * hover * shell_alpha.clamp(0.0, 1.0),
     )
 }
 
@@ -258,13 +263,15 @@ pub(super) fn paint_double_rim(
     aura_bass: f32,
     aura_high: f32,
     intensity: f32,
+    shell_alpha: f32,
 ) -> Result<()> {
+    let sa = shell_alpha.clamp(0.0, 1.0);
     if theme.outer_rim.a > 0.01 {
         let outer = RectF::new(pill.x - 0.5, pill.y - 0.5, pill.w + 1.0, pill.h + 1.0);
         unsafe {
             dc.DrawRoundedRectangle(
                 &rounded_rect(outer, radius + 0.5),
-                set_color(brush, theme.outer_rim),
+                set_color(brush, theme.outer_rim.with_alpha(theme.outer_rim.a * sa)),
                 1.0,
                 None,
             );
@@ -297,7 +304,7 @@ pub(super) fn paint_double_rim(
             top: base_top,
             mid: base_top.with_alpha(0.42),
             bottom: theme.border_bottom.with_alpha(bottom_rel),
-            opacity: rim_opacity,
+            opacity: rim_opacity * sa,
             stroke_only: true,
         },
     )

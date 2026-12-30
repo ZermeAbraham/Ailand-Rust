@@ -272,6 +272,8 @@ impl IslandApp {
         }
         let state_ptr: *const std::cell::RefCell<AppState> = &*cell;
         unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize) };
+        let pointer_hook = super::pointer_hook::PointerHookGuard::install(state_ptr);
+        cell.borrow_mut().refresh_click_through_at_cursor();
 
         let mut msg = MSG::default();
         unsafe {
@@ -285,6 +287,7 @@ impl IslandApp {
             }
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         }
+        drop(pointer_hook);
         cell.borrow_mut().tray_ptr = 0;
         drop(cell);
         drop(tray);

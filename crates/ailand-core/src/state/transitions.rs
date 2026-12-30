@@ -12,7 +12,9 @@ use crate::motion::{
 };
 use crate::theme::{ColorRgba, ThemeId};
 
-use super::{FerroPhase, IslandModel, IslandState, ToastData, ToastKind, SPRING_FERRO};
+use super::{
+    FerroPhase, IslandModel, IslandState, ToastData, ToastKind, SPRING_FERRO, SPRING_FERRO_RETRACT,
+};
 
 impl IslandModel {
     /// Returns the rendered pill geometry with elastic hover pop-up, OLED burn-in shift,
@@ -79,7 +81,8 @@ impl IslandModel {
         }
         if !self.pill_spring.is_settled()
             || (self.state == IslandState::Peek
-                && matches!(self.ferro.phase, FerroPhase::Retracting))
+                && (matches!(self.ferro.phase, FerroPhase::Retracting)
+                    || self.ferro.pill_op.value > 0.02))
         {
             if self.pill_spring.w.value > QUICK_ASK_W + 40.0
                 || self.pill_spring.h.value > QUICK_ASK_H + 30.0
@@ -214,10 +217,16 @@ impl IslandModel {
         }
         let params = if prev == IslandState::Peek && next == IslandState::Compact {
             self.ferro.begin_drop();
+            let cx = self.stage_w_dip * 0.5 + self.ferro.offset_x.value;
+            let seed = PillGeometry {
+                rect: RectF::new((cx - 31.0).max(0.0), 0.0, 62.0, 20.0),
+                radius: 10.0,
+            };
+            self.pill_spring.snap(seed);
             SPRING_FERRO
         } else if next == IslandState::Peek {
             self.ferro.begin_retract();
-            SPRING_FERRO
+            SPRING_FERRO_RETRACT
         } else {
             self.ferro.snap_floating();
             match next {
@@ -268,7 +277,7 @@ impl IslandModel {
         self.hovered = hovered;
         let target = if hovered { 1.0 } else { 0.0 };
         self.hover_spring.set_target(target);
-        if matches!(self.state, IslandState::Compact | IslandState::Peek) {
+        if self.state == IslandState::Compact {
             self.hover_pop_spring.set_target(target);
         } else {
             self.hover_pop_spring.set_target(0.0);
@@ -448,7 +457,7 @@ impl IslandModel {
         let ferro_active = self.ferro.step(
             clamped_dt,
             pill_y,
-            (TOP_PAD_NORMAL * 0.72).max(10.0),
+            (TOP_PAD_NORMAL * 0.80).max(14.0),
             self.media.has_media && self.media.is_playing,
             self.media.aura_palette,
             self.effective_accent(),

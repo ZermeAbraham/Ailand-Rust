@@ -24,11 +24,11 @@ pub const EXPANDED_W: f32 = 524.0;
 pub const EXPANDED_H: f32 = 198.0;
 pub const EXPANDED_RADIUS: f32 = 24.0;
 
-pub const PEEK_W: f32 = 108.0;
-pub const PEEK_MEDIA_W: f32 = 124.0;
-pub const PEEK_H: f32 = 6.0;
-pub const PEEK_MEDIA_H: f32 = 6.0;
-pub const PEEK_RADIUS: f32 = 3.0;
+pub const PEEK_W: f32 = 56.0;
+pub const PEEK_MEDIA_W: f32 = 64.0;
+pub const PEEK_H: f32 = 14.0;
+pub const PEEK_MEDIA_H: f32 = 14.0;
+pub const PEEK_RADIUS: f32 = 7.0;
 
 pub const TOAST_W: f32 = 396.0;
 pub const TOAST_H: f32 = 52.0;
@@ -135,7 +135,7 @@ pub const fn state_pill_size(state: IslandState) -> (f32, f32, f32) {
 
 pub const fn stage_size_for_mode(mode: StageMode) -> (f32, f32) {
     match mode {
-        StageMode::TightPeek => (220.0, 44.0),
+        StageMode::TightPeek => (240.0, 76.0),
         StageMode::TightCompact => (
             COMPACT_W + 76.0 + HOVER_POP_W + SHADOW_MARGIN * 2.0,
             COMPACT_H + HOVER_POP_H + SHADOW_MARGIN * 2.0 + TOP_MARGIN,
@@ -167,7 +167,7 @@ pub fn compute_target_pill(state: IslandState, stage_w: f32, top_pad: f32) -> Pi
 pub const fn hover_pop_delta(state: IslandState, hover_pop: f32) -> (f32, f32, f32) {
     match state {
         IslandState::Compact => (16.0 * hover_pop, 5.0 * hover_pop, 1.5 * hover_pop),
-        IslandState::Peek => (8.0 * hover_pop, 1.5 * hover_pop, 0.0),
+        IslandState::Peek => (0.0, 0.0, 0.0),
         IslandState::Expanded
         | IslandState::Onboarding
         | IslandState::QuickAsk

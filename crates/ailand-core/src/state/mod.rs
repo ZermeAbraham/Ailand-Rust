@@ -12,8 +12,8 @@ use crate::converter::QuickCalcResult;
 use crate::theme::ColorRgba;
 
 pub use ferrofluid::{
-    AilandReactiveConfig, FerroPhase, FerrofluidState, AILAND_REACTIVE_CONFIG, SPRING_FERRO,
-    SPRING_FERRO_RETRACT,
+    AilandReactiveConfig, FerroPhase, FerrofluidState, AILAND_REACTIVE_CONFIG, FERRO_BREAK_DIST,
+    FERRO_MAG_DIST, SPRING_FERRO, SPRING_FERRO_RETRACT,
 };
 pub use model::IslandModel;
 

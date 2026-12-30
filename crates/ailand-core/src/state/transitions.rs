@@ -13,7 +13,8 @@ use crate::motion::{
 use crate::theme::{ColorRgba, ThemeId};
 
 use super::{
-    FerroPhase, IslandModel, IslandState, ToastData, ToastKind, SPRING_FERRO, SPRING_FERRO_RETRACT,
+    FerroPhase, IslandModel, IslandState, ToastData, ToastKind, FERRO_BREAK_DIST, SPRING_FERRO,
+    SPRING_FERRO_RETRACT,
 };
 
 impl IslandModel {
@@ -457,7 +458,7 @@ impl IslandModel {
         let ferro_active = self.ferro.step(
             clamped_dt,
             pill_y,
-            (TOP_PAD_NORMAL * 0.80).max(14.0),
+            FERRO_BREAK_DIST,
             self.media.has_media && self.media.is_playing,
             self.media.aura_palette,
             self.effective_accent(),

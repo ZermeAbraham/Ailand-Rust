@@ -85,6 +85,7 @@ pub use smooth::{
 };
 pub use state::{
     AilandReactiveConfig, FerroPhase, FerrofluidState, IslandModel, IslandState, QuickAskHit,
-    QuickAskModel, ToastData, ToastKind, AILAND_REACTIVE_CONFIG, SPRING_FERRO,
+    QuickAskModel, ToastData, ToastKind, AILAND_REACTIVE_CONFIG, FERRO_BREAK_DIST, FERRO_MAG_DIST,
+    SPRING_FERRO,
 };
 pub use theme::{theme_spec, ColorRgba, ThemeId, ThemeSpec};

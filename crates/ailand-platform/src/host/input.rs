@@ -21,8 +21,8 @@ use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, LoadCursorW, SetCurs
 use super::drag_out::{is_ctrl_down, resolve_shelf_mouse_down, PendingDrag, ShelfDragCandidate};
 use super::AppState;
 
-fn in_top_hover_corridor(pill: RectF, px: f32, py: f32) -> bool {
-    px >= pill.x - 16.0 && px <= pill.right() + 16.0 && py >= 0.0 && py <= pill.bottom()
+fn in_top_hover_bridge(pill: RectF, px: f32, py: f32) -> bool {
+    px >= pill.x + 6.0 && px <= pill.right() - 6.0 && py >= 0.0 && py <= pill.y + 2.0
 }
 
 impl AppState {
@@ -70,14 +70,12 @@ impl AppState {
         if rounded_rect_contains(pill.rect, pill.radius, px, py) {
             return true;
         }
-        if self.model.state == IslandState::Compact {
-            let wake_bridge = self.model.peek_hover_wake
-                || self.peek_wake_until.is_some_and(|t| Instant::now() < t);
-            return wake_bridge
-                && px >= pill.rect.x + 8.0
-                && px <= pill.rect.right() - 8.0
-                && py >= 0.0
-                && py <= pill.rect.y + 2.0;
+        if matches!(self.model.state, IslandState::Compact | IslandState::Expanded) {
+            let bridge_active = self.model.hovered
+                || self.model.peek_hover_wake
+                || self.peek_wake_until.is_some_and(|t| Instant::now() < t)
+                || !self.model.pill_spring.is_settled();
+            return bridge_active && in_top_hover_bridge(pill.rect, px, py);
         }
         false
     }
@@ -333,7 +331,7 @@ impl AppState {
             || self.model.peek_hover_wake
             || self.peek_wake_until.is_some_and(|t| Instant::now() < t)
             || !self.model.pill_spring.is_settled())
-            && in_top_hover_corridor(pill.rect, px, py);
+            && in_top_hover_bridge(pill.rect, px, py);
         let inside = rounded_rect_contains(pill.rect, pill.radius, px, py) || in_corridor;
         if inside {
             let prev_hand = self.desired_cursor_is_hand();

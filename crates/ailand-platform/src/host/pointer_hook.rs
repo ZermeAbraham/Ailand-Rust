@@ -102,9 +102,14 @@ impl AppState {
             if !self.model.drag_active {
                 self.set_click_through(true);
             }
-            if self.peek_in_hitbox || self.peek_prox_active || self.peek_dwell_armed {
+            if self.peek_in_hitbox
+                || self.peek_prox_active
+                || self.peek_dwell_armed
+                || self.peek_rearm_needed
+            {
                 self.peek_in_hitbox = false;
                 self.peek_prox_active = false;
+                self.peek_rearm_needed = false;
                 self.cancel_peek_dwell();
                 if self.model.ferro.phase == FerroPhase::Tension {
                     self.model.ferro.cancel_tension();
@@ -128,6 +133,10 @@ impl AppState {
             let dy = py.max(0.0);
 
             if in_hb {
+                if self.peek_rearm_needed {
+                    self.peek_in_hitbox = false;
+                    return;
+                }
                 self.peek_in_hitbox = true;
                 self.peek_prox_active = false;
                 if !self.peek_dwell_armed && self.model.ferro.phase != FerroPhase::Dropping {
@@ -138,6 +147,7 @@ impl AppState {
                 self.sync_anim_timer();
             } else {
                 let mut changed = false;
+                self.peek_rearm_needed = false;
                 if self.peek_in_hitbox
                     || self.peek_dwell_armed
                     || self.model.ferro.phase == FerroPhase::Tension

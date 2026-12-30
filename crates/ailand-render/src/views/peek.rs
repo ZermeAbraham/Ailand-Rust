@@ -1,7 +1,10 @@
 //! Reactive OLED top-edge filament and ferrofluid Bézier pinch-off transition (`IslandState::Peek`).
 //! Zero `dc.PushLayer` calls; settles to 0 FPS when idle without active audio.
 
-use ailand_core::{ColorRgba, FerroPhase, IslandModel, RectF, AILAND_REACTIVE_CONFIG, TOP_PAD_NORMAL};
+use ailand_core::{
+    ColorRgba, FerroPhase, IslandModel, RectF, AILAND_REACTIVE_CONFIG, FERRO_BREAK_DIST,
+    FERRO_MAG_DIST,
+};
 use windows::Win32::Graphics::Direct2D::{
     ID2D1DeviceContext, ID2D1Factory1, ID2D1SolidColorBrush, ID2D1StrokeStyle,
     D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
@@ -64,8 +67,8 @@ pub(super) fn paint_oled_filament_and_ferrofluid(
     }
 
     // Layer C: Dynamic Ferrofluid liquid neck during drop or retract
-    let break_dist = (TOP_PAD_NORMAL * 0.80).max(14.0);
-    let mag_dist = (TOP_PAD_NORMAL * 0.92).max(16.0);
+    let break_dist = FERRO_BREAK_DIST;
+    let mag_dist = FERRO_MAG_DIST;
     let mut neck_drawn = false;
 
     if model.ferro.phase == FerroPhase::Dropping

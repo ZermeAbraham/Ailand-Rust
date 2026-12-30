@@ -44,7 +44,7 @@ pub const HOVER_POP_H: f32 = 6.0;
 pub const OVERSHOOT_PAD: f32 = 34.0;
 pub const TOP_MARGIN: f32 = 8.0;
 /// Unified top padding inside the stage HWND so `hwnd.y == screen.top` for ALL `StageMode`s.
-pub const TOP_PAD_NORMAL: f32 = TOP_MARGIN + SHADOW_MARGIN;
+pub const TOP_PAD_NORMAL: f32 = 12.0;
 
 /// Explicit HWND stage size category to guarantee morphs are never clipped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

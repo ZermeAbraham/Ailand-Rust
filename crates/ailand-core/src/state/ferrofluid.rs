@@ -18,12 +18,15 @@ pub struct AilandReactiveConfig {
 pub const AILAND_REACTIVE_CONFIG: AilandReactiveConfig = AilandReactiveConfig {
     filament_brightness: 1.05,
     music_reactivity: 1.20,
-    gap_y_px: 14.0,
+    gap_y_px: 12.0,
     dwell_time_ms: 100,
     spring_stiffness: 350.0,
     spring_damping: 25.0,
     hitbox_size: (108.0, 7.0),
 };
+
+pub const FERRO_BREAK_DIST: f32 = 10.0;
+pub const FERRO_MAG_DIST: f32 = 11.2;
 
 pub const SPRING_FERRO: SpringParams = SpringParams {
     stiffness: AILAND_REACTIVE_CONFIG.spring_stiffness,

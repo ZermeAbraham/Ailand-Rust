@@ -102,9 +102,11 @@ impl AppState {
         }
         if next == IslandState::Peek {
             self.model.peek_hover_wake = false;
+            self.peek_rearm_needed = true;
         } else {
             self.peek_in_hitbox = false;
             self.peek_prox_active = false;
+            self.peek_rearm_needed = false;
             self.cancel_peek_dwell();
         }
         self.refresh_telemetry();

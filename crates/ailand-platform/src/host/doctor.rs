@@ -157,6 +157,15 @@ pub(super) fn run_doctor() -> String {
         crate::services::is_startup_enabled()
     ));
 
+    // Privacy (read-only)
+    let (mic_apps, cam_apps) = crate::services::scan_current_privacy_apps();
+    let (has_mic, mic_muted) = crate::services::query_system_mic_mute();
+    lines.push(format!(
+        "PRIVACY | has_mic={has_mic} | mic_muted={mic_muted} | mic_apps={} | cam_apps={}",
+        mic_apps.len(),
+        cam_apps.len()
+    ));
+
     // Memory snapshot
     let mem = crate::telemetry::sample_memory();
     lines.push(format!(

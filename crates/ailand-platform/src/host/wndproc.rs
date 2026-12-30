@@ -23,8 +23,8 @@ use crate::tray::{show_context_menu, TrayIcon, CMD_TOGGLE_EXPAND, WM_APP_TRAY};
 use super::{
     AppState, WM_APP_ASYNC_TOAST, WM_APP_BT_BATTERY, WM_APP_CLIP_CAPTURED, WM_APP_DISCORD,
     WM_APP_DND, WM_APP_DOWNLOAD, WM_APP_GAME_STATE, WM_APP_IMAP, WM_APP_LAUNCH, WM_APP_MEDIA,
-    WM_APP_NOTIFICATION, WM_APP_QUICK_ASK, WM_APP_SCREENSHOT, WM_APP_SETTINGS,
-    WM_APP_SMOOTH_BRIDGE, WM_APP_WEATHER,
+    WM_APP_NOTIFICATION, WM_APP_OSD, WM_APP_PRIVACY, WM_APP_QUICK_ASK, WM_APP_SCREENSHOT,
+    WM_APP_SETTINGS, WM_APP_SMOOTH_BRIDGE, WM_APP_WEATHER,
 };
 
 const WM_ACTIVATE_MSG: u32 = 0x0006;
@@ -120,30 +120,15 @@ unsafe extern "system" fn wnd_proc(
         let cell = unsafe { &*ptr };
         // Handle modal/reentrant calls (`DoDragDrop`, `TrackPopupMenu`) AFTER releasing `RefCell` borrow!
         if msg == WM_RBUTTONUP {
-            let (st, th, dmode, hide_on_game) = {
+            let (st, th) = {
                 let Ok(app) = cell.try_borrow() else {
                     return LRESULT(0);
                 };
-                (
-                    app.model.state,
-                    app.model.theme,
-                    app.discord_toast_mode,
-                    app.model.settings.game_mode_hide_island,
-                )
+                (app.model.state, app.model.theme)
             };
-            if st == IslandState::Toast && dmode != 0 {
+            if st == IslandState::Toast {
                 if let Ok(mut app) = cell.try_borrow_mut() {
-                    app.stop_discord_topmost();
-                    app.discord_toast_mode = 0;
-                    let in_game = app.game_tracker.as_ref().is_some_and(|gt| {
-                        matches!(gt.current_state(), ailand_gaming::ForegroundKind::Game(_))
-                    });
-                    if in_game && hide_on_game {
-                        app.hide_island_for_game();
-                    } else {
-                        let back = app.idle_return_state();
-                        app.transition_to(back);
-                    }
+                    app.dismiss_active_toast();
                 }
                 return LRESULT(0);
             }
@@ -255,9 +240,13 @@ unsafe extern "system" fn wnd_proc(
             WM_APP_SMOOTH_BRIDGE => { app.on_smooth_bridge_events(); return LRESULT(0); }
             WM_APP_BT_BATTERY => { app.on_bt_battery_events(); return LRESULT(0); }
             WM_APP_CLIP_CAPTURED => { app.on_clip_captured_ready(); return LRESULT(0); }
+            WM_APP_PRIVACY => { app.on_privacy_events(); return LRESULT(0); }
+            WM_APP_OSD => { app.on_osd_events(); return LRESULT(0); }
             WM_INPUT_MSG => { app.on_raw_input(lparam); return LRESULT(0); }
             WM_POWERBROADCAST_MSG => {
-                if wparam.0 == PBT_APMPOWERSTATUSCHANGE {
+                if wparam.0 == crate::services::PBT_POWERSETTINGCHANGE {
+                    app.on_brightness_broadcast(lparam.0);
+                } else if wparam.0 == PBT_APMPOWERSTATUSCHANGE {
                     app.on_power_broadcast();
                 } else if wparam.0 == PBT_APMRESUMEAUTOMATIC || wparam.0 == PBT_APMRESUMESUSPEND {
                     if let Some(ref im) = app.imap_watcher {
@@ -382,6 +371,10 @@ unsafe extern "system" fn wnd_proc(
             }
             m if m != 0 && m == ailand_guard_msg() => {
                 app.on_guard_ipc_event();
+                return LRESULT(0);
+            }
+            m if m != 0 && m == crate::services::ailand_live_activity_msg() => {
+                app.on_live_activity_ipc();
                 return LRESULT(0);
             }
             m if m != 0 && m == ailand_wake_msg() => {

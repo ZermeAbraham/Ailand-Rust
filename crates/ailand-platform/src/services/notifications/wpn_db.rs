@@ -1,6 +1,7 @@
 //! Passive read-only monitor for Windows `wpndatabase.db` (zero COM/WinRT polling).
 //! Watches `%LOCALAPPDATA%\Microsoft\Windows\Notifications\` with persistent overlapped
-//! `ReadDirectoryChangesW` and checks `GetFileAttributesExW` file stamps before touching SQLite.
+//! `ReadDirectoryChangesW` and inspects the SQLite WAL-index `-shm` header + `.db` change
+//! counter in RAM so commits are caught in sub-second latency without opening SQLite idle.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -16,10 +17,11 @@ use windows::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_IO_PENDING, HANDLE, WAIT_OBJECT_0,
 };
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, GetFileAttributesExW, GetFileExInfoStandard, ReadDirectoryChangesW,
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED, FILE_LIST_DIRECTORY,
-    FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE, FILE_SHARE_DELETE, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, OPEN_EXISTING, WIN32_FILE_ATTRIBUTE_DATA,
+    CreateFileW, GetFileAttributesExW, GetFileExInfoStandard, ReadDirectoryChangesW, ReadFile,
+    FILE_ATTRIBUTE_NORMAL, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ,
+    FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE,
+    FILE_NOTIFY_CHANGE_SIZE, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    WIN32_FILE_ATTRIBUTE_DATA,
 };
 use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows::Win32::System::Threading::{
@@ -30,10 +32,18 @@ use super::{post_notify, IncomingNotification, NotificationEvent};
 
 const FILETIME_EPOCH_OFFSET: i64 = 11_644_473_600;
 const TICKS_PER_SEC: i64 = 10_000_000;
-const STAMP_FALLBACK_ACTIVE_MS: u32 = 1_500;
+const STAMP_FALLBACK_FAST_MS: u32 = 350;
+const STAMP_FALLBACK_NORMAL_MS: u32 = 1_500;
 
-type FileStamp = (u64, u64); // (file_size, last_write_filetime)
-type DbStamp = (FileStamp, Option<FileStamp>);
+type FileStamp = (u64, u64);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WpnCommitStamp {
+    shm_hdr: Option<(u32, u32, u32, u32)>, // (mx_frame, cksum0, cksum1, n_backfill)
+    db_change_counter: Option<u32>,
+    db_meta: Option<FileStamp>,
+    wal_meta: Option<FileStamp>,
+}
 
 fn fnv1a_64(bytes: &[u8]) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
@@ -74,10 +84,53 @@ fn file_stamp(path: &Path) -> Option<FileStamp> {
     Some((size, mtime))
 }
 
-fn read_stamp(db_path: &Path) -> Option<DbStamp> {
-    let main = file_stamp(db_path)?;
-    let wal = file_stamp(&db_path.with_extension("db-wal"));
-    Some((main, wal))
+fn read_prefix_bytes<const N: usize>(path: &Path) -> Option<[u8; N]> {
+    let mut wide: Vec<u16> = path.to_string_lossy().encode_utf16().collect();
+    wide.push(0);
+    let h = unsafe {
+        CreateFileW(
+            PCWSTR(wide.as_ptr()),
+            FILE_GENERIC_READ.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            None,
+        )
+        .ok()?
+    };
+    let mut buf = [0u8; N];
+    let mut read = 0u32;
+    let ok = unsafe { ReadFile(h, Some(&mut buf), Some(&mut read), None) };
+    unsafe {
+        let _ = CloseHandle(h);
+    }
+    (ok.is_ok() && (read as usize) >= N).then_some(buf)
+}
+
+fn u32_le(b: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
+}
+
+fn u32_be(b: &[u8], off: usize) -> u32 {
+    u32::from_be_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
+}
+
+fn read_stamp(db_path: &Path) -> Option<WpnCommitStamp> {
+    let shm_hdr = read_prefix_bytes::<104>(&db_path.with_extension("db-shm"))
+        .map(|b| (u32_le(&b, 16), u32_le(&b, 24), u32_le(&b, 28), u32_le(&b, 96)));
+    let db_change_counter = read_prefix_bytes::<28>(db_path).map(|b| u32_be(&b, 24));
+    let db_meta = file_stamp(db_path);
+    let wal_meta = file_stamp(&db_path.with_extension("db-wal"));
+    if shm_hdr.is_none() && db_meta.is_none() {
+        return None;
+    }
+    Some(WpnCommitStamp {
+        shm_hdr,
+        db_change_counter,
+        db_meta,
+        wal_meta,
+    })
 }
 
 fn friendly_app_name(aumid: &str) -> String {
@@ -108,10 +161,12 @@ fn now_filetime_ticks() -> i64 {
     (secs + FILETIME_EPOCH_OFFSET) * TICKS_PER_SEC
 }
 
-/// Scans `wpndatabase.db` strictly read-only. Returns `None` if schema/file is inaccessible.
+/// Incremental read-only scan of `wpndatabase.db`. On `emit == true`, only fetches rows with
+/// `Id > last_max_id` (resetting to 0 if the DB shrank/recycled IDs).
 fn scan_wpn_db(
     db_path: &Path,
     seen_sigs: &mut HashMap<i64, u64>,
+    last_max_id: &mut i64,
     emit: bool,
     hwnd_raw: isize,
     notify_msg: u32,
@@ -119,12 +174,31 @@ fn scan_wpn_db(
 ) -> Option<()> {
     let db = WinSqlite::open_readonly(db_path)?;
     let now_ft = now_filetime_ticks();
+
+    let mut db_max_id = 0i64;
+    if let Some(mstmt) = db.prepare("SELECT coalesce(MAX(Id), 0) FROM Notification;") {
+        if mstmt.step() == SQLITE_ROW {
+            db_max_id = mstmt.col_int64(0);
+        }
+    }
+    if db_max_id < *last_max_id {
+        *last_max_id = 0;
+        seen_sigs.clear();
+    }
+    if emit && db_max_id <= *last_max_id {
+        return Some(());
+    }
+
+    let since_id = if emit { *last_max_id } else { 0 };
     let stmt = db.prepare(
         "SELECT n.Id, n.Payload, h.PrimaryId FROM Notification n \
          JOIN NotificationHandler h ON h.RecordId = n.HandlerId \
-         WHERE n.Type = 'toast' AND (coalesce(n.ExpiryTime, 0) = 0 OR n.ExpiryTime > ?1);",
+         WHERE n.Type = 'toast' AND n.Id > ?1 \
+           AND (coalesce(n.ExpiryTime, 0) = 0 OR n.ExpiryTime > ?2) \
+         ORDER BY n.Id ASC;",
     )?;
-    stmt.bind_int64(1, now_ft);
+    stmt.bind_int64(1, since_id);
+    stmt.bind_int64(2, now_ft);
 
     let mut rows: Vec<(i64, String, String)> = Vec::new();
     while stmt.step() == SQLITE_ROW {
@@ -133,8 +207,9 @@ fn scan_wpn_db(
     drop(stmt);
 
     let mut emitted_any = false;
-    let mut fresh_sigs = HashMap::with_capacity(rows.len());
+    let mut next_max_id = (*last_max_id).max(db_max_id);
     for (id, payload, aumid) in rows {
+        next_max_id = next_max_id.max(id);
         let vals = if payload.contains('{') {
             read_notification_data(&db, id)
         } else {
@@ -147,7 +222,6 @@ fn scan_wpn_db(
         let app_name = friendly_app_name(&aumid);
         let sig_input = format!("{aumid}\0{title}\0{body}");
         let sig = fnv1a_64(sig_input.as_bytes());
-        fresh_sigs.insert(id, sig);
         if seen_sigs.get(&id).copied() == Some(sig) {
             continue;
         }
@@ -162,8 +236,10 @@ fn scan_wpn_db(
             emitted_any = true;
         }
     }
-    if seen_sigs.len() > 500 {
-        *seen_sigs = fresh_sigs;
+    *last_max_id = next_max_id;
+    if seen_sigs.len() > 512 {
+        let cutoff = next_max_id.saturating_sub(256);
+        seen_sigs.retain(|&id, _| id >= cutoff);
     }
     if emitted_any {
         post_notify(hwnd_raw, notify_msg);
@@ -196,7 +272,7 @@ fn arm_dir_watch(hd: HANDLE, ie: HANDLE, buf: &mut [u32], ov: &mut OVERLAPPED) -
             buf.as_mut_ptr().cast(),
             std::mem::size_of_val(buf) as u32,
             false,
-            FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_SIZE,
+            FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_SIZE,
             Some(&mut ret),
             Some(ov),
             None,
@@ -213,13 +289,15 @@ pub(super) fn run_wpndb_loop(
     stop_event: HANDLE,
     wake_event: HANDLE,
     suspended: &Arc<AtomicBool>,
+    fast_poll: &Arc<AtomicBool>,
     tx: &Sender<NotificationEvent>,
 ) -> bool {
     let Some(db_path) = wpndb_path() else {
         return false;
     };
     let mut seen_sigs: HashMap<i64, u64> = HashMap::new();
-    if scan_wpn_db(&db_path, &mut seen_sigs, false, hwnd_raw, notify_msg, tx).is_none() {
+    let mut last_max_id = 0i64;
+    if scan_wpn_db(&db_path, &mut seen_sigs, &mut last_max_id, false, hwnd_raw, notify_msg, tx).is_none() {
         return false;
     }
 
@@ -259,7 +337,7 @@ pub(super) fn run_wpndb_loop(
     }
 
     let _ = tx.send(NotificationEvent::AccessStatus("Lectura local OK".into()));
-    let _ = tx.send(NotificationEvent::Status("Notificaciones activas (wpndatabase pasivo)".into()));
+    let _ = tx.send(NotificationEvent::Status("Notificaciones activas (wpndatabase rápido)".into()));
     post_notify(hwnd_raw, notify_msg);
 
     let mut last_stamp = read_stamp(&db_path);
@@ -267,13 +345,17 @@ pub(super) fn run_wpndb_loop(
 
     loop {
         let is_suspended = suspended.load(Ordering::Relaxed);
+        let wait_ms = if fast_poll.load(Ordering::Relaxed) {
+            STAMP_FALLBACK_FAST_MS
+        } else {
+            STAMP_FALLBACK_NORMAL_MS
+        };
         let wait_res = if is_suspended {
-            // Zero wakeups while hidden/in-game; leave ReadDirectoryChangesW armed.
             let handles = [stop_event, wake_event];
             unsafe { WaitForMultipleObjects(&handles, false, INFINITE) }
         } else {
             let handles = [stop_event, wake_event, io_event];
-            unsafe { WaitForMultipleObjects(&handles, false, STAMP_FALLBACK_ACTIVE_MS) }
+            unsafe { WaitForMultipleObjects(&handles, false, wait_ms) }
         };
 
         if wait_res == WAIT_OBJECT_0 {
@@ -285,7 +367,7 @@ pub(super) fn run_wpndb_loop(
                 let cur_stamp = read_stamp(&db_path);
                 if cur_stamp.is_some() && cur_stamp != last_stamp {
                     last_stamp = cur_stamp;
-                    if scan_wpn_db(&db_path, &mut seen_sigs, true, hwnd_raw, notify_msg, tx).is_none() {
+                    if scan_wpn_db(&db_path, &mut seen_sigs, &mut last_max_id, true, hwnd_raw, notify_msg, tx).is_none() {
                         fallback_to_winrt = true;
                         break;
                     }
@@ -301,14 +383,22 @@ pub(super) fn run_wpndb_loop(
                 fallback_to_winrt = true;
                 break;
             }
+            // Always scan immediately on a kernel dir event (never drop due to cached NTFS mtime).
+            last_stamp = read_stamp(&db_path);
+            let emit = !suspended.load(Ordering::Relaxed);
+            if scan_wpn_db(&db_path, &mut seen_sigs, &mut last_max_id, emit, hwnd_raw, notify_msg, tx).is_none() {
+                fallback_to_winrt = true;
+                break;
+            }
+            continue;
         }
 
-        // Timeout or dir change: compare lightweight GetFileAttributesExW stamp before touching SQLite.
+        // Timeout fallback: inspect WAL-index `-shm` header in RAM before touching SQLite.
         let cur_stamp = read_stamp(&db_path);
         if cur_stamp.is_some() && cur_stamp != last_stamp {
             last_stamp = cur_stamp;
             let emit = !suspended.load(Ordering::Relaxed);
-            if scan_wpn_db(&db_path, &mut seen_sigs, emit, hwnd_raw, notify_msg, tx).is_none() {
+            if scan_wpn_db(&db_path, &mut seen_sigs, &mut last_max_id, emit, hwnd_raw, notify_msg, tx).is_none() {
                 fallback_to_winrt = true;
                 break;
             }

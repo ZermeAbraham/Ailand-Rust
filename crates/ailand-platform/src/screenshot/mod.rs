@@ -29,7 +29,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::monitor::MonitorMetrics;
 
-use self::capture::{capture_screen_pbgra, enumerate_visible_windows_for_screen};
+pub use self::capture::capture_screen_pbgra;
+use self::capture::enumerate_visible_windows_for_screen;
 pub use pin::PinImageWindow;
 
 pub enum ScreenshotEvent {

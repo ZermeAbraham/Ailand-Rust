@@ -52,8 +52,21 @@ impl AppState {
         }
         match self.model.state {
             IslandState::Toast => {
-                if self.model.toast.as_ref().is_some_and(|t| t.kind == ailand_core::ToastKind::Otp) {
+                let kind = self.model.toast.as_ref().map(|t| t.kind);
+                if kind == Some(ailand_core::ToastKind::Otp) {
                     self.paste_active_otp_now();
+                } else if kind == Some(ailand_core::ToastKind::Osd) {
+                    self.handle_osd_click();
+                } else if kind == Some(ailand_core::ToastKind::SmartClip) {
+                    self.execute_active_smart_clip();
+                } else if let Some((exe, _mb)) = self.pending_ram_suggest.take() {
+                    let closed = super::quick_ask_v2::close_app_gracefully_by_exe(&exe);
+                    let msg = if closed > 0 {
+                        format!("Solicitud de cierre enviada a {exe}")
+                    } else {
+                        format!("{exe} ya no tenía ventanas activas")
+                    };
+                    self.trigger_toast("Asistente RAM", &msg, 2.4);
                 } else if self.discord_toast_mode == 1 {
                     self.stop_discord_topmost();
                     self.discord_toast_mode = 0;
@@ -119,7 +132,20 @@ impl AppState {
                 }
             }
             IslandState::Compact => {
-                if self.model.media.has_media && pill.rect.w >= 180.0 {
+                let has_media_layout = self.model.media.has_media && pill.rect.w >= 180.0;
+                if let Some(pr) = ailand_core::compact_privacy_hit_rect(
+                    pill.rect,
+                    has_media_layout,
+                    &self.model.privacy,
+                ) {
+                    if rounded_rect_contains(pr, 11.0, px, py)
+                        && self.model.privacy.can_toggle_mute_from_compact()
+                    {
+                        self.toggle_mic_mute_now();
+                        return;
+                    }
+                }
+                if has_media_layout {
                     let art_rect = RectF::new(pill.rect.x + 8.0, pill.rect.center_y() - 13.0, 26.0, 26.0);
                     if rounded_rect_contains(art_rect, 13.0, px, py) {
                         self.handle_media_action(ExpandedAction::MediaFocusApp);
@@ -208,6 +234,7 @@ impl AppState {
             }
             ExpandedAction::OpenGameBar => self.toggle_gamebar(GameBarTab::Utilities),
             ExpandedAction::OpenSettings => self.open_settings_window(),
+            ExpandedAction::ToggleMicMute => self.toggle_mic_mute_now(),
             other => {
                 let prev_state = self.model.state;
                 self.model.handle_expanded_action(other);

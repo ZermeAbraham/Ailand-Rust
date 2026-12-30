@@ -278,18 +278,22 @@ impl ClipboardService {
         storage.list_clipboard_items(filter)
     }
 
+    pub fn copy_text_to_clipboard(&mut self, hwnd: HWND, text: &str) -> bool {
+        if text.is_empty() {
+            return false;
+        }
+        self.set_ignore_hash(sha256_hex(text.as_bytes()));
+        let mut wide: Vec<u16> = text.encode_utf16().collect();
+        wide.push(0);
+        let bytes: Vec<u8> = wide.iter().flat_map(|c| c.to_le_bytes()).collect();
+        let Some(_guard) = ClipboardGuard::open(hwnd) else { return false };
+        unsafe { if EmptyClipboard().is_err() { return false; } }
+        write_global_bytes(CF_UNICODETEXT, &bytes)
+    }
+
     pub fn copy_item_to_clipboard(&mut self, hwnd: HWND, item: &ClipboardItem) -> bool {
         match item.kind {
-            ClipboardItemKind::Text => {
-                if item.content_text.is_empty() { return false; }
-                self.set_ignore_hash(sha256_hex(item.content_text.as_bytes()));
-                let mut wide: Vec<u16> = item.content_text.encode_utf16().collect();
-                wide.push(0);
-                let bytes: Vec<u8> = wide.iter().flat_map(|c| c.to_le_bytes()).collect();
-                let Some(_guard) = ClipboardGuard::open(hwnd) else { return false };
-                unsafe { if EmptyClipboard().is_err() { return false; } }
-                write_global_bytes(CF_UNICODETEXT, &bytes)
-            }
+            ClipboardItemKind::Text => self.copy_text_to_clipboard(hwnd, &item.content_text),
             ClipboardItemKind::Image => {
                 let path = Path::new(&item.image_path);
                 if item.image_path.is_empty() || !path.exists() { return false; }

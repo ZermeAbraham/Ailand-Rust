@@ -144,15 +144,48 @@ fn post_notify(hwnd_raw: isize, msg: u32) {
     }
 }
 
-fn build_request_body(prompt: &str, max_tokens: u32, thinking_level: Option<&str>) -> String {
-    let escaped = json_escape(prompt.trim());
+fn truncate_chars(s: &str, max_chars: usize) -> &str {
+    match s.char_indices().nth(max_chars) {
+        Some((idx, _)) => &s[..idx],
+        None => s,
+    }
+}
+
+fn build_request_body_turns(
+    history: &[(String, String)],
+    prompt: &str,
+    max_tokens: u32,
+    thinking_level: Option<&str>,
+) -> String {
+    let mut contents = String::with_capacity(256);
+    contents.push('[');
+    let mut first = true;
+    let skip = history.len().saturating_sub(5);
+    for (u, m) in history.iter().skip(skip) {
+        if !first {
+            contents.push(',');
+        }
+        first = false;
+        let eu = json_escape(truncate_chars(u.trim(), 1200));
+        let em = json_escape(truncate_chars(m.trim(), 1200));
+        contents.push_str(&format!(
+            r#"{{"role":"user","parts":[{{"text":"{eu}"}}]}},{{"role":"model","parts":[{{"text":"{em}"}}]}}"#
+        ));
+    }
+    if !first {
+        contents.push(',');
+    }
+    let escaped = json_escape(truncate_chars(prompt.trim(), 6000));
+    contents.push_str(&format!(
+        r#"{{"role":"user","parts":[{{"text":"{escaped}"}}]}}]"#
+    ));
     if let Some(level) = thinking_level {
         format!(
-            r#"{{"contents":[{{"role":"user","parts":[{{"text":"{escaped}"}}]}}],"generationConfig":{{"maxOutputTokens":{max_tokens},"thinkingConfig":{{"thinkingLevel":"{level}"}}}}}}"#
+            r#"{{"contents":{contents},"generationConfig":{{"maxOutputTokens":{max_tokens},"thinkingConfig":{{"thinkingLevel":"{level}"}}}}}}"#
         )
     } else {
         format!(
-            r#"{{"contents":[{{"role":"user","parts":[{{"text":"{escaped}"}}]}}],"generationConfig":{{"maxOutputTokens":{max_tokens}}}}}"#
+            r#"{{"contents":{contents},"generationConfig":{{"maxOutputTokens":{max_tokens}}}}}"#
         )
     }
 }
@@ -166,11 +199,24 @@ pub fn spawn_gemini_sse(
     hwnd_raw: isize,
     notify_msg: u32,
 ) {
+    spawn_gemini_sse_turns(api_key, Vec::new(), prompt, cancel, tx, hwnd_raw, notify_msg);
+}
+
+/// Spawns a cancellable multi-turn streaming Gemini request (up to 5 ephemeral prior turns).
+pub fn spawn_gemini_sse_turns(
+    api_key: String,
+    history: Vec<(String, String)>,
+    prompt: String,
+    cancel: Arc<GeminiCancel>,
+    tx: Sender<GeminiStreamEvent>,
+    hwnd_raw: isize,
+    notify_msg: u32,
+) {
     let _ = thread::Builder::new()
         .name("ailand-gemini".into())
         .stack_size(256 * 1024)
         .spawn(move || {
-            let res = run_gemini_sse(&api_key, &prompt, &cancel, &tx, hwnd_raw, notify_msg);
+            let res = run_gemini_sse(&api_key, &history, &prompt, &cancel, &tx, hwnd_raw, notify_msg);
             if let Err(err) = res {
                 if !cancel.is_cancelled() {
                     let _ = tx.send(GeminiStreamEvent::Error(err));
@@ -180,8 +226,10 @@ pub fn spawn_gemini_sse(
         });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn attempt_model_with_fallback(
     key: &str,
+    history: &[(String, String)],
     prompt: &str,
     model: &str,
     thinking_level: Option<&str>,
@@ -189,15 +237,16 @@ fn attempt_model_with_fallback(
     cancel: &GeminiCancel,
     on_chunk: &mut impl FnMut(String),
 ) -> Result<AttemptOutcome, String> {
-    let out = run_single_model_sse(key, prompt, model, thinking_level, max_tokens, cancel, on_chunk)?;
+    let out = run_single_model_sse(key, history, prompt, model, thinking_level, max_tokens, cancel, on_chunk)?;
     if matches!(out, AttemptOutcome::RetryWithoutThinking) && thinking_level.is_some() {
-        return run_single_model_sse(key, prompt, model, None, max_tokens, cancel, on_chunk);
+        return run_single_model_sse(key, history, prompt, model, None, max_tokens, cancel, on_chunk);
     }
     Ok(out)
 }
 
 fn run_gemini_sse(
     api_key: &str,
+    history: &[(String, String)],
     prompt: &str,
     cancel: &GeminiCancel,
     tx: &Sender<GeminiStreamEvent>,
@@ -215,6 +264,7 @@ fn run_gemini_sse(
         }
         let outcome = attempt_model_with_fallback(
             key,
+            history,
             prompt,
             model,
             thinking_level,
@@ -253,6 +303,7 @@ pub fn probe_gemini_once(api_key: &str) -> Result<String, String> {
         let mut received = 0usize;
         let outcome = attempt_model_with_fallback(
             key,
+            &[],
             "Responde solo OK",
             model,
             thinking_level,
@@ -289,8 +340,10 @@ fn read_bounded_error_body(request: *mut c_void) -> String {
     String::from_utf8_lossy(&body).into_owned()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_single_model_sse(
     api_key: &str,
+    history: &[(String, String)],
     prompt: &str,
     model: &str,
     thinking_level: Option<&str>,
@@ -301,7 +354,7 @@ fn run_single_model_sse(
     if api_key.is_empty() || api_key.bytes().any(|b| b <= 0x20 || b >= 0x7F) {
         return Err("API key de Gemini inválida (contiene caracteres de control o espacios)".into());
     }
-    let body = build_request_body(prompt, max_tokens, thinking_level);
+    let body = build_request_body_turns(history, prompt, max_tokens, thinking_level);
     let body_bytes = body.as_bytes();
     let headers = HSTRING::from(format!(
         "Content-Type: application/json\r\nx-goog-api-key: {api_key}\r\n"

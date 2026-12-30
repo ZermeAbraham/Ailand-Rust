@@ -14,6 +14,17 @@ const WHEEL_TAB_DEBOUNCE_MS: u128 = 85;
 impl AppState {
     pub(super) fn on_mouse_wheel(&mut self, delta: i16) {
         let step_up = delta > 0;
+        if self.model.state == IslandState::Compact
+            || (self.model.state == IslandState::Toast
+                && self
+                    .model
+                    .toast
+                    .as_ref()
+                    .is_some_and(|t| t.kind == ailand_core::ToastKind::Osd))
+        {
+            self.cycle_audio_output_wheel(step_up);
+            return;
+        }
         if self.model.state == IslandState::QuickAsk {
             if !self.model.quick_ask.ai_text.is_empty() || !self.model.quick_ask.ai_error.is_empty()
             {

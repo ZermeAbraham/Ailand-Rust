@@ -179,6 +179,8 @@ impl IslandApp {
                 state.dev_notify_handle = register_device_notifications(hwnd);
                 state.start_gaming_monitors();
                 state.start_phase_c_services();
+                state.start_privacy_monitor();
+                state.start_osd_monitor();
                 state.start_smooth_bridge();
                 state.sync_battery_monitor();
             }

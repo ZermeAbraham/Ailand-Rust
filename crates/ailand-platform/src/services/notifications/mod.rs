@@ -152,8 +152,8 @@ fn run_listener_loop(
 ) {
     let stop_h = HANDLE(stop_event.as_raw_handle());
     let wake_h = HANDLE(wake_event.as_raw_handle());
-    // Prefer passive read-only wpndatabase.db (zero 250 ms WinRT COM polling!).
-    if wpn_db::run_wpndb_loop(hwnd_raw, notify_msg, stop_h, wake_h, &suspended, &tx) {
+    // Prefer passive read-only wpndatabase.db (zero COM/WinRT polling).
+    if wpn_db::run_wpndb_loop(hwnd_raw, notify_msg, stop_h, wake_h, &suspended, &fast_poll, &tx) {
         return;
     }
 

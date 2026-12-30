@@ -1,13 +1,12 @@
 //! In-island Quick Ask controller (`IslandState::QuickAsk` — zero extra windows, 0 MB closed).
 
-use std::sync::mpsc;
-use std::sync::Arc;
-
-use ailand_core::{evaluate_quick_query, IslandState, QuickAskHit};
+use ailand_core::{
+    evaluate_quick_query, parse_express_timer, parse_quick_command, IslandState, QuickAskHit,
+    QuickCalcResult,
+};
 use ailand_gaming::{read_clipboard_text_win32, write_clipboard_text_plain};
 use ailand_productivity::{
-    search_local_shortcuts, spawn_gemini_sse, spawn_prefetch_local_index, GeminiCancel,
-    GeminiStreamEvent, ShelfService,
+    search_local_shortcuts, spawn_prefetch_local_index, GeminiStreamEvent, ShelfService,
 };
 use ailand_render::QuickAskHitAction;
 use windows::Win32::Foundation::HWND;
@@ -24,7 +23,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::timers::TIMER_QUICK_ASK_ESC;
-use super::{AppState, WM_APP_QUICK_ASK};
+use super::AppState;
 
 pub(super) const SECRET_GEMINI_KEY: &str = "gemini_api_key";
 pub(super) const HOTKEY_QUICK_ASK_ESC: i32 = 9901;
@@ -195,9 +194,34 @@ impl AppState {
 
     fn recompute_quick_ask_local(&mut self) {
         let q = self.model.quick_ask.query.trim().to_string();
+        if let Some(cmd) = parse_quick_command(&q) {
+            self.model.quick_ask.calc = Some(QuickCalcResult {
+                headline: cmd.headline().to_string(),
+                detail: cmd.detail().to_string(),
+                copy_value: String::new(),
+            });
+            self.model.quick_ask.local_hits.clear();
+            self.model.quick_ask.ai_error.clear();
+            self.model.quick_ask.ai_scroll = 0.0;
+            self.model.quick_ask.selected_hit = 0;
+            return;
+        }
+        if let Some(spec) = parse_express_timer(&q) {
+            let mins = spec.total_secs / 60;
+            let secs = spec.total_secs % 60;
+            self.model.quick_ask.calc = Some(QuickCalcResult {
+                headline: format!("Temporizador · {mins:02}:{secs:02}"),
+                detail: format!("{} · Enter para iniciar cuenta regresiva", spec.label),
+                copy_value: String::new(),
+            });
+            self.model.quick_ask.local_hits.clear();
+            self.model.quick_ask.ai_error.clear();
+            self.model.quick_ask.ai_scroll = 0.0;
+            self.model.quick_ask.selected_hit = 0;
+            return;
+        }
         self.model.quick_ask.calc = evaluate_quick_query(&q);
         self.model.quick_ask.ai_error.clear();
-        self.model.quick_ask.ai_text.clear();
         self.model.quick_ask.ai_scroll = 0.0;
         self.model.quick_ask.selected_hit = 0;
         if q.len() >= 2 && self.model.quick_ask.calc.is_none() && !self.demo_mode {
@@ -224,39 +248,8 @@ impl AppState {
     }
 
     fn start_quick_ask_gemini(&mut self) {
-        let prompt = self.model.quick_ask.query.trim().to_string();
-        if prompt.is_empty() {
-            return;
-        }
-        if self.quick_ask_api_key.as_deref().is_none_or(|k| k.trim().is_empty()) && !self.demo_mode {
-            self.quick_ask_api_key = self
-                .ensure_storage()
-                .and_then(|db| db.get_secret(SECRET_GEMINI_KEY));
-            self.model.quick_ask.gemini_configured = self
-                .quick_ask_api_key
-                .as_ref()
-                .is_some_and(|k| !k.trim().is_empty());
-        }
-        let Some(key) = self.quick_ask_api_key.clone().filter(|k| !k.trim().is_empty()) else {
-            self.model.quick_ask.ai_error =
-                "Configura tu Gemini API Key en Ajustes → Integraciones.".into();
-            self.model.quick_ask.status = String::from("Falta Gemini API Key");
-            self.render_now(false);
-            return;
-        };
         self.cancel_quick_ask_stream();
-        let cancel = Arc::new(GeminiCancel::new());
-        let (tx, rx) = mpsc::channel();
-        self.quick_ask_cancel = Some(Arc::clone(&cancel));
-        self.quick_ask_ai_rx = Some(rx);
-        self.model.quick_ask.ai_loading = true;
-        self.model.quick_ask.ai_text.clear();
-        self.model.quick_ask.ai_error.clear();
-        self.model.quick_ask.ai_scroll = 0.0;
-        self.model.quick_ask.status = String::from("Consultando Gemini…");
-        self.render_now(false);
-
-        spawn_gemini_sse(key, prompt, cancel, tx, self.hwnd.0 as isize, WM_APP_QUICK_ASK);
+        self.start_quick_ask_gemini_v2();
     }
 
     pub(super) fn on_quick_ask_ai_events(&mut self) {
@@ -276,7 +269,22 @@ impl AppState {
                 }
                 GeminiStreamEvent::Done => {
                     self.model.quick_ask.ai_loading = false;
-                    self.model.quick_ask.status = String::from("Listo · Rueda scroll · Ctrl+C copiar");
+                    let pending = std::mem::take(&mut self.model.quick_ask.pending_prompt);
+                    if !pending.is_empty() && !self.model.quick_ask.ai_text.trim().is_empty() {
+                        if self.model.quick_ask.history.len() >= 5 {
+                            self.model.quick_ask.history.remove(0);
+                        }
+                        self.model
+                            .quick_ask
+                            .history
+                            .push((pending, self.model.quick_ask.ai_text.clone()));
+                    }
+                    let turns = self.model.quick_ask.history.len();
+                    self.model.quick_ask.status = if turns > 0 {
+                        format!("Turno {turns}/5 · Sigue escribiendo o Ctrl+C copiar")
+                    } else {
+                        String::from("Listo · Rueda scroll · Ctrl+C copiar")
+                    };
                     self.quick_ask_ai_rx = None;
                     self.quick_ask_cancel = None;
                     dirty = true;
@@ -380,7 +388,17 @@ impl AppState {
                 }
             }
             VK_RETURN => {
-                if self.model.quick_ask.calc.is_some() && self.model.quick_ask.local_hits.is_empty() {
+                let q = self.model.quick_ask.query.trim().to_string();
+                if self.try_run_quick_command_or_timer(&q) {
+                    return;
+                }
+                let q_has_tag = {
+                    let t = ailand_core::parse_prompt_context_tags(&q);
+                    t.use_clip || t.use_ocr
+                };
+                if q_has_tag {
+                    self.start_quick_ask_gemini();
+                } else if self.model.quick_ask.calc.is_some() && self.model.quick_ask.local_hits.is_empty() {
                     self.copy_quick_ask_result();
                 } else if !self.model.quick_ask.local_hits.is_empty() && self.model.quick_ask.ai_text.is_empty() {
                     let idx = self.model.quick_ask.selected_hit;

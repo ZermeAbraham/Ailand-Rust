@@ -159,4 +159,26 @@ pub(super) fn paint_oled_filament_and_ferrofluid(
             unsafe { dc.PopAxisAlignedClip(); }
         }
     }
+
+    if (model.express_timer.is_some() || model.live_activity.is_some()) && fil_vis > 0.05 {
+        super::live_badge::paint_peek_live_dot(
+            dc,
+            brush,
+            cx_fil - reactive_hw - 9.0,
+            2.8,
+            model.express_timer.is_some(),
+            fil_vis.min(1.0),
+        );
+    }
+
+    if model.privacy.is_any_active() && fil_vis > 0.05 {
+        super::privacy::paint_peek_privacy_dot(
+            dc,
+            brush,
+            cx_fil + reactive_hw + 9.0,
+            2.8,
+            &model.privacy,
+            fil_vis.min(1.0),
+        );
+    }
 }

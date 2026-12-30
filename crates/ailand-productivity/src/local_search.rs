@@ -177,18 +177,11 @@ pub fn search_local_shortcuts(query: &str, max_results: usize) -> Vec<LocalSearc
     let needs_refresh = cache.built_at.elapsed() >= INDEX_TTL;
     let mut raw_hits: Vec<(i32, &LocalSearchHit)> = Vec::new();
     for entry in &cache.entries {
-        let score = if entry.disp_low == q_low {
-            0
-        } else if entry.disp_low.starts_with(&q_low) {
-            1
-        } else if entry.disp_low.contains(&q_low) {
-            2
-        } else {
-            continue;
-        };
-        raw_hits.push((score, &entry.hit));
+        if let Some(score) = ailand_core::fuzzy_match_score(&q_low, &entry.disp_low) {
+            raw_hits.push((score, &entry.hit));
+        }
     }
-    raw_hits.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.name.len().cmp(&b.1.name.len())));
+    raw_hits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name.len().cmp(&b.1.name.len())));
     let mut seen = HashSet::new();
     let results: Vec<LocalSearchHit> = raw_hits
         .into_iter()
@@ -225,5 +218,9 @@ mod tests {
         let hits = search_local_shortcuts("note", 5);
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].name, "Notepad");
+
+        let fuzzy = search_local_shortcuts("ntpd", 5);
+        assert_eq!(fuzzy.len(), 1);
+        assert_eq!(fuzzy[0].name, "Notepad");
     }
 }

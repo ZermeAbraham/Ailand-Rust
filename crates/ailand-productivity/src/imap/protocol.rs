@@ -8,7 +8,7 @@ use super::mime::{parse_fetch_body_with_headers, parse_fetch_headers};
 use super::tls::SchannelStream;
 use super::ImapConfig;
 
-pub(super) const FETCH_BODY_LIMIT_BYTES: usize = 65_536;
+pub(super) const FETCH_BODY_LIMIT_BYTES: usize = 32_768;
 const READ_TAG_MAX_BYTES: usize = 256 * 1024;
 
 #[derive(Debug, Clone, Copy)]
@@ -261,7 +261,109 @@ pub(super) fn search_new_uids(
     Ok(parse_search_uids(&read_until_tag(stream, &st, buf, 8)?, last_uid))
 }
 
-/// Single-RTT combined fetch (INTERNALDATE + selected headers + up to 64 KB body).
+/// Splits a tagged IMAP FETCH response into individual top-level `* <n> FETCH (` records,
+/// skipping `{N}` literal payloads so body text can never split a message block.
+pub(super) fn split_fetch_blocks(resp: &[u8]) -> Vec<&[u8]> {
+    let mut blocks = Vec::new();
+    let mut pos = 0usize;
+    let mut cur_start: Option<usize> = None;
+    while pos < resp.len() {
+        let Some(rel_nl) = resp[pos..].iter().position(|&b| b == b'\n') else {
+            break;
+        };
+        let line_end = pos + rel_nl + 1;
+        let line_no_lf = &resp[pos..pos + rel_nl];
+        let line_no_eol = line_no_lf.strip_suffix(b"\r").unwrap_or(line_no_lf);
+        let is_fetch_hdr = std::str::from_utf8(line_no_eol).is_ok_and(line_has_fetch);
+        if is_fetch_hdr {
+            if let Some(st) = cur_start {
+                blocks.push(&resp[st..pos]);
+            }
+            cur_start = Some(pos);
+        }
+        if let Some(lit_len) = parse_trailing_literal_len(line_no_eol) {
+            let Some(next_pos) = line_end.checked_add(lit_len) else {
+                break;
+            };
+            if next_pos > resp.len() {
+                break;
+            }
+            pos = next_pos;
+        } else {
+            pos = line_end;
+        }
+    }
+    if let Some(st) = cur_start {
+        blocks.push(&resp[st..]);
+    }
+    blocks
+}
+
+fn parse_single_fetch_block(
+    block: &[u8],
+    max_age_sec: Option<i64>,
+) -> Option<(u32, String, String, String)> {
+    let uid = parse_fetch_highest_uid(&String::from_utf8_lossy(
+        &block[..block.len().min(512)],
+    ))
+    .unwrap_or(0);
+    let hdrs = parse_fetch_headers(block);
+    if let Some(max_age) = max_age_sec {
+        match hdrs.internal_ts {
+            Some(ts) if unix_now_sec().saturating_sub(ts) <= max_age => {}
+            _ => return None,
+        }
+    }
+    let body = if extract_otp_code("imap_email", &hdrs.subject).is_some() {
+        String::new()
+    } else {
+        parse_fetch_body_with_headers(block, &hdrs)
+    };
+    if hdrs.subject.is_empty() && body.is_empty() {
+        return None;
+    }
+    let src = if hdrs.from.is_empty() {
+        "imap_email".into()
+    } else {
+        format!("imap_email:{}", hdrs.from)
+    };
+    Some((uid, src, hdrs.subject, body))
+}
+
+/// Single-RTT combined FETCH by sequence number range (skips `UID SEARCH` entirely after `* N EXISTS`).
+pub(super) fn fetch_seq_range_combined(
+    stream: &mut SchannelStream,
+    buf: &mut Vec<u8>,
+    seq: &mut u32,
+    start_seq: u32,
+    end_seq: u32,
+) -> Result<Vec<(u32, String, String, String)>, String> {
+    if start_seq == 0 || end_seq < start_seq {
+        return Ok(Vec::new());
+    }
+    *seq = seq.wrapping_add(1);
+    let ft = format!("F{seq}");
+    let range = if start_seq == end_seq {
+        format!("{start_seq}")
+    } else {
+        format!("{start_seq}:{end_seq}")
+    };
+    let fcmd = format!(
+        "{ft} FETCH {range} (UID INTERNALDATE BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE CONTENT-TYPE CONTENT-TRANSFER-ENCODING MIME-VERSION)] BODY.PEEK[TEXT]<0.{FETCH_BODY_LIMIT_BYTES}>)\r\n"
+    );
+    stream.write_all(fcmd.as_bytes())?;
+    let resp = read_until_tag_bytes(stream, &ft, buf, 10)?;
+    let blocks = split_fetch_blocks(&resp);
+    let mut out = Vec::with_capacity(blocks.len());
+    for block in blocks {
+        if let Some(parsed) = parse_single_fetch_block(block, None) {
+            out.push(parsed);
+        }
+    }
+    Ok(out)
+}
+
+/// Single-RTT combined fetch (INTERNALDATE + selected headers + up to 32 KB body).
 pub(super) fn fetch_uid_combined(
     stream: &mut SchannelStream,
     buf: &mut Vec<u8>,
@@ -276,27 +378,7 @@ pub(super) fn fetch_uid_combined(
     );
     stream.write_all(fcmd.as_bytes())?;
     let resp = read_until_tag_bytes(stream, &ft, buf, 10)?;
-    let hdrs = parse_fetch_headers(&resp);
-    if let Some(max_age) = max_age_sec {
-        match hdrs.internal_ts {
-            Some(ts) if unix_now_sec().saturating_sub(ts) <= max_age => {}
-            _ => return Ok(None),
-        }
-    }
-    let body = if extract_otp_code("imap_email", &hdrs.subject).is_some() {
-        String::new()
-    } else {
-        parse_fetch_body_with_headers(&resp, &hdrs)
-    };
-    if hdrs.subject.is_empty() && body.is_empty() {
-        return Ok(None);
-    }
-    let src = if hdrs.from.is_empty() {
-        "imap_email".into()
-    } else {
-        format!("imap_email:{}", hdrs.from)
-    };
-    Ok(Some((src, hdrs.subject, body)))
+    Ok(parse_single_fetch_block(&resp, max_age_sec).map(|(_, src, subj, body)| (src, subj, body)))
 }
 
 pub fn test_imap_connection(cfg: &ImapConfig) -> Result<String, String> {

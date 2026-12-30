@@ -12,8 +12,8 @@ use windows::Win32::System::Threading::ResetEvent;
 use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowTextW};
 
 use super::protocol::{
-    fetch_uid_combined, has_recent_positive, line_has_fetch, line_is_bye, parse_exists_count,
-    read_until_tag, search_new_uids, send_login_and_examine,
+    fetch_seq_range_combined, fetch_uid_combined, has_recent_positive, line_has_fetch, line_is_bye,
+    parse_exists_count, read_until_tag, search_new_uids, send_login_and_examine,
 };
 use super::tls::{SchannelStream, WaitOutcome};
 use super::{post_notify, ImapConfig, ImapEvent};
@@ -48,26 +48,35 @@ fn compute_idle_window_sec() -> u64 {
     IDLE_RENEW_SEC
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) struct IdleSignal {
+    pub triggered: bool,
+    pub max_exists: Option<u32>,
+}
+
 fn wait_idle_ack(
     stream: &mut SchannelStream,
     idle_tag: &str,
     buf: &mut Vec<u8>,
-) -> Result<bool, String> {
+) -> Result<IdleSignal, String> {
     let deadline = Instant::now() + Duration::from_secs(6);
     let tag_prefix = format!("{idle_tag} ");
-    let mut saw_mail_event = false;
+    let mut sig = IdleSignal::default();
     loop {
         while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
             let line: Vec<u8> = buf.drain(..=pos).collect();
             let s = String::from_utf8_lossy(&line);
             if s.starts_with('+') {
-                return Ok(saw_mail_event);
+                return Ok(sig);
             }
             if s.starts_with(&tag_prefix) {
                 return Err("El servidor IMAP rechazó el comando IDLE".into());
             }
-            if parse_exists_count(&s).is_some() || has_recent_positive(&s) || line_has_fetch(&s) {
-                saw_mail_event = true;
+            if let Some(ex) = parse_exists_count(&s) {
+                sig.triggered = true;
+                sig.max_exists = Some(sig.max_exists.map_or(ex, |m| m.max(ex)));
+            } else if has_recent_positive(&s) || line_has_fetch(&s) {
+                sig.triggered = true;
             }
         }
         if Instant::now() >= deadline {
@@ -77,22 +86,22 @@ fn wait_idle_ack(
     }
 }
 
-pub(super) fn drain_idle_lines_for_event(buf: &mut Vec<u8>) -> Result<bool, String> {
-    let mut triggered = false;
+pub(super) fn drain_idle_lines_for_event(buf: &mut Vec<u8>) -> Result<IdleSignal, String> {
+    let mut sig = IdleSignal::default();
     while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
         let line: Vec<u8> = buf.drain(..=pos).collect();
         let text = String::from_utf8_lossy(&line);
         if line_is_bye(&text) {
             return Err("Servidor IMAP envió BYE".into());
         }
-        if parse_exists_count(&text).is_some()
-            || has_recent_positive(&text)
-            || line_has_fetch(&text)
-        {
-            triggered = true;
+        if let Some(ex) = parse_exists_count(&text) {
+            sig.triggered = true;
+            sig.max_exists = Some(sig.max_exists.map_or(ex, |m| m.max(ex)));
+        } else if has_recent_positive(&text) || line_has_fetch(&text) {
+            sig.triggered = true;
         }
     }
-    Ok(triggered)
+    Ok(sig)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -126,6 +135,7 @@ pub(super) fn run_idle_session(
     post_notify(hwnd_raw, notify_msg);
 
     let uidvalidity = mb.uidvalidity as u64;
+    let mut last_exists = mb.exists;
     let mut last_uid = match (cfg.initial_uidvalidity, cfg.initial_last_uid) {
         (Some(uv), Some(lu)) if uv == uidvalidity && uidvalidity != 0 && lu > 0 => {
             (lu as u32).min(mb.uidnext.saturating_sub(1))
@@ -181,32 +191,36 @@ pub(super) fn run_idle_session(
         let idle_tag = format!("I{seq}");
         buf.clear();
         stream.write_all(format!("{idle_tag} IDLE\r\n").as_bytes())?;
-        let mut need_check = wait_idle_ack(&mut stream, &idle_tag, &mut buf)?;
+        let mut sig = wait_idle_ack(&mut stream, &idle_tag, &mut buf)?;
         let idle_started = Instant::now();
 
         while !stop.load(Ordering::Relaxed) && !force_reconnect.load(Ordering::Relaxed) {
-            if drain_idle_lines_for_event(&mut buf)? {
-                need_check = true;
+            let drained = drain_idle_lines_for_event(&mut buf)?;
+            if drained.triggered {
+                sig.triggered = true;
             }
-            if need_check {
+            if let Some(ex) = drained.max_exists {
+                sig.max_exists = Some(sig.max_exists.map_or(ex, |m| m.max(ex)));
+            }
+            if sig.triggered {
                 break;
             }
             if wake.swap(false, Ordering::Relaxed) {
                 unsafe { let _ = ResetEvent(wake_event); }
                 let now = Instant::now();
                 followups = vec![
-                    now + Duration::from_millis(450),
-                    now + Duration::from_millis(1200),
-                    now + Duration::from_millis(2500),
+                    now + Duration::from_millis(200),
+                    now + Duration::from_millis(800),
+                    now + Duration::from_millis(1800),
                 ];
-                need_check = true;
+                sig.triggered = true;
                 break;
             }
             let now = Instant::now();
             if let Some(&next_f) = followups.first() {
                 if now >= next_f {
                     followups.remove(0);
-                    need_check = true;
+                    sig.triggered = true;
                     break;
                 }
             }
@@ -214,7 +228,7 @@ pub(super) fn run_idle_session(
             let elapsed_ms = idle_started.elapsed().as_millis() as u64;
             let win_ms = max_win.saturating_mul(1000);
             if elapsed_ms >= win_ms {
-                need_check = max_win < IDLE_RENEW_SEC;
+                sig.triggered = max_win < IDLE_RENEW_SEC;
                 break;
             }
             let mut wait_ms = (win_ms - elapsed_ms).min(15_000) as u32;
@@ -235,7 +249,10 @@ pub(super) fn run_idle_session(
         }
 
         stream.write_all(b"DONE\r\n")?;
-        read_until_tag(&mut stream, &idle_tag, &mut buf, 6)?;
+        let done_resp = read_until_tag(&mut stream, &idle_tag, &mut buf, 6)?;
+        if let Some(ex) = parse_exists_count(&done_resp) {
+            sig.max_exists = Some(sig.max_exists.map_or(ex, |m| m.max(ex)));
+        }
         if stop.load(Ordering::Relaxed) {
             let _ = stream.write_all(b"Z9 LOGOUT\r\n");
             return Ok(());
@@ -243,28 +260,59 @@ pub(super) fn run_idle_session(
         if force_reconnect.load(Ordering::Relaxed) {
             return Err("Reconectando tras suspensión…".into());
         }
-        if suspended.load(Ordering::Relaxed) || !need_check {
+        if suspended.load(Ordering::Relaxed) || !sig.triggered {
+            if let Some(ex) = sig.max_exists {
+                last_exists = ex;
+            }
             continue;
         }
 
-        let mut new_uids = search_new_uids(&mut stream, &mut buf, &mut seq, last_uid)?;
-        new_uids.retain(|u| !seen_uids.contains(u));
-        if !new_uids.is_empty() {
-            followups.clear();
-        }
-        let skip = new_uids.len().saturating_sub(5);
         let prev_last_uid = last_uid;
-        for uid in new_uids.into_iter().skip(skip) {
-            last_uid = last_uid.max(uid);
-            if seen_uids.len() > 512 {
-                seen_uids.clear();
+        let mut fetched_fast = false;
+        if let Some(ex) = sig.max_exists {
+            if ex > last_exists && ex > 0 {
+                let start_seq = last_exists.saturating_add(1).max(ex.saturating_sub(2));
+                if let Ok(items) = fetch_seq_range_combined(&mut stream, &mut buf, &mut seq, start_seq, ex) {
+                    for (uid, source, subject, body) in items {
+                        if uid > 0 && seen_uids.contains(&uid) {
+                            continue;
+                        }
+                        if uid > 0 {
+                            last_uid = last_uid.max(uid);
+                            if seen_uids.len() > 512 {
+                                seen_uids.clear();
+                            }
+                            seen_uids.insert(uid);
+                        }
+                        fetched_fast = true;
+                        followups.clear();
+                        let _ = tx.send(ImapEvent::EmailArrived { source, subject, body });
+                        post_notify(hwnd_raw, notify_msg);
+                    }
+                }
             }
-            seen_uids.insert(uid);
-            if let Some((source, subject, body)) =
-                fetch_uid_combined(&mut stream, &mut buf, &mut seq, uid, None)?
-            {
-                let _ = tx.send(ImapEvent::EmailArrived { source, subject, body });
-                post_notify(hwnd_raw, notify_msg);
+            last_exists = ex;
+        }
+
+        if !fetched_fast {
+            let mut new_uids = search_new_uids(&mut stream, &mut buf, &mut seq, last_uid)?;
+            new_uids.retain(|u| !seen_uids.contains(u));
+            if !new_uids.is_empty() {
+                followups.clear();
+            }
+            let skip = new_uids.len().saturating_sub(5);
+            for uid in new_uids.into_iter().skip(skip) {
+                last_uid = last_uid.max(uid);
+                if seen_uids.len() > 512 {
+                    seen_uids.clear();
+                }
+                seen_uids.insert(uid);
+                if let Some((source, subject, body)) =
+                    fetch_uid_combined(&mut stream, &mut buf, &mut seq, uid, None)?
+                {
+                    let _ = tx.send(ImapEvent::EmailArrived { source, subject, body });
+                    post_notify(hwnd_raw, notify_msg);
+                }
             }
         }
         if last_uid > prev_last_uid && uidvalidity != 0 {
@@ -321,10 +369,30 @@ mod tests {
     #[test]
     fn drain_idle_lines_catches_coalesced_exists_and_bye() {
         let mut b = b"* 5 EXISTS\r\n* 0 RECENT\r\n".to_vec();
-        assert_eq!(drain_idle_lines_for_event(&mut b), Ok(true));
+        assert_eq!(
+            drain_idle_lines_for_event(&mut b),
+            Ok(IdleSignal {
+                triggered: true,
+                max_exists: Some(5),
+            })
+        );
         assert!(b.is_empty());
         let mut bye = b"* BYE shutting down\r\n".to_vec();
         assert!(drain_idle_lines_for_event(&mut bye).is_err());
+    }
+
+    #[test]
+    fn split_fetch_blocks_respects_literals() {
+        use crate::imap::protocol::split_fetch_blocks;
+        let fake_inner = "* 99 FETCH (spoof)\r\n";
+        let resp = format!(
+            "* 10 FETCH (UID 100 BODY[TEXT] {{{}}}\r\n{fake_inner})\r\n* 11 FETCH (UID 101 BODY[TEXT] {{2}}\r\nhi)\r\nF1 OK\r\n",
+            fake_inner.len()
+        );
+        let blocks = split_fetch_blocks(resp.as_bytes());
+        assert_eq!(blocks.len(), 2);
+        assert!(String::from_utf8_lossy(blocks[0]).contains("UID 100"));
+        assert!(String::from_utf8_lossy(blocks[1]).contains("UID 101"));
     }
 
     #[test]

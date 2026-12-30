@@ -2,7 +2,10 @@
 
 use std::fmt::Write;
 
-use ailand_core::{wmo_to_icon, ColorRgba, IslandModel, RectF, ThemeId, ThemeSpec};
+use ailand_core::{
+    compact_privacy_hit_rect, rounded_rect_contains, wmo_to_icon, ColorRgba, IslandModel, RectF,
+    ThemeId, ThemeSpec,
+};
 use windows::core::Result;
 use windows::Win32::Graphics::Direct2D::{
     ID2D1DeviceContext, ID2D1PathGeometry, ID2D1SolidColorBrush, D2D1_ELLIPSE,
@@ -36,38 +39,74 @@ pub(super) fn paint_compact_idle(
     alpha: f32,
 ) -> Result<()> {
     let cy = pill.center_y();
-    let gx = pill.x + 16.0;
-    let r_dot = 2.9 + hover * 0.5;
-    let (dot_col, halo_col) = if model.effective_theme_id() == ThemeId::OledPure {
-        (accent_col.with_alpha(alpha), accent_col.with_alpha((0.26 + hover * 0.22) * alpha))
+    let has_live = model.express_timer.is_some() || model.live_activity.is_some();
+    let live_badge_rect = if has_live && pill.w >= 190.0 {
+        let bw = 114.0f32.min((pill.w - 64.0).max(80.0));
+        Some(RectF::new(pill.x + 7.0, pill.center_y() - 11.0, bw, 22.0))
     } else {
-        (
-            ColorRgba::new(0.92, 0.94, 0.98, 0.86 * alpha),
-            ColorRgba::new(1.0, 1.0, 1.0, (0.16 + hover * 0.14) * alpha),
-        )
+        None
     };
-    unsafe {
-        dc.FillEllipse(
-            &D2D1_ELLIPSE {
-                point: Vector2 { X: gx, Y: cy },
-                radiusX: r_dot + 3.2,
-                radiusY: r_dot + 3.2,
-            },
-            set_color(brush, halo_col),
-        );
-        dc.FillEllipse(
-            &D2D1_ELLIPSE {
-                point: Vector2 { X: gx, Y: cy },
-                radiusX: r_dot,
-                radiusY: r_dot,
-            },
-            set_color(brush, dot_col),
-        );
+    let priv_badge = if live_badge_rect.is_some() {
+        None
+    } else {
+        compact_privacy_hit_rect(pill, false, &model.privacy)
+    };
+    if let Some(lb) = live_badge_rect {
+        let _ = super::live_badge::paint_compact_live_badge(
+            dc, brush, scratch, formats, lb, model, translucent, alpha,
+        )?;
+    } else if let Some(badge) = priv_badge {
+        let hovered = model
+            .cursor_dip
+            .is_some_and(|(cx, cpy)| rounded_rect_contains(badge, 11.0, cx, cpy));
+        super::privacy::paint_compact_privacy_badge(
+            dc,
+            brush,
+            scratch,
+            formats,
+            badge,
+            model,
+            translucent,
+            hovered,
+            alpha,
+        )?;
+    } else {
+        let gx = pill.x + 16.0;
+        let r_dot = 2.9 + hover * 0.5;
+        let (dot_col, halo_col) = if model.effective_theme_id() == ThemeId::OledPure {
+            (accent_col.with_alpha(alpha), accent_col.with_alpha((0.26 + hover * 0.22) * alpha))
+        } else {
+            (
+                ColorRgba::new(0.92, 0.94, 0.98, 0.86 * alpha),
+                ColorRgba::new(1.0, 1.0, 1.0, (0.16 + hover * 0.14) * alpha),
+            )
+        };
+        unsafe {
+            dc.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: Vector2 { X: gx, Y: cy },
+                    radiusX: r_dot + 3.2,
+                    radiusY: r_dot + 3.2,
+                },
+                set_color(brush, halo_col),
+            );
+            dc.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: Vector2 { X: gx, Y: cy },
+                    radiusX: r_dot,
+                    radiusY: r_dot,
+                },
+                set_color(brush, dot_col),
+            );
+        }
     }
 
+    let left_anchor = live_badge_rect.or(priv_badge);
     let has_weather = model.settings.mod_weather && model.weather.is_some();
     if let Some(w) = model.weather.as_ref().filter(|_| has_weather) {
-        let clock_rect = RectF::new(pill.x + 24.0, pill.y, (pill.w - 86.0).max(40.0), pill.h);
+        let clock_x = left_anchor.map_or(pill.x + 24.0, |b| b.right() + 3.0);
+        let clock_w = (pill.right() - 62.0 - clock_x).max(40.0);
+        let clock_rect = RectF::new(clock_x, pill.y, clock_w, pill.h);
         draw_text(
             dc,
             scratch,
@@ -103,6 +142,8 @@ pub(super) fn paint_compact_idle(
             DWRITE_TEXT_ALIGNMENT_LEADING,
         )?;
     } else {
+        let clock_x = left_anchor.map_or(pill.x + 26.0, |b| b.right() + 3.0);
+        let clock_w = (pill.right() - 12.0 - clock_x).max(40.0);
         draw_text(
             dc,
             scratch,
@@ -111,7 +152,7 @@ pub(super) fn paint_compact_idle(
             translucent,
             &model.clock_text,
             &formats.clock,
-            RectF::new(pill.x + 26.0, pill.y, pill.w - 40.0, pill.h),
+            RectF::new(clock_x, pill.y, clock_w, pill.h),
             DWRITE_TEXT_ALIGNMENT_CENTER,
         )?;
     }
@@ -161,13 +202,15 @@ pub(super) fn paint_compact_media_nusa(
         )?;
     }
 
+    let priv_dot = compact_privacy_hit_rect(pill, true, &model.privacy);
+    let right_pad = if priv_dot.is_some() { 34.0 } else { 16.0 };
     let line = model.active_compact_lyric_line().unwrap_or_default();
     let f = model.lyric_fade.clamp(0.0, 1.0);
     let ease_out = 1.0 - (1.0 - f).powi(3);
     let text_alpha = (0.25 + 0.75 * ease_out) * 0.98 * alpha;
     let y_settle = (1.0 - ease_out) * 2.5;
     let tx = art_rect.right() + 10.0;
-    let tw = (pill.right() - 16.0 - tx).max(40.0);
+    let tw = (pill.right() - right_pad - tx).max(40.0);
     draw_text(
         dc,
         scratch,
@@ -178,5 +221,12 @@ pub(super) fn paint_compact_media_nusa(
         &formats.lyric,
         RectF::new(tx, pill.y + 1.0 + y_settle, tw, pill.h - 2.0),
         DWRITE_TEXT_ALIGNMENT_LEADING,
-    )
+    )?;
+    if let Some(dot_r) = priv_dot {
+        let hovered = model
+            .cursor_dip
+            .is_some_and(|(cx, cpy)| rounded_rect_contains(dot_r, 11.0, cx, cpy));
+        super::privacy::paint_compact_media_privacy_dot(dc, brush, dot_r, model, hovered, alpha);
+    }
+    Ok(())
 }

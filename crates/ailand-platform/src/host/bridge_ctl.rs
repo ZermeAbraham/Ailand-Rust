@@ -211,6 +211,38 @@ impl AppState {
                     self.notify_discord_game_ended(&exe);
                 }
             }
+            GuardEventKind::RamAlert => {
+                if !payload.suggest_exe.is_empty() && !self.model.in_game_hidden {
+                    let pct = payload.ram_pct.unwrap_or(85);
+                    let mb = payload.suggest_ram_mb;
+                    self.pending_ram_suggest = Some((payload.suggest_exe.clone(), mb));
+                    self.leave_active_modal_state(ailand_core::IslandState::Toast);
+                    self.cancel_hover_timers();
+                    self.ensure_stage_mode(ailand_core::StageMode::FullStage);
+                    if !matches!(
+                        self.model.state,
+                        ailand_core::IslandState::Toast | ailand_core::IslandState::AppLaunch
+                    ) {
+                        self.model.return_state = self.model.state;
+                    }
+                    self.model.app_launch = None;
+                    self.model.osd = None;
+                    self.model.toast = Some(
+                        ailand_core::ToastData::with_kind(
+                            format!("RAM al {pct}% · Sugerencia"),
+                            format!("{} usa {mb} MB · Clic para cerrar · Clic der. ignorar", payload.suggest_exe),
+                            12.0,
+                            ailand_core::ToastKind::Power,
+                            Some(ailand_core::ColorRgba::from_hex(0xF59E0B, 1.0)),
+                            None,
+                        )
+                        .with_action_label("Cerrar"),
+                    );
+                    self.model.transition_to(ailand_core::IslandState::Toast);
+                    self.render_now(true);
+                    self.sync_anim_timer();
+                }
+            }
             GuardEventKind::SmoothState | GuardEventKind::GuardHeartbeat => {}
         }
     }

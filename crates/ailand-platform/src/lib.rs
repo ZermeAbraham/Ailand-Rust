@@ -15,3 +15,4 @@ pub use telemetry::{local_time_hhmm, sample_memory, MemorySnapshot};
 pub use host::{
     append_error_log, attach_parent_console, show_fatal_error_dialog, IslandApp, RunOptions,
 };
+pub use services::send_live_activity_cli;

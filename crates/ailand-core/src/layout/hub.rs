@@ -45,6 +45,7 @@ pub enum ExpandedAction {
     SelectTab(HubTab),
     OpenGameBar,
     OpenSettings,
+    ToggleMicMute,
     // Home (Boxless Split Canvas)
     MediaPrev,
     MediaPlayPause,
@@ -118,6 +119,7 @@ pub struct ExpandedHeaderLayout {
     pub header_band: RectF,
     pub tabs: [(HubTab, RectF); 5],
     pub tab_count: usize,
+    pub privacy_btn: RectF,
     pub gamebar_btn: RectF,
     pub settings_btn: RectF,
 }
@@ -164,11 +166,17 @@ impl ExpandedHeaderLayout {
         let icon_gap = 6.0;
         let settings_btn = RectF::new(pill.right() - pad_x - icon_s, y, icon_s, icon_s);
         let gamebar_btn = RectF::new(settings_btn.x - icon_gap - icon_s, y, icon_s, icon_s);
+        let right_anchor = if modules.gaming { gamebar_btn.x } else { settings_btn.x };
+        let last_tab_right = if count > 0 { tabs[count - 1].1.right() } else { pill.x + pad_x };
+        let avail = (right_anchor - 6.0 - (last_tab_right + 8.0)).max(0.0);
+        let priv_w = avail.min(96.0);
+        let privacy_btn = RectF::new(right_anchor - 6.0 - priv_w, y + 1.0, priv_w, 24.0);
         let header_band = RectF::new(pill.x, pill.y, pill.w, 42.0);
         Self {
             header_band,
             tabs,
             tab_count: count,
+            privacy_btn,
             gamebar_btn,
             settings_btn,
         }
@@ -279,6 +287,13 @@ mod tests {
     #[test]
     fn expanded_media_and_lyrics_layouts_have_zero_overlaps() {
         let pill = RectF::new(0.0, 0.0, EXPANDED_W, EXPANDED_H);
+        let hdr_all = ExpandedHeaderLayout::for_pill_with_modules(pill, ModuleFlags::ALL_ON);
+        for &(_, tab_r) in hdr_all.active_tabs() {
+            assert!(!rects_overlap(hdr_all.privacy_btn, tab_r), "privacy_btn overlaps tab {tab_r:?}");
+        }
+        assert!(!rects_overlap(hdr_all.privacy_btn, hdr_all.gamebar_btn));
+        assert!(!rects_overlap(hdr_all.privacy_btn, hdr_all.settings_btn));
+
         let hdr = ExpandedHeaderLayout::for_pill(pill);
         let btns = ExpandedButtons::for_pill(pill);
         let divider = RectF::new(btns.divider_x, btns.divider_top, 1.0, btns.divider_bottom - btns.divider_top);

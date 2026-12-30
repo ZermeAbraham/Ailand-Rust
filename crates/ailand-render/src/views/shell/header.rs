@@ -74,6 +74,21 @@ pub(in crate::views) fn paint_expanded_header(
         }
     }
 
+    if model.privacy.show_expanded_chip() {
+        let priv_hov = model.hovered_action == Some(ExpandedAction::ToggleMicMute);
+        crate::views::privacy::paint_expanded_privacy_chip(
+            dc,
+            brush,
+            scratch,
+            formats,
+            header.privacy_btn,
+            model,
+            translucent,
+            priv_hov,
+            alpha,
+        )?;
+    }
+
     for (rect, action, kind) in [
         (header.gamebar_btn, ExpandedAction::OpenGameBar, HeaderIcon::Gamepad),
         (header.settings_btn, ExpandedAction::OpenSettings, HeaderIcon::Gear),

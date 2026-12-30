@@ -45,6 +45,42 @@ impl AppState {
         }
     }
 
+    /// Dismisses any active ephemeral toast (OTP, notification, download, OSD, Smart Pill, Discord)
+    /// immediately on right-click — matching classic Ailand OG behavior.
+    pub(super) fn dismiss_active_toast(&mut self) {
+        if self.model.state != IslandState::Toast {
+            return;
+        }
+        let was_discord = self.discord_toast_mode != 0;
+        let was_otp = self
+            .model
+            .toast
+            .as_ref()
+            .is_some_and(|t| t.kind == ToastKind::Otp);
+        if was_discord {
+            self.stop_discord_topmost();
+            self.discord_toast_mode = 0;
+            if self.model.settings.game_mode_hide_island {
+                let in_game = self.game_tracker.as_ref().is_some_and(|gt| {
+                    matches!(gt.current_state(), ailand_gaming::ForegroundKind::Game(_))
+                });
+                if in_game {
+                    self.hide_island_for_game();
+                    return;
+                }
+            }
+        }
+        if was_otp {
+            self.active_otp = None;
+        }
+        self.pending_ram_suggest = None;
+        self.active_smart_clip = None;
+        self.model.osd = None;
+        self.model.toast = None;
+        let back = self.idle_return_state();
+        self.transition_to(back);
+    }
+
     /// Releases modal hotkeys/styles (`HOTKEY_QUICK_ASK_ESC`, `WS_EX_NOACTIVATE`), timers, and
     /// tab caches whenever leaving `GameBar`, `QuickAsk`, or `Expanded` (even via toast/drop paths).
     pub(super) fn leave_active_modal_state(&mut self, next: IslandState) {
@@ -209,6 +245,7 @@ impl AppState {
                     }
                 }
                 AsyncToast::ShelfZipReady { path, ok, msg } => {
+                    self.clear_internal_live_activity();
                     if ok {
                         self.shelf.add_files(&[path], true);
                         self.sync_shelf_items();

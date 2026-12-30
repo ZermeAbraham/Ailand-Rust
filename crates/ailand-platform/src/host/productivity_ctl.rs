@@ -191,12 +191,15 @@ impl AppState {
         if self.clipboard.consume_if_ignored(&item.content_hash) {
             return;
         }
+        let captured_text = (item.kind == ClipboardItemKind::Text).then(|| item.content_text.clone());
         self.model.recent_clip = Some(item);
         if self.model.state == IslandState::Expanded && !self.model.in_game_hidden {
             if self.model.active_tab == HubTab::Clipboard {
                 self.reload_clipboard_list();
             }
             self.render_now(false);
+        } else if let Some(ref text) = captured_text {
+            self.try_trigger_smart_clip(text);
         }
     }
 
@@ -436,6 +439,7 @@ impl AppState {
             let busy_err = Arc::clone(&self.zip_in_flight);
             let tx = self.async_tx.clone();
             let hwnd_raw = self.hwnd.0 as isize;
+            self.set_internal_live_activity("Comprimiendo ZIP", None, 120);
             self.trigger_toast("Estante", "Comprimiendo (máx 1 GB / 5000 archivos)…", 2.0);
             let spawned = std::thread::Builder::new()
                 .name("ailand-shelf-zip".into())

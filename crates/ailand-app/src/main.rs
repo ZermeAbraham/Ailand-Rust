@@ -134,7 +134,13 @@ fn main() {
     let is_cli = args.iter().any(|a| {
         matches!(
             a.as_str(),
-            "--doctor" | "--probe-gamepad" | "--probe-services" | "--smoke-test"
+            "--doctor"
+                | "--probe-gamepad"
+                | "--probe-services"
+                | "--smoke-test"
+                | "--activity"
+                | "--activity-done"
+                | "--activity-clear"
         )
     });
     if is_cli {
@@ -160,6 +166,39 @@ fn main() {
     let open_quick_ask = args.iter().any(|a| a == "--open-quick-ask");
     let demo_screenshot_editor = args.iter().any(|a| a == "--demo-screenshot-editor");
     let demo_onboarding = args.iter().any(|a| a == "--demo-onboarding");
+
+    if args.iter().any(|a| a == "--activity-done" || a == "--activity-clear") {
+        match ailand_platform::send_live_activity_cli("", None, 1, true) {
+            Ok(msg) => println!("{msg}"),
+            Err(err) => {
+                eprintln!("ACTIVITY_FAIL | {err}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+
+    if let Some(pos) = args.iter().position(|a| a == "--activity") {
+        let title = args.get(pos + 1).cloned().unwrap_or_default();
+        let progress = args
+            .get(pos + 2)
+            .and_then(|s| s.trim_end_matches('%').parse::<u8>().ok())
+            .map(|p| p.min(100));
+        let ttl_secs = args
+            .iter()
+            .position(|a| a == "--ttl")
+            .and_then(|i| args.get(i + 1))
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(if progress == Some(100) { 3 } else { 30 });
+        match ailand_platform::send_live_activity_cli(&title, progress, ttl_secs, false) {
+            Ok(msg) => println!("{msg}"),
+            Err(err) => {
+                eprintln!("ACTIVITY_FAIL | {err}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
 
     if args.iter().any(|a| a == "--doctor") {
         let report_path = parse_report_path(&args);

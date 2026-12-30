@@ -16,15 +16,20 @@ mod gaming_ctl;
 mod hotkeys;
 mod input;
 mod lifecycle;
+mod live_activity_ctl;
 mod media_ctl;
+mod osd_ctl;
 mod pointer_hook;
+mod privacy_ctl;
 mod probe;
 mod productivity_ctl;
 mod quick_ask_ctl;
+mod quick_ask_v2;
 mod render_ctl;
 mod services_ctl;
 mod settings_actions;
 mod settings_ctl;
+mod smart_clip_ctl;
 mod smoke;
 mod stage;
 mod system_ctl;
@@ -84,6 +89,8 @@ pub(super) const WM_APP_DISCORD: u32 = WM_APP + 15;
 pub(super) const WM_APP_SMOOTH_BRIDGE: u32 = WM_APP + 16;
 pub(super) const WM_APP_BT_BATTERY: u32 = WM_APP + 17;
 pub(super) const WM_APP_CLIP_CAPTURED: u32 = WM_APP + 18;
+pub(super) const WM_APP_PRIVACY: u32 = WM_APP + 19;
+pub(super) const WM_APP_OSD: u32 = WM_APP + 20;
 
 pub(super) enum AsyncToast {
     Show {
@@ -230,6 +237,17 @@ pub(super) struct AppState {
     pub(super) last_guard_boot_id: u64,
     pub(super) bt_battery_service: Option<BluetoothBatteryService>,
     pub(super) battery_tracker: BatteryAlertTracker,
+    pub(super) privacy_monitor: Option<crate::services::PrivacyMonitor>,
+    pub(super) osd_monitor: Option<crate::services::OsdMonitor>,
+    pub(super) brightness_guard: Option<crate::services::BrightnessNotifyGuard>,
+    pub(super) brightness_initialized: bool,
+    pub(super) cached_audio_devices: Vec<(String, String, bool)>,
+    pub(super) cached_audio_at: Option<Instant>,
+    pub(super) audio_switch_seq: Arc<std::sync::atomic::AtomicU64>,
+    pub(super) audio_switch_suppress_until: Option<Instant>,
+    pub(super) active_smart_clip: Option<ailand_core::SmartClipSuggestion>,
+    pub(super) live_tick_armed: bool,
+    pub(super) pending_ram_suggest: Option<(String, u64)>,
 }
 
 impl AppState {
@@ -393,6 +411,17 @@ impl AppState {
             last_guard_boot_id: 0,
             bt_battery_service: None,
             battery_tracker: BatteryAlertTracker::new(),
+            privacy_monitor: None,
+            osd_monitor: None,
+            brightness_guard: None,
+            brightness_initialized: false,
+            cached_audio_devices: Vec::new(),
+            cached_audio_at: None,
+            audio_switch_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            audio_switch_suppress_until: None,
+            active_smart_clip: None,
+            live_tick_armed: false,
+            pending_ram_suggest: None,
         };
         app.force_stage_geometry(initial_mode);
         app.refresh_telemetry();

@@ -2,9 +2,9 @@
 
 use crate::app_launch::{AppLaunchData, AppLaunchSpec};
 use crate::layout::{
-    compute_target_pill_with_compact_w, hover_pop_delta, stage_size_for_mode, ExpandedAction,
-    PillGeometry, RectF, StageMode, COMPACT_MEDIA_H, COMPACT_MEDIA_MAX_W, COMPACT_W, EXPANDED_H,
-    EXPANDED_W, QUICK_ASK_H, QUICK_ASK_W, TOP_PAD_NORMAL,
+    hover_pop_delta, stage_size_for_mode, ExpandedAction, PillGeometry, RectF, StageMode,
+    COMPACT_MEDIA_H, COMPACT_MEDIA_MAX_W, COMPACT_W, EXPANDED_H, EXPANDED_W, QUICK_ASK_H,
+    QUICK_ASK_W,
 };
 use crate::motion::{
     SPRING_COLLAPSE, SPRING_EXPAND, SPRING_GAMEBAR, SPRING_HOVER, SPRING_HOVER_POP, SPRING_PEEK,
@@ -159,14 +159,7 @@ impl IslandModel {
         if let Some((cx, cy)) = self.cursor_dip {
             self.cursor_dip = Some((cx + dx, cy));
         }
-        let target = compute_target_pill_with_compact_w(
-            self.state,
-            self.media.has_media,
-            self.compact_media_w_dip,
-            new_w,
-            TOP_PAD_NORMAL,
-            0.0,
-        );
+        let target = self.target_pill_for(self.state);
         self.pill_spring.set_target(target);
     }
 
@@ -174,6 +167,7 @@ impl IslandModel {
         self.state = next;
         if next != IslandState::Toast {
             self.toast = None;
+            self.osd = None;
         }
         if next != IslandState::AppLaunch {
             self.app_launch = None;
@@ -191,14 +185,7 @@ impl IslandModel {
         let (sw, sh) = stage_size_for_mode(mode);
         self.stage_w_dip = sw;
         self.stage_h_dip = sh;
-        let target = compute_target_pill_with_compact_w(
-            next,
-            self.media.has_media,
-            self.compact_media_w_dip,
-            sw,
-            TOP_PAD_NORMAL,
-            0.0,
-        );
+        let target = self.target_pill_for(next);
         self.pill_spring.snap(target);
         self.hover_pop_spring.snap(0.0);
         if next == IslandState::Peek {
@@ -212,6 +199,7 @@ impl IslandModel {
         let prev = self.state;
         if next != IslandState::Toast {
             self.toast = None;
+            self.osd = None;
         }
         if next != IslandState::AppLaunch {
             self.app_launch = None;
@@ -260,14 +248,7 @@ impl IslandModel {
         if next != IslandState::Expanded {
             self.hovered_action = None;
         }
-        let target = compute_target_pill_with_compact_w(
-            next,
-            self.media.has_media,
-            self.compact_media_w_dip,
-            self.stage_w_dip,
-            TOP_PAD_NORMAL,
-            0.0,
-        );
+        let target = self.target_pill_for(next);
         self.pill_spring.set_target(target);
     }
 
@@ -353,15 +334,7 @@ impl IslandModel {
             start_geom.rect.w,
             start_geom.rect.h,
         );
-        let end_rect = compute_target_pill_with_compact_w(
-            prev_state,
-            self.media.has_media,
-            self.compact_media_w_dip,
-            self.stage_w_dip,
-            TOP_PAD_NORMAL,
-            0.0,
-        )
-        .rect;
+        let end_rect = self.target_pill_for(prev_state).rect;
         self.hover_pop_spring.snap(0.0);
         self.hovered_action = None;
         self.app_launch = Some(AppLaunchData::from_spec(spec, start_rect, end_rect));
@@ -418,14 +391,7 @@ impl IslandModel {
                     let back = self.return_state;
                     self.app_launch = None;
                     self.transition_to(back);
-                    self.pill_spring.snap(compute_target_pill_with_compact_w(
-                        back,
-                        self.media.has_media,
-                        self.compact_media_w_dip,
-                        self.stage_w_dip,
-                        TOP_PAD_NORMAL,
-                        0.0,
-                    ));
+                    self.pill_spring.snap(self.target_pill_for(back));
                     return true;
                 }
                 toast_active = true;
@@ -454,6 +420,12 @@ impl IslandModel {
             false
         };
 
+        let osd_active = if self.state == IslandState::Toast {
+            self.osd.as_mut().is_some_and(|o| o.step(clamped_dt))
+        } else {
+            false
+        };
+
         let pill_y = self.pill_spring.current().rect.y;
         let ferro_active = self.ferro.step(
             clamped_dt,
@@ -464,6 +436,6 @@ impl IslandModel {
             self.effective_accent(),
         );
 
-        pill_active || hover_active || pop_active || gamebar_active || toast_active || burst_active || lyric_fade_active || ferro_active
+        pill_active || hover_active || pop_active || gamebar_active || toast_active || osd_active || burst_active || lyric_fade_active || ferro_active
     }
 }

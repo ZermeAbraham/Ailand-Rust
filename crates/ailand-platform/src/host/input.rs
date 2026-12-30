@@ -37,6 +37,9 @@ impl AppState {
             }
         }
         let modules = self.model.effective_modules();
+        if ailand_core::hit_test_expanded_privacy(pill.rect, modules, &self.model.privacy, px, py) {
+            return Some(ExpandedAction::ToggleMicMute);
+        }
         let d = &self.model.discord;
         let discord_show_participants = d.in_call && !d.participants.is_empty();
         let discord_has_channels = matches!(d.status, DiscordStatus::Connected) && !d.channels.is_empty();

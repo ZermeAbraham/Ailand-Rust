@@ -28,6 +28,8 @@ fn toast_accent(kind: ToastKind, custom: Option<ColorRgba>, fallback: ColorRgba)
         ToastKind::Power => ColorRgba::from_hex(0xFBBF24, 1.0),
         ToastKind::Download => ColorRgba::from_hex(0x38BDF8, 1.0),
         ToastKind::Notification => ColorRgba::from_hex(0xA78BFA, 1.0),
+        ToastKind::Osd => fallback,
+        ToastKind::SmartClip => ColorRgba::from_hex(0x818CF8, 1.0),
     }
 }
 
@@ -168,6 +170,21 @@ fn draw_kind_glyph(
                     b,
                 );
             }
+            ToastKind::Osd => {
+                dc.FillEllipse(
+                    &D2D1_ELLIPSE { point: Vector2 { X: cx, Y: cy }, radiusX: 4.5, radiusY: 4.5 },
+                    b,
+                );
+            }
+            ToastKind::SmartClip => {
+                // Clean 4-point sparkle glyph
+                dc.DrawLine(Vector2 { X: cx, Y: cy - 5.6 }, Vector2 { X: cx, Y: cy + 5.6 }, b, 1.5, None);
+                dc.DrawLine(Vector2 { X: cx - 5.6, Y: cy }, Vector2 { X: cx + 5.6, Y: cy }, b, 1.5, None);
+                dc.FillEllipse(
+                    &D2D1_ELLIPSE { point: Vector2 { X: cx, Y: cy }, radiusX: 2.0, radiusY: 2.0 },
+                    b,
+                );
+            }
         }
     }
 }
@@ -190,6 +207,14 @@ pub(super) fn paint_toast(
     let Some(toast) = model.toast.as_ref() else {
         return Ok(());
     };
+    if toast.kind == ToastKind::Osd {
+        if let Some(ref osd) = model.osd {
+            return super::osd::paint_osd(
+                dc, brush, brushes, scratch, formats, pill, pill_radius, osd, theme, accent_col,
+                translucent, alpha,
+            );
+        }
+    }
     let cat_col = toast_accent(toast.kind, toast.accent, accent_col);
     let _ = brushes.fill_soft_spot(
         dc,
@@ -205,19 +230,34 @@ pub(super) fn paint_toast(
 
     let cx = pill.x + 26.0;
     let cy = pill.center_y();
-    unsafe {
-        dc.FillEllipse(
-            &D2D1_ELLIPSE { point: Vector2 { X: cx, Y: cy }, radiusX: 13.0, radiusY: 13.0 },
-            set_color(brush, cat_col.with_alpha(0.22 * alpha)),
-        );
-        dc.DrawEllipse(
-            &D2D1_ELLIPSE { point: Vector2 { X: cx, Y: cy }, radiusX: 13.0, radiusY: 13.0 },
-            set_color(brush, cat_col.with_alpha(0.45 * alpha)),
-            0.9,
-            None,
-        );
+    if let Some(swatch) = toast.swatch {
+        unsafe {
+            dc.FillEllipse(
+                &D2D1_ELLIPSE { point: Vector2 { X: cx, Y: cy }, radiusX: 11.5, radiusY: 11.5 },
+                set_color(brush, swatch.with_alpha(alpha)),
+            );
+            dc.DrawEllipse(
+                &D2D1_ELLIPSE { point: Vector2 { X: cx, Y: cy }, radiusX: 11.5, radiusY: 11.5 },
+                set_color(brush, ColorRgba::new(1.0, 1.0, 1.0, 0.72 * alpha)),
+                1.2,
+                None,
+            );
+        }
+    } else {
+        unsafe {
+            dc.FillEllipse(
+                &D2D1_ELLIPSE { point: Vector2 { X: cx, Y: cy }, radiusX: 13.0, radiusY: 13.0 },
+                set_color(brush, cat_col.with_alpha(0.22 * alpha)),
+            );
+            dc.DrawEllipse(
+                &D2D1_ELLIPSE { point: Vector2 { X: cx, Y: cy }, radiusX: 13.0, radiusY: 13.0 },
+                set_color(brush, cat_col.with_alpha(0.45 * alpha)),
+                0.9,
+                None,
+            );
+        }
+        draw_kind_glyph(dc, brush, cx, cy, toast.kind, cat_col.with_alpha(alpha));
     }
-    draw_kind_glyph(dc, brush, cx, cy, toast.kind, cat_col.with_alpha(alpha));
 
     let text_right_pad = if toast.action_label.is_some() { 136.0 } else { 68.0 };
     draw_text(

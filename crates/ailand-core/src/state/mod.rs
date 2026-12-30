@@ -40,6 +40,8 @@ pub enum ToastKind {
     Power,
     Download,
     Notification,
+    Osd,
+    SmartClip,
 }
 
 /// Payload shown in `IslandState::Toast`.
@@ -53,6 +55,7 @@ pub struct ToastData {
     pub accent: Option<ColorRgba>,
     pub action_path: Option<String>,
     pub action_label: Option<String>,
+    pub swatch: Option<ColorRgba>,
 }
 
 impl ToastData {
@@ -78,11 +81,17 @@ impl ToastData {
             accent,
             action_path,
             action_label: None,
+            swatch: None,
         }
     }
 
     pub fn with_action_label(mut self, label: impl Into<String>) -> Self {
         self.action_label = Some(label.into());
+        self
+    }
+
+    pub fn with_swatch(mut self, swatch: Option<ColorRgba>) -> Self {
+        self.swatch = swatch;
         self
     }
 
@@ -112,6 +121,8 @@ pub struct QuickAskModel {
     pub ai_error: String,
     pub status: String,
     pub gemini_configured: bool,
+    pub history: Vec<(String, String)>,
+    pub pending_prompt: String,
 }
 
 impl QuickAskModel {
@@ -136,6 +147,10 @@ impl QuickAskModel {
         self.status.clear();
         self.status.shrink_to_fit();
         self.gemini_configured = false;
+        self.history.clear();
+        self.history.shrink_to_fit();
+        self.pending_prompt.clear();
+        self.pending_prompt.shrink_to_fit();
     }
 
     pub fn has_copyable_result(&self) -> bool {

@@ -86,7 +86,7 @@ pub(super) fn paint_quick_ask(
 
     let inp_r = RectF::new(pill.x + 18.0, pill.y + 10.0, pill.w - 150.0, 30.0);
     let query_disp = if qa.query.is_empty() {
-        "Pregunta a Gemini, calcula (15% de 200) o busca apps…"
+        "Pregunta (@clip @ocr), timer (10m café) o comando (hdr/tv/mute)…"
     } else {
         d2d.text_scratch.clear();
         let _ = write!(&mut d2d.text_scratch, "{}▏", qa.query);
@@ -214,9 +214,9 @@ pub(super) fn paint_quick_ask(
         }
     } else if qa.calc.is_none() {
         let hint = if qa.gemini_configured {
-            "Ejemplos: «100 usd a mxn», «15% de 450», «notepad», o pulsa Enter para Gemini."
+            "Ejemplos: «@clip resume esto», «@ocr explica», «10m café», «hdr», «tv», «mute», «sleep» o busca apps fuzzy."
         } else {
-            "Ejemplos: «100 usd a mxn», «25 c a f», «calc». Configura Gemini API Key en Ajustes."
+            "Ejemplos: «10m café», «100 usd a mxn», «hdr», «mute», «color», «pin», «clip», «sleep» o apps."
         };
         d2d.utf16_scratch.clear();
         d2d.utf16_scratch.extend(hint.encode_utf16());

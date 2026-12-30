@@ -4,8 +4,9 @@ use crate::app_launch::AppLaunchData;
 use crate::discord::DiscordModel;
 use crate::gaming::GameBarModel;
 use crate::layout::{
-    compute_target_pill_with_compact_w, stage_size_for_mode, ExpandedAction, HubTab, StageMode,
-    COMPACT_MEDIA_H, COMPACT_MEDIA_MAX_W, COMPACT_MEDIA_MIN_W, COMPACT_MEDIA_W, TOP_PAD_NORMAL,
+    compute_target_pill_with_compact_w, stage_size_for_mode, ExpandedAction, HubTab, PillGeometry,
+    RectF, StageMode, COMPACT_H, COMPACT_MEDIA_H, COMPACT_MEDIA_MAX_W, COMPACT_MEDIA_MIN_W,
+    COMPACT_MEDIA_W, COMPACT_RADIUS, TOP_PAD_NORMAL,
 };
 use crate::media::{resolve_compact_lyric_text, MediaSnapshot};
 use crate::motion::{Spring1D, SpringParams, SpringRect, SPRING_COLLAPSE, SPRING_EXPAND, SPRING_LYRIC_GLIDE};
@@ -84,6 +85,10 @@ pub struct IslandModel {
     pub manual_peek: bool,
     pub peek_hover_wake: bool,
     pub ferro: super::FerrofluidState,
+    pub privacy: crate::privacy::PrivacyState,
+    pub osd: Option<crate::osd::OsdState>,
+    pub live_activity: Option<crate::live_activity::LiveActivity>,
+    pub express_timer: Option<crate::live_activity::ExpressTimer>,
     pub(super) active_spring: SpringParams,
 }
 
@@ -166,6 +171,10 @@ impl IslandModel {
             manual_peek: false,
             peek_hover_wake: false,
             ferro: super::FerrofluidState::new_floating(),
+            privacy: crate::privacy::PrivacyState::default(),
+            osd: None,
+            live_activity: None,
+            express_timer: None,
             active_spring: SPRING_COLLAPSE,
         }
     }
@@ -356,6 +365,59 @@ impl IslandModel {
         }
     }
 
+    /// Computes the resting pill geometry for `state`, widening idle Compact when privacy,
+    /// a Live Activity, or an Express Timer is active.
+    pub fn target_pill_for(&self, state: IslandState) -> PillGeometry {
+        if state == IslandState::Compact && !self.media.has_media {
+            let custom_w = if self.live_activity.is_some() || self.express_timer.is_some() {
+                Some(crate::live_activity::COMPACT_ACTIVITY_W)
+            } else if self.privacy.is_any_active() {
+                Some(crate::privacy::COMPACT_PRIVACY_W)
+            } else {
+                None
+            };
+            if let Some(pw) = custom_w {
+                let ph = COMPACT_H;
+                let x = ((self.stage_w_dip - pw) * 0.5).max(0.0);
+                return PillGeometry {
+                    rect: RectF::new(x, TOP_PAD_NORMAL, pw, ph),
+                    radius: COMPACT_RADIUS,
+                };
+            }
+        }
+        compute_target_pill_with_compact_w(
+            state,
+            self.media.has_media,
+            self.compact_media_w_dip,
+            self.stage_w_dip,
+            TOP_PAD_NORMAL,
+            0.0,
+        )
+    }
+
+    /// Smoothly updates compact idle pill width when Live Activity / Timer state flips.
+    pub fn sync_compact_idle_width(&mut self) {
+        if self.state == IslandState::Compact && !self.media.has_media {
+            self.active_spring = SPRING_LYRIC_GLIDE;
+            let target = self.target_pill_for(IslandState::Compact);
+            self.pill_spring.set_target(target);
+        }
+    }
+
+    /// Applies an updated privacy state; returns `true` only if the state actually changed.
+    pub fn apply_privacy_state(&mut self, next: crate::privacy::PrivacyState) -> bool {
+        if self.privacy == next {
+            return false;
+        }
+        self.privacy = next;
+        if self.state == IslandState::Compact && !self.media.has_media {
+            self.active_spring = SPRING_LYRIC_GLIDE;
+            let target = self.target_pill_for(IslandState::Compact);
+            self.pill_spring.set_target(target);
+        }
+        true
+    }
+
     /// Updates media state and widens/shrinks the compact pill smoothly on `has_media` changes.
     pub fn apply_media_snapshot(&mut self, snap: MediaSnapshot) {
         let had_media = self.media.has_media;
@@ -383,14 +445,7 @@ impl IslandModel {
                 self.sync_stage_size(sw, sh);
             }
             self.active_spring = SPRING_EXPAND;
-            let target = compute_target_pill_with_compact_w(
-                IslandState::Compact,
-                has_media,
-                self.compact_media_w_dip,
-                self.stage_w_dip,
-                TOP_PAD_NORMAL,
-                0.0,
-            );
+            let target = self.target_pill_for(IslandState::Compact);
             self.pill_spring.set_target(target);
         }
     }

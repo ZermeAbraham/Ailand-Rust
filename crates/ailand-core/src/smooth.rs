@@ -97,6 +97,7 @@ pub enum GuardEventKind {
     GameExit,
     SmoothState,
     GuardHeartbeat,
+    RamAlert,
 }
 
 /// Parsed payload from `%LOCALAPPDATA%\AilandGuard\state.json`.
@@ -112,6 +113,9 @@ pub struct GuardStatePayload {
     pub smooth_closed_by_guard: bool,
     pub in_game: bool,
     pub discord_hook: Option<bool>,
+    pub ram_pct: Option<u8>,
+    pub suggest_exe: String,
+    pub suggest_ram_mb: u64,
 }
 
 /// Normalizes a game executable or tracker stem so `"cs2"` and `"cs2.exe"` match identically.
@@ -137,6 +141,7 @@ pub fn parse_guard_state_json(raw: &str) -> Option<GuardStatePayload> {
         "game_launch" | "launch" | "on_launch_hook" => GuardEventKind::GameLaunch,
         "game_exit" | "exit" | "on_exit_hook" => GuardEventKind::GameExit,
         "smooth_state" | "smooth" => GuardEventKind::SmoothState,
+        "ram_alert" => GuardEventKind::RamAlert,
         _ => GuardEventKind::GuardHeartbeat,
     };
     let exe = v
@@ -154,6 +159,9 @@ pub fn parse_guard_state_json(raw: &str) -> Option<GuardStatePayload> {
         .unwrap_or(false);
     let in_game = v.get("in_game").and_then(|x| x.as_bool()).unwrap_or(false);
     let discord_hook = v.get("discord_hook").and_then(|x| x.as_bool());
+    let ram_pct = v.get("ram_pct").and_then(|x| x.as_i64()).map(|n| n.clamp(0, 100) as u8);
+    let suggest_exe = v.get("suggest_exe").and_then(|x| x.as_str()).unwrap_or("").to_string();
+    let suggest_ram_mb = v.get("suggest_ram_mb").and_then(|x| x.as_i64()).unwrap_or(0).max(0) as u64;
     Some(GuardStatePayload {
         seq,
         pid,
@@ -165,6 +173,9 @@ pub fn parse_guard_state_json(raw: &str) -> Option<GuardStatePayload> {
         smooth_closed_by_guard,
         in_game,
         discord_hook,
+        ram_pct,
+        suggest_exe,
+        suggest_ram_mb,
     })
 }
 
@@ -337,6 +348,13 @@ edge = "bottom"
         assert_eq!(st.discord_hook, Some(false));
         assert_eq!(normalize_game_key("CS2.EXE"), "cs2");
         assert_eq!(normalize_game_key("cs2"), "cs2");
+
+        let ram_raw = r#"{"seq":43,"pid":1234,"boot_id":777,"timestamp_ms":1700000000200,"event":"ram_alert","exe":"cs2.exe","in_game":true,"ram_pct":89,"suggest_exe":"chrome.exe","suggest_ram_mb":1420}"#;
+        let rs = parse_guard_state_json(ram_raw).expect("valid ram_alert json");
+        assert_eq!(rs.event, GuardEventKind::RamAlert);
+        assert_eq!(rs.ram_pct, Some(89));
+        assert_eq!(rs.suggest_exe, "chrome.exe");
+        assert_eq!(rs.suggest_ram_mb, 1420);
     }
 
     #[test]

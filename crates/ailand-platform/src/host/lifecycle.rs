@@ -16,7 +16,12 @@ use super::AppState;
 
 /// Allows cross-integrity `PostMessageW` (e.g. elevated Ailand ↔ non-elevated guard/explorer).
 pub(super) fn allow_uipi_messages(hwnd: HWND) {
-    for msg in [ailand_guard_msg(), ailand_wake_msg(), taskbar_created_msg()] {
+    for msg in [
+        ailand_guard_msg(),
+        ailand_wake_msg(),
+        taskbar_created_msg(),
+        crate::services::ailand_live_activity_msg(),
+    ] {
         if msg != 0 {
             unsafe {
                 let _ = ChangeWindowMessageFilterEx(hwnd, msg, MSGFLT_ALLOW, None);
@@ -50,6 +55,8 @@ impl AppState {
             sw.close();
         }
         self.stop_phase_c_services();
+        self.stop_privacy_monitor();
+        self.stop_osd_monitor();
         self.stop_smooth_bridge();
         self.stop_battery_monitor();
         self.stop_discord_service();

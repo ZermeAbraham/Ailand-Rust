@@ -77,17 +77,12 @@ impl AppState {
                     }
                     self.last_dl_progress_toast = Some(now);
                     let mb = bytes as f32 / (1024.0 * 1024.0);
-                    self.trigger_toast_kind(
-                        "Descargando…",
-                        &format!("{file_name} · {mb:.1} MB"),
-                        1.8,
-                        ToastKind::Download,
-                        None,
-                        None,
-                    );
+                    let short: String = file_name.chars().take(12).collect();
+                    self.set_internal_live_activity(format!("{short} {mb:.0}MB"), None, 6);
                 }
                 DownloadEvent::Completed(item) => {
                     self.last_dl_progress_toast = None;
+                    self.clear_internal_live_activity();
                     let size = format_file_size(item.size_bytes);
                     let added_to_shelf = if self.model.settings.mod_shelf {
                         let p = std::path::PathBuf::from(&item.full_path);

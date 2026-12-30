@@ -8,13 +8,18 @@ pub mod gaming;
 pub mod hotkeys;
 pub mod json;
 pub mod layout;
+pub mod live_activity;
 pub mod media;
 pub mod motion;
+pub mod osd;
 pub mod otp;
+pub mod privacy;
 pub mod productivity;
+pub mod quick_commands;
 pub mod screenshot;
 pub mod settings;
 mod settings_serde;
+pub mod smart_clip;
 pub mod smooth;
 pub mod state;
 pub mod theme;
@@ -41,6 +46,10 @@ pub use otp::{
     is_allowed_otp_source, is_imap_provider_available, is_mail_or_bridge_app, text_has_otp_anchor,
     OtpDiagnostic, IMAP_PRESETS,
 };
+pub use privacy::{
+    compact_privacy_hit_rect, hit_test_expanded_privacy, parse_consent_subkey_app_name,
+    PrivacyState, COMPACT_MEDIA_PRIVACY_RESERVE, COMPACT_PRIVACY_W,
+};
 pub use hotkeys::{
     validate_hotkey_binding, HotkeyAction, HotkeyBinding, HotkeyConfig, HotkeyValidation,
     HK_MOD_ALT, HK_MOD_CONTROL, HK_MOD_SHIFT, HK_MOD_WIN,
@@ -58,6 +67,10 @@ pub use layout::{
     PEEK_RADIUS, PEEK_W, QUICK_ASK_H, QUICK_ASK_RADIUS, QUICK_ASK_W, SHADOW_MARGIN, TOAST_H,
     TOAST_RADIUS, TOAST_W, TOP_MARGIN, TOP_PAD_NORMAL,
 };
+pub use live_activity::{
+    format_live_activity_json, parse_live_activity_json, ExpressTimer, LiveActivity,
+    LiveActivityPayload, COMPACT_ACTIVITY_W,
+};
 pub use media::{
     active_lyric_at, build_aura_wash, extract_aura_palette, extract_dominant_color,
     extract_json_string_field, format_duration_ms, parse_lrc, resolve_compact_lyric_text,
@@ -67,6 +80,10 @@ pub use motion::{
     Spring1D, SpringParams, SpringRect, SPRING_COLLAPSE, SPRING_EXPAND, SPRING_GAMEBAR,
     SPRING_HOVER, SPRING_HOVER_POP, SPRING_LYRIC_GLIDE, SPRING_PEEK, SPRING_TOAST,
 };
+pub use osd::{
+    classify_audio_device_icon, friendly_audio_device_short_name, AudioDeviceIcon, OsdKind,
+    OsdState,
+};
 pub use productivity::{
     default_city_for_country, ed25519_verify, format_file_size, parse_hex_bytes,
     parse_open_meteo_response, sha256_hex, Sha256Hasher,
@@ -74,11 +91,18 @@ pub use productivity::{
     ClipboardItem, ClipboardItemKind, ShelfItem, ShelfKind, TempUnit, WeatherCity, WeatherDay,
     WeatherHour, WeatherIcon, WeatherSnapshot, CLIPBOARD_VISIBLE_ROWS, SHELF_VISIBLE_TILES,
 };
+pub use quick_commands::{
+    fuzzy_match_score, parse_express_timer, parse_prompt_context_tags, parse_quick_command,
+    ExpressTimerSpec, PromptContextTags, QuickCommand,
+};
 pub use screenshot::{
     bake_commands_into_pbgra, ShotCmd, ShotEditorModel, ShotTool, SHOT_COLORS, SHOT_MAX_UNDO,
     SHOT_STROKES,
 };
 pub use settings::{AppSettings, ModuleFlags, SettingsSection};
+pub use smart_clip::{
+    analyze_clipboard_smart, format_unix_iso, SmartClipAction, SmartClipSuggestion,
+};
 pub use smooth::{
     extract_wpn_toast_texts, normalize_game_key, parse_guard_state_json, parse_smooth_config_toml,
     GuardEventKind, GuardStatePayload, SmoothConfigSnapshot,

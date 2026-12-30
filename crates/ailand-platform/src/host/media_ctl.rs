@@ -25,6 +25,22 @@ impl AppState {
         }
     }
 
+    /// Recomputes compact media pill width for the current lyric line plus optional privacy dot reserve.
+    pub(super) fn recalc_compact_media_width(&mut self) {
+        let Some(line) = self.model.active_compact_lyric_line() else {
+            return;
+        };
+        let measured = self.render.measure_compact_lyric_width(&line);
+        let reserve = if self.model.privacy.is_any_active() {
+            ailand_core::COMPACT_MEDIA_PRIVACY_RESERVE
+        } else {
+            0.0
+        };
+        let target_w = compute_compact_media_width(measured + reserve);
+        self.model.set_compact_media_width(target_w);
+        self.sync_anim_timer();
+    }
+
     /// Returns true if the compact single-line lyric text changed.
     pub(super) fn sync_compact_media_width(&mut self) -> bool {
         let Some(line) = self.model.active_compact_lyric_line() else {
@@ -33,15 +49,12 @@ impl AppState {
         if line == self.model.last_compact_text {
             return false;
         }
-        let measured = self.render.measure_compact_lyric_width(&line);
-        let target_w = compute_compact_media_width(measured);
         let is_first = self.model.last_compact_text.is_empty();
         self.model.last_compact_text = line;
         if !is_first {
             self.model.lyric_fade = 0.0;
         }
-        self.model.set_compact_media_width(target_w);
-        self.sync_anim_timer();
+        self.recalc_compact_media_width();
         true
     }
 

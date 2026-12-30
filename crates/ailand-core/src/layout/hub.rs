@@ -17,15 +17,17 @@ pub enum HubTab {
     Shelf,
     Weather,
     Discord,
+    Timer,
 }
 
 impl HubTab {
-    pub const ALL: [HubTab; 5] = [
+    pub const ALL: [HubTab; 6] = [
         HubTab::Home,
         HubTab::Clipboard,
         HubTab::Shelf,
         HubTab::Weather,
         HubTab::Discord,
+        HubTab::Timer,
     ];
 
     pub const fn label(self) -> &'static str {
@@ -35,6 +37,7 @@ impl HubTab {
             HubTab::Shelf => "Estante",
             HubTab::Weather => "Clima",
             HubTab::Discord => "Discord",
+            HubTab::Timer => "Timer",
         }
     }
 }
@@ -61,6 +64,12 @@ pub enum ExpandedAction {
     HomeCopyRecentClip,
     HomeRecentClipToShelf,
     HomeDismissRecentClip,
+    HomeToggleVolMute,
+    HomeCycleAudioOut,
+    // Express Timer tab
+    TimerTogglePause,
+    TimerAddMinute,
+    TimerStop,
     // Clipboard
     ClipSetFilter(ClipboardFilter),
     ClipToggleSearch,
@@ -96,7 +105,12 @@ pub enum ExpandedAction {
 
 /// Returns the visible Minimal Hub tabs honoring enabled modules in `ModuleFlags`.
 pub fn visible_hub_tabs(flags: ModuleFlags) -> Vec<HubTab> {
-    let mut tabs = Vec::with_capacity(5);
+    visible_hub_tabs_with_timer(flags, false)
+}
+
+/// Returns visible hub tabs including the dynamic `HubTab::Timer` only while a timer is active.
+pub fn visible_hub_tabs_with_timer(flags: ModuleFlags, show_timer: bool) -> Vec<HubTab> {
+    let mut tabs = Vec::with_capacity(6);
     tabs.push(HubTab::Home);
     if flags.clipboard {
         tabs.push(HubTab::Clipboard);
@@ -110,6 +124,9 @@ pub fn visible_hub_tabs(flags: ModuleFlags) -> Vec<HubTab> {
     if flags.discord {
         tabs.push(HubTab::Discord);
     }
+    if show_timer {
+        tabs.push(HubTab::Timer);
+    }
     tabs
 }
 
@@ -117,7 +134,7 @@ pub fn visible_hub_tabs(flags: ModuleFlags) -> Vec<HubTab> {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ExpandedHeaderLayout {
     pub header_band: RectF,
-    pub tabs: [(HubTab, RectF); 5],
+    pub tabs: [(HubTab, RectF); 6],
     pub tab_count: usize,
     pub privacy_btn: RectF,
     pub gamebar_btn: RectF,
@@ -130,15 +147,25 @@ impl ExpandedHeaderLayout {
     }
 
     pub fn for_pill(pill: RectF) -> Self {
-        Self::for_pill_with_modules(pill, ModuleFlags::default_hub())
+        Self::for_pill_with_modules_and_timer(pill, ModuleFlags::default_hub(), false)
     }
 
     pub fn for_pill_with_modules(pill: RectF, modules: ModuleFlags) -> Self {
+        Self::for_pill_with_modules_and_timer(pill, modules, false)
+    }
+
+    pub fn for_pill_with_modules_and_timer(
+        pill: RectF,
+        modules: ModuleFlags,
+        show_timer: bool,
+    ) -> Self {
         let pad_x = 18.0;
         let y = pill.y + 10.0;
         let h = 26.0;
+        let compact_tabs = show_timer && modules.clipboard && modules.shelf && modules.weather && modules.discord;
+        let gap = if compact_tabs { 7.0 } else { 10.0 };
         let mut cx = pill.x + pad_x;
-        let mut tabs = [(HubTab::Home, RectF::empty()); 5];
+        let mut tabs = [(HubTab::Home, RectF::empty()); 6];
         let mut count = 0usize;
         for tab in HubTab::ALL {
             let show = match tab {
@@ -147,19 +174,32 @@ impl ExpandedHeaderLayout {
                 HubTab::Shelf => modules.shelf,
                 HubTab::Weather => modules.weather,
                 HubTab::Discord => modules.discord,
+                HubTab::Timer => show_timer,
             };
             if !show {
                 continue;
             }
-            let w = match tab {
-                HubTab::Home => 46.0,
-                HubTab::Clipboard => 88.0,
-                HubTab::Shelf => 56.0,
-                HubTab::Weather => 44.0,
-                HubTab::Discord => 56.0,
+            let w = if compact_tabs {
+                match tab {
+                    HubTab::Home => 40.0,
+                    HubTab::Clipboard => 80.0,
+                    HubTab::Shelf => 50.0,
+                    HubTab::Weather => 38.0,
+                    HubTab::Discord => 50.0,
+                    HubTab::Timer => 40.0,
+                }
+            } else {
+                match tab {
+                    HubTab::Home => 46.0,
+                    HubTab::Clipboard => 88.0,
+                    HubTab::Shelf => 56.0,
+                    HubTab::Weather => 44.0,
+                    HubTab::Discord => 56.0,
+                    HubTab::Timer => 44.0,
+                }
             };
             tabs[count] = (tab, RectF::new(cx, y, w, h));
-            cx += w + 10.0;
+            cx += w + gap;
             count += 1;
         }
         let icon_s = 26.0;
@@ -179,6 +219,30 @@ impl ExpandedHeaderLayout {
             privacy_btn,
             gamebar_btn,
             settings_btn,
+        }
+    }
+}
+
+/// Interactive controls inside the dynamic `HubTab::Timer` tab.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TimerTabLayout {
+    pub pause_btn: RectF,
+    pub add_min_btn: RectF,
+    pub stop_btn: RectF,
+}
+
+impl TimerTabLayout {
+    pub fn for_pill(pill: RectF) -> Self {
+        let gap = 10.0;
+        let total_w = 344.0f32.min((pill.w - 60.0).max(220.0));
+        let start_x = pill.center_x() - total_w * 0.5;
+        let btn_w = (total_w - gap * 2.0) / 3.0;
+        let btn_y = pill.bottom() - 48.0;
+        let btn_h = 30.0;
+        Self {
+            pause_btn: RectF::new(start_x, btn_y, btn_w, btn_h),
+            add_min_btn: RectF::new(start_x + btn_w + gap, btn_y, btn_w, btn_h),
+            stop_btn: RectF::new(start_x + (btn_w + gap) * 2.0, btn_y, btn_w, btn_h),
         }
     }
 }
@@ -203,9 +267,33 @@ pub struct ExpandedButtons {
     pub right_pill_bottom: RectF,
     pub clip_shelf_btn: RectF,
     pub clip_close_btn: RectF,
+    pub audio_strip: RectF,
 }
 
 impl ExpandedButtons {
+    /// Interactive hover+wheel chips along the bottom of the Home right pane:
+    /// returns `(volume_chip, optional_brightness_chip, audio_output_chip)`.
+    pub fn audio_chips(&self, has_brightness: bool) -> (RectF, Option<RectF>, RectF) {
+        let s = self.audio_strip;
+        if has_brightness {
+            let gap = 5.0;
+            let vol_w = ((s.w - gap * 2.0) * 0.31).round();
+            let br_w = ((s.w - gap * 2.0) * 0.30).round();
+            let out_w = (s.w - gap * 2.0 - vol_w - br_w).max(40.0);
+            let vol = RectF::new(s.x, s.y, vol_w, s.h);
+            let br = RectF::new(vol.right() + gap, s.y, br_w, s.h);
+            let out = RectF::new(br.right() + gap, s.y, out_w, s.h);
+            (vol, Some(br), out)
+        } else {
+            let gap = 5.0;
+            let vol_w = ((s.w - gap) * 0.43).round();
+            let out_w = (s.w - gap - vol_w).max(50.0);
+            let vol = RectF::new(s.x, s.y, vol_w, s.h);
+            let out = RectF::new(vol.right() + gap, s.y, out_w, s.h);
+            (vol, None, out)
+        }
+    }
+
     pub fn for_pill(pill: RectF) -> Self {
         let pad_x = 18.0;
         let divider_x = (pill.x + pill.w * 0.61).round();
@@ -241,9 +329,10 @@ impl ExpandedButtons {
 
         let rx = divider_x + 16.0;
         let rw = (pill.right() - pad_x - rx).max(96.0);
-        let weather_box = RectF::new(rx, pill.y + 54.0, rw, 34.0);
-        let right_pill_top = RectF::new(rx, pill.y + 98.0, rw, 30.0);
-        let right_pill_bottom = RectF::new(rx, pill.y + 136.0, rw, 28.0);
+        let weather_box = RectF::new(rx, pill.y + 48.0, rw, 30.0);
+        let right_pill_top = RectF::new(rx, pill.y + 84.0, rw, 28.0);
+        let right_pill_bottom = RectF::new(rx, pill.y + 118.0, rw, 28.0);
+        let audio_strip = RectF::new(rx, pill.y + 156.0, rw, 28.0);
         let clip_close_btn =
             RectF::new(right_pill_bottom.right() - 22.0, right_pill_bottom.y + 5.0, 18.0, 18.0);
         let clip_shelf_btn =
@@ -267,6 +356,7 @@ impl ExpandedButtons {
             right_pill_bottom,
             clip_shelf_btn,
             clip_close_btn,
+            audio_strip,
         }
     }
 }
@@ -287,7 +377,8 @@ mod tests {
     #[test]
     fn expanded_media_and_lyrics_layouts_have_zero_overlaps() {
         let pill = RectF::new(0.0, 0.0, EXPANDED_W, EXPANDED_H);
-        let hdr_all = ExpandedHeaderLayout::for_pill_with_modules(pill, ModuleFlags::ALL_ON);
+        let hdr_all = ExpandedHeaderLayout::for_pill_with_modules_and_timer(pill, ModuleFlags::ALL_ON, true);
+        assert_eq!(hdr_all.active_tabs().len(), 6);
         for &(_, tab_r) in hdr_all.active_tabs() {
             assert!(!rects_overlap(hdr_all.privacy_btn, tab_r), "privacy_btn overlaps tab {tab_r:?}");
         }
@@ -296,6 +387,30 @@ mod tests {
 
         let hdr = ExpandedHeaderLayout::for_pill(pill);
         let btns = ExpandedButtons::for_pill(pill);
+        let (vol_r, br_opt, out_r) = btns.audio_chips(true);
+        let br_r = br_opt.expect("brightness chip");
+        let right_stack = [
+            hdr.header_band,
+            btns.weather_box,
+            btns.right_pill_top,
+            btns.right_pill_bottom,
+            vol_r,
+            br_r,
+            out_r,
+        ];
+        for r in right_stack {
+            assert!(inside_pill(pill, r), "right rect out of pill: {r:?}");
+        }
+        for i in 0..right_stack.len() {
+            for j in (i + 1)..right_stack.len() {
+                assert!(
+                    !rects_overlap(right_stack[i], right_stack[j]),
+                    "right overlap ({i},{j}): {:?} vs {:?}",
+                    right_stack[i],
+                    right_stack[j]
+                );
+            }
+        }
         let divider = RectF::new(btns.divider_x, btns.divider_top, 1.0, btns.divider_bottom - btns.divider_top);
 
         // Normal media mode rects

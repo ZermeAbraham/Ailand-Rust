@@ -161,8 +161,9 @@ fn now_filetime_ticks() -> i64 {
     (secs + FILETIME_EPOCH_OFFSET) * TICKS_PER_SEC
 }
 
-/// Incremental read-only scan of `wpndatabase.db`. On `emit == true`, only fetches rows with
-/// `Id > last_max_id` (resetting to 0 if the DB shrank/recycled IDs).
+/// Incremental read-only scan of `wpndatabase.db`. On `emit == true`, inspects the latest 20
+/// active toasts (sorted DESC, replayed ASC) and deduplicates via `seen_sigs` so in-place ID
+/// updates from apps that reuse notification IDs are caught immediately.
 fn scan_wpn_db(
     db_path: &Path,
     seen_sigs: &mut HashMap<i64, u64>,
@@ -185,26 +186,34 @@ fn scan_wpn_db(
         *last_max_id = 0;
         seen_sigs.clear();
     }
-    if emit && db_max_id <= *last_max_id {
-        return Some(());
-    }
-
-    let since_id = if emit { *last_max_id } else { 0 };
-    let stmt = db.prepare(
-        "SELECT n.Id, n.Payload, h.PrimaryId FROM Notification n \
-         JOIN NotificationHandler h ON h.RecordId = n.HandlerId \
-         WHERE n.Type = 'toast' AND n.Id > ?1 \
-           AND (coalesce(n.ExpiryTime, 0) = 0 OR n.ExpiryTime > ?2) \
-         ORDER BY n.Id ASC;",
-    )?;
-    stmt.bind_int64(1, since_id);
-    stmt.bind_int64(2, now_ft);
 
     let mut rows: Vec<(i64, String, String)> = Vec::new();
-    while stmt.step() == SQLITE_ROW {
-        rows.push((stmt.col_int64(0), stmt.col_text(1), stmt.col_text(2)));
+    if emit {
+        let stmt = db.prepare(
+            "SELECT n.Id, n.Payload, h.PrimaryId FROM Notification n \
+             JOIN NotificationHandler h ON h.RecordId = n.HandlerId \
+             WHERE n.Type = 'toast' \
+               AND (coalesce(n.ExpiryTime, 0) = 0 OR n.ExpiryTime > ?1) \
+             ORDER BY n.Id DESC LIMIT 20;",
+        )?;
+        stmt.bind_int64(1, now_ft);
+        while stmt.step() == SQLITE_ROW {
+            rows.push((stmt.col_int64(0), stmt.col_text(1), stmt.col_text(2)));
+        }
+        rows.reverse();
+    } else {
+        let stmt = db.prepare(
+            "SELECT n.Id, n.Payload, h.PrimaryId FROM Notification n \
+             JOIN NotificationHandler h ON h.RecordId = n.HandlerId \
+             WHERE n.Type = 'toast' \
+               AND (coalesce(n.ExpiryTime, 0) = 0 OR n.ExpiryTime > ?1) \
+             ORDER BY n.Id ASC;",
+        )?;
+        stmt.bind_int64(1, now_ft);
+        while stmt.step() == SQLITE_ROW {
+            rows.push((stmt.col_int64(0), stmt.col_text(1), stmt.col_text(2)));
+        }
     }
-    drop(stmt);
 
     let mut emitted_any = false;
     let mut next_max_id = (*last_max_id).max(db_max_id);

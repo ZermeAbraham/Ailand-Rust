@@ -3,14 +3,17 @@
 
 use ailand_core::{AudioDeviceIcon, ColorRgba, OsdKind, OsdState, RectF, ThemeSpec};
 use windows::core::Result;
-use windows::Win32::Graphics::Direct2D::{ID2D1DeviceContext, ID2D1SolidColorBrush, D2D1_ELLIPSE};
+use windows::Win32::Graphics::Direct2D::{
+    ID2D1DeviceContext, ID2D1Factory1, ID2D1SolidColorBrush, D2D1_ELLIPSE,
+};
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
 };
 use windows_numerics::Vector2;
 
 use crate::d2d::BrushCache;
-use super::{draw_text, rounded_rect, set_color, to_d2d_rect};
+use super::liquid::paint_pill_liquid_fill;
+use super::{draw_text, rounded_rect, set_color};
 
 fn draw_speaker_glyph(
     dc: &ID2D1DeviceContext,
@@ -119,6 +122,7 @@ fn draw_audio_device_glyph(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn paint_osd(
     dc: &ID2D1DeviceContext,
+    factory: &ID2D1Factory1,
     brush: &ID2D1SolidColorBrush,
     brushes: &mut BrushCache,
     scratch: &mut Vec<u16>,
@@ -126,6 +130,8 @@ pub(super) fn paint_osd(
     pill: RectF,
     pill_radius: f32,
     osd: &OsdState,
+    liquid_phase: f32,
+    liquid_energy: f32,
     theme: ThemeSpec,
     accent_col: ColorRgba,
     translucent: bool,
@@ -137,17 +143,33 @@ pub(super) fn paint_osd(
         OsdKind::Brightness => ColorRgba::from_hex(0xFBBF24, 1.0),
         OsdKind::AudioDevice => ColorRgba::from_hex(0x38BDF8, 1.0),
     };
-    let _ = brushes.fill_soft_spot(
-        dc,
-        pill,
-        pill_radius,
-        pill.x + 28.0,
-        pill.center_y(),
-        72.0,
-        42.0,
-        cat_col,
-        0.22 * alpha,
-    );
+    if matches!(osd.kind, OsdKind::Volume | OsdKind::Brightness) {
+        let lvl = if osd.muted { 0.0 } else { osd.display_level };
+        paint_pill_liquid_fill(
+            dc,
+            factory,
+            brush,
+            pill,
+            pill_radius,
+            lvl,
+            liquid_phase,
+            liquid_energy,
+            cat_col,
+            alpha,
+        );
+    } else {
+        let _ = brushes.fill_soft_spot(
+            dc,
+            pill,
+            pill_radius,
+            pill.x + 28.0,
+            pill.center_y(),
+            72.0,
+            42.0,
+            cat_col,
+            0.22 * alpha,
+        );
+    }
 
     let cx = pill.x + 26.0;
     let cy = pill.center_y();
@@ -181,42 +203,23 @@ pub(super) fn paint_osd(
                 dc, scratch, brush,
                 theme.text_primary.with_alpha(theme.text_primary.a * alpha),
                 translucent, &osd.title, &formats.toast_title,
-                RectF::new(left_x, pill.y + 8.0, content_w - 48.0, 18.0),
+                RectF::new(left_x, pill.y + 8.0, content_w - 58.0, 20.0),
                 DWRITE_TEXT_ALIGNMENT_LEADING,
             )?;
             draw_text(
                 dc, scratch, brush,
-                theme.text_secondary.with_alpha(0.95 * alpha),
-                translucent, &pct_label, &formats.label,
-                RectF::new(left_x + content_w - 48.0, pill.y + 8.0, 48.0, 18.0),
+                theme.text_secondary.with_alpha(0.78 * alpha),
+                translucent, &osd.subtitle, &formats.tiny,
+                RectF::new(left_x, pill.y + 26.0, content_w - 58.0, 16.0),
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+            )?;
+            draw_text(
+                dc, scratch, brush,
+                theme.text_primary.with_alpha(0.96 * alpha),
+                translucent, &pct_label, &formats.title,
+                RectF::new(left_x + content_w - 60.0, pill.y, 60.0, pill.h),
                 DWRITE_TEXT_ALIGNMENT_TRAILING,
             )?;
-
-            // Liquid bar track + sheen fill + glowing leading droplet
-            let bar = RectF::new(left_x, pill.y + 32.0, content_w, 7.0);
-            let fill_w = (bar.w * osd.display_level.clamp(0.0, 1.0)).max(0.0);
-            unsafe {
-                dc.FillRoundedRectangle(
-                    &rounded_rect(bar, 3.5),
-                    set_color(brush, ColorRgba::new(1.0, 1.0, 1.0, 0.12 * alpha)),
-                );
-                if fill_w > 1.5 {
-                    let fr = RectF::new(bar.x, bar.y, fill_w.max(7.0).min(bar.w), bar.h);
-                    dc.FillRoundedRectangle(&rounded_rect(fr, 3.5), set_color(brush, cat_col.with_alpha(0.92 * alpha)));
-                    dc.FillRectangle(
-                        &to_d2d_rect(RectF::new(fr.x + 3.0, fr.y + 1.0, (fr.w - 6.0).max(0.0), 1.6)),
-                        set_color(brush, ColorRgba::new(1.0, 1.0, 1.0, 0.30 * alpha)),
-                    );
-                    dc.FillEllipse(
-                        &D2D1_ELLIPSE {
-                            point: Vector2 { X: fr.right() - 3.5, Y: fr.center_y() },
-                            radiusX: 3.0,
-                            radiusY: 3.0,
-                        },
-                        set_color(brush, ColorRgba::new(1.0, 1.0, 1.0, 0.55 * alpha)),
-                    );
-                }
-            }
         }
         OsdKind::AudioDevice => {
             draw_text(

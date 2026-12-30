@@ -125,6 +125,7 @@ impl IslandModel {
             && self.hover_pop_spring.is_settled(0.004, 0.02)
             && self.ferro.is_settled()
             && self.lyric_fade >= 0.999
+            && self.liquid_energy <= 0.01
             && !matches!(self.state, IslandState::Toast | IslandState::AppLaunch)
             && self.drop_burst_progress <= 0.0
             && (self.state != IslandState::GameBar
@@ -426,6 +427,26 @@ impl IslandModel {
             false
         };
 
+        let osd_liquid = self.state == IslandState::Toast
+            && self.osd.as_ref().is_some_and(|o| {
+                matches!(
+                    o.kind,
+                    crate::osd::OsdKind::Volume | crate::osd::OsdKind::Brightness
+                )
+            });
+        let liquid_active = if osd_liquid || self.liquid_energy > 0.01 {
+            self.liquid_phase = (self.liquid_phase + clamped_dt * 4.2) % std::f32::consts::TAU;
+            if osd_liquid {
+                self.liquid_energy = 1.0;
+                true
+            } else {
+                self.liquid_energy = (self.liquid_energy - clamped_dt * 0.85).max(0.0);
+                self.liquid_energy > 0.01
+            }
+        } else {
+            false
+        };
+
         let pill_y = self.pill_spring.current().rect.y;
         let ferro_active = self.ferro.step(
             clamped_dt,
@@ -436,6 +457,6 @@ impl IslandModel {
             self.effective_accent(),
         );
 
-        pill_active || hover_active || pop_active || gamebar_active || toast_active || osd_active || burst_active || lyric_fade_active || ferro_active
+        pill_active || hover_active || pop_active || gamebar_active || toast_active || osd_active || liquid_active || burst_active || lyric_fade_active || ferro_active
     }
 }

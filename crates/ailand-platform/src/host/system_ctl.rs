@@ -3,9 +3,9 @@
 use ailand_core::{format_file_size, ColorRgba, IslandState, ToastKind};
 use ailand_gaming::AppLaunchHook;
 
-use crate::services::{DownloadEvent, DownloadMonitor, PowerAlert};
+use crate::services::{DownloadEvent, DownloadMonitor, PowerAlert, SteamDownloadEvent, SteamDownloadMonitor};
 
-use super::{AppState, WM_APP_DOWNLOAD, WM_APP_LAUNCH};
+use super::{AppState, WM_APP_DOWNLOAD, WM_APP_LAUNCH, WM_APP_STEAM_DL};
 
 impl AppState {
     pub(super) fn sync_app_launch_hook(&mut self) {
@@ -23,6 +23,35 @@ impl AppState {
             self.download_monitor = DownloadMonitor::start(self.hwnd.0 as isize, WM_APP_DOWNLOAD);
         } else if !want && self.download_monitor.is_some() {
             self.download_monitor = None;
+        }
+        if !self.demo_mode && self.steam_dl_monitor.is_none() {
+            self.steam_dl_monitor = SteamDownloadMonitor::start(self.hwnd.0 as isize, WM_APP_STEAM_DL);
+        }
+    }
+
+    pub(super) fn on_steam_download_events(&mut self) {
+        let events = match self.steam_dl_monitor.as_ref() {
+            Some(mon) => mon.drain(),
+            None => return,
+        };
+        for ev in events {
+            match ev {
+                SteamDownloadEvent::Active { name, progress_pct, staging } => {
+                    if self.model.in_game_hidden {
+                        continue;
+                    }
+                    let short: String = name.chars().take(12).collect();
+                    let label = if staging {
+                        format!("{short} · par.")
+                    } else {
+                        short
+                    };
+                    self.set_internal_live_activity(label, Some(progress_pct), 10);
+                }
+                SteamDownloadEvent::Cleared => {
+                    self.clear_internal_live_activity();
+                }
+            }
         }
     }
 
@@ -79,6 +108,10 @@ impl AppState {
                     let mb = bytes as f32 / (1024.0 * 1024.0);
                     let short: String = file_name.chars().take(12).collect();
                     self.set_internal_live_activity(format!("{short} {mb:.0}MB"), None, 6);
+                }
+                DownloadEvent::Cleared => {
+                    self.last_dl_progress_toast = None;
+                    self.clear_internal_live_activity();
                 }
                 DownloadEvent::Completed(item) => {
                     self.last_dl_progress_toast = None;

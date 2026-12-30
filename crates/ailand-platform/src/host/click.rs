@@ -133,9 +133,10 @@ impl AppState {
             }
             IslandState::Compact => {
                 let has_media_layout = self.model.media.has_media && pill.rect.w >= 180.0;
+                let has_live = self.model.express_timer.is_some() || self.model.live_activity.is_some();
                 if let Some(pr) = ailand_core::compact_privacy_hit_rect(
                     pill.rect,
-                    has_media_layout,
+                    has_media_layout || has_live,
                     &self.model.privacy,
                 ) {
                     if rounded_rect_contains(pr, 11.0, px, py)
@@ -144,6 +145,11 @@ impl AppState {
                         self.toggle_mic_mute_now();
                         return;
                     }
+                }
+                if !has_media_layout && self.model.express_timer.is_some() {
+                    self.model.active_tab = HubTab::Timer;
+                    self.transition_to(IslandState::Expanded);
+                    return;
                 }
                 if has_media_layout {
                     let art_rect = RectF::new(pill.rect.x + 8.0, pill.rect.center_y() - 13.0, 26.0, 26.0);
@@ -235,6 +241,11 @@ impl AppState {
             ExpandedAction::OpenGameBar => self.toggle_gamebar(GameBarTab::Utilities),
             ExpandedAction::OpenSettings => self.open_settings_window(),
             ExpandedAction::ToggleMicMute => self.toggle_mic_mute_now(),
+            ExpandedAction::HomeToggleVolMute => self.toggle_render_mute_from_home(),
+            ExpandedAction::HomeCycleAudioOut => self.cycle_audio_output_from_home(false),
+            ExpandedAction::TimerTogglePause => self.toggle_express_timer_pause(),
+            ExpandedAction::TimerAddMinute => self.add_express_timer_minute(),
+            ExpandedAction::TimerStop => self.cancel_express_timer(),
             other => {
                 let prev_state = self.model.state;
                 self.model.handle_expanded_action(other);

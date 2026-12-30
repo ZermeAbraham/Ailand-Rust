@@ -11,6 +11,7 @@ pub mod privacy;
 pub mod raw_input;
 pub mod smooth_bridge;
 pub mod startup;
+pub mod steam_downloads;
 
 pub use downloads::{DownloadEvent, DownloadMonitor};
 pub use guard_ipc::{is_guard_payload_fresh, is_guard_pid_alive, read_guard_state};
@@ -20,8 +21,8 @@ pub use live_activity::{
 pub use notifications::{NotificationEvent, NotificationService};
 pub use ocr::recognize_pbgra_ocr;
 pub use osd::{
-    parse_brightness_broadcast, toggle_system_render_mute, BrightnessNotifyGuard, OsdEvent,
-    OsdMonitor, PBT_POWERSETTINGCHANGE,
+    adjust_system_render_volume, parse_brightness_broadcast, toggle_system_render_mute,
+    BrightnessNotifyGuard, OsdEvent, OsdMonitor, PBT_POWERSETTINGCHANGE,
 };
 pub use power::{PowerAlert, PowerMonitor};
 pub use privacy::{
@@ -33,3 +34,4 @@ pub use raw_input::{
 };
 pub use smooth_bridge::SmoothBridgeService;
 pub use startup::{is_startup_enabled, set_startup_enabled, sync_startup_exe_path};
+pub use steam_downloads::{SteamDownloadEvent, SteamDownloadMonitor};

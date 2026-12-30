@@ -6,10 +6,12 @@ use std::sync::mpsc;
 use std::sync::Arc;
 
 use ailand_core::{
-    ClipboardItem, ClipboardItemKind, ExpandedAction, HubTab, IslandState, StageMode,
+    sha256_hex, ClipboardItem, ClipboardItemKind, ExpandedAction, HubTab, IslandState, StageMode,
     CLIPBOARD_VISIBLE_ROWS, SHELF_VISIBLE_TILES,
 };
-use ailand_productivity::{compress_paths_to_zip, ClipboardService, ShelfPasteData};
+use ailand_productivity::{
+    compress_paths_to_zip_with_progress, ClipboardService, RawClipboardCapture, ShelfPasteData,
+};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::System::DataExchange::{
     AddClipboardFormatListener, RemoveClipboardFormatListener,
@@ -27,7 +29,8 @@ impl AppState {
     }
 
     pub(super) fn sync_productivity_hooks(&mut self) {
-        let want_clip = self.model.effective_mod_clipboard() && !self.demo_mode;
+        let want_clip =
+            (self.model.settings.mod_clipboard || self.model.smooth_lite_active) && !self.demo_mode;
         if want_clip && !self.clip_listener_added {
             unsafe { self.clip_listener_added = AddClipboardFormatListener(self.hwnd).is_ok(); }
         } else if !want_clip && self.clip_listener_added {
@@ -117,20 +120,34 @@ impl AppState {
             }
             HubTab::Weather => self.activate_weather_tab(),
             HubTab::Discord => self.sync_discord_tab_visibility(),
-            HubTab::Home => {}
+            HubTab::Home | HubTab::Timer => {}
         }
         self.sync_media_timer();
     }
 
     pub(super) fn on_clipboard_update_msg(&mut self) {
         self.check_incognito_expiry();
-        if !self.clipboard.is_incognito() && self.model.effective_mod_clipboard() && !self.demo_mode {
+        let want_listen = self.model.effective_mod_clipboard() || self.model.smooth_lite_active;
+        if !self.clipboard.is_incognito() && want_listen && !self.demo_mode {
             self.arm_clipboard_debounce();
         }
     }
 
     pub(super) fn on_clipboard_captured(&mut self) {
-        if self.demo_mode || !self.model.effective_mod_clipboard() || self.clipboard.is_incognito() {
+        if self.demo_mode || self.clipboard.is_incognito() {
+            return;
+        }
+        if !self.model.effective_mod_clipboard() {
+            if self.model.smooth_lite_active {
+                if let Some(RawClipboardCapture::Text(text)) =
+                    self.clipboard.snapshot_os_clipboard(self.hwnd)
+                {
+                    let digest = sha256_hex(text.as_bytes());
+                    if !self.clipboard.consume_if_ignored(&digest) {
+                        self.try_trigger_smart_clip(&text);
+                    }
+                }
+            }
             return;
         }
         let Some(db) = self.ensure_storage() else {
@@ -439,7 +456,7 @@ impl AppState {
             let busy_err = Arc::clone(&self.zip_in_flight);
             let tx = self.async_tx.clone();
             let hwnd_raw = self.hwnd.0 as isize;
-            self.set_internal_live_activity("Comprimiendo ZIP", None, 120);
+            self.set_internal_live_activity("Comprimiendo ZIP", Some(0), 120);
             self.trigger_toast("Estante", "Comprimiendo (máx 1 GB / 5000 archivos)…", 2.0);
             let spawned = std::thread::Builder::new()
                 .name("ailand-shelf-zip".into())
@@ -452,7 +469,20 @@ impl AppState {
                         }
                     }
                     let _g = ResetGuard(busy);
-                    let msg = match compress_paths_to_zip(&paths, &out_zip, &cancel) {
+                    let tx_prog = tx.clone();
+                    let mut on_prog = |pct: u8| {
+                        let _ = tx_prog.send(AsyncToast::LiveProgress {
+                            title: "Comprimiendo ZIP".into(),
+                            progress: Some(pct),
+                            ttl_secs: 60,
+                        });
+                        unsafe {
+                            let _ = PostMessageW(
+                                Some(HWND(hwnd_raw as *mut _)), WM_APP_ASYNC_TOAST, WPARAM(0), LPARAM(0),
+                            );
+                        }
+                    };
+                    let msg = match compress_paths_to_zip_with_progress(&paths, &out_zip, &cancel, &mut on_prog) {
                         Ok(n) => AsyncToast::ShelfZipReady { path: out_zip, ok: true, msg: format!("ZIP creado con {n} elemento(s)") },
                         Err(e) => AsyncToast::ShelfZipReady { path: out_zip, ok: false, msg: e },
                     };

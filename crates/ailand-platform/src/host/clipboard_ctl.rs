@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use ailand_core::{HubTab, IslandState};
-use ailand_productivity::extract_zip_safely;
+use ailand_productivity::extract_zip_safely_with_progress;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowLongPtrW, PostMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
@@ -147,6 +147,7 @@ impl AppState {
         let busy_err = std::sync::Arc::clone(&self.zip_in_flight);
         let tx = self.async_tx.clone();
         let hwnd_raw = self.hwnd.0 as isize;
+        self.set_internal_live_activity("Extrayendo ZIP", Some(0), 120);
         self.trigger_toast("Estante", "Extrayendo ZIP de forma segura…", 2.0);
         let spawned = std::thread::Builder::new()
             .name("ailand-shelf-unzip".into())
@@ -159,7 +160,22 @@ impl AppState {
                     }
                 }
                 let _g = ResetGuard(busy);
-                let msg = match extract_zip_safely(&zip_path, None) {
+                let tx_prog = tx.clone();
+                let mut on_prog = |pct: u8| {
+                    let _ = tx_prog.send(AsyncToast::LiveProgress {
+                        title: "Extrayendo ZIP".into(),
+                        progress: Some(pct),
+                        ttl_secs: 60,
+                    });
+                    unsafe {
+                        let _ = PostMessageW(
+                            Some(HWND(hwnd_raw as *mut _)), WM_APP_ASYNC_TOAST, WPARAM(0), LPARAM(0),
+                        );
+                    }
+                };
+                let res = extract_zip_safely_with_progress(&zip_path, None, &mut on_prog);
+                let _ = tx.send(AsyncToast::LiveClear);
+                let msg = match res {
                     Ok((dir, n)) => {
                         ailand_productivity::ShelfService::open_item(&dir.to_string_lossy());
                         AsyncToast::Show {

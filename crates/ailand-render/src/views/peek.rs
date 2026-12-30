@@ -175,8 +175,8 @@ pub(super) fn paint_oled_filament_and_ferrofluid(
         super::privacy::paint_peek_privacy_dot(
             dc,
             brush,
-            cx_fil + reactive_hw + 9.0,
-            2.8,
+            cx_fil + reactive_hw + 12.0,
+            4.5,
             &model.privacy,
             fil_vis.min(1.0),
         );

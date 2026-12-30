@@ -18,16 +18,19 @@ use super::protocol::{
 use super::tls::{SchannelStream, WaitOutcome};
 use super::{post_notify, ImapConfig, ImapEvent};
 
-const IDLE_RENEW_SEC: u64 = 780;
-const IDLE_OTP_DIALOG_SEC: u64 = 90;
+const IDLE_RENEW_SEC: u64 = 300;
+const IDLE_OTP_DIALOG_SEC: u64 = 4;
 const LOOKBACK_UIDS: u32 = 10;
 const LOOKBACK_MAX_AGE_SEC: i64 = 600;
 
-// Only explicit 2FA/OTP dialogs lower the IDLE renewal window from 13 min to 90 s.
-// Never poll every 2–4 seconds on normal browser/mail/chat windows (risks provider rate bans).
+// Lower IDLE renewal window from 5 min to 4 s while a login/verification/mail window is focused.
+// Only sends lightweight DONE/IDLE over the already-open TLS socket (zero reconnect overhead).
 const OTP_TITLE_HINTS: &[&str] = &[
-    "2fa", "mfa", "otp", "two-factor", "two factor", "verification code",
-    "código de verificación", "codigo de verificacion", "doble factor", "verify your identity",
+    "2fa", "mfa", "otp", "two-factor", "two factor", "verification", "verify",
+    "verificar", "verificación", "verificacion", "doble factor", "login", "log in",
+    "sign in", "signin", "iniciar sesión", "iniciar sesion", "acceder", "confirm",
+    "security", "seguridad", "passcode", "código", "codigo", "steam guard",
+    "checkout", "gmail", "outlook", "mail", "correo",
 ];
 
 fn compute_idle_window_sec() -> u64 {
@@ -343,6 +346,26 @@ mod tests {
         assert!(has_recent_positive("* 1 RECENT\r\n"));
         assert!(parse_search_uids("* SEARCH 42081\r\nS1 OK\r\n", 42081).is_empty());
         assert_eq!(parse_search_uids("* SEARCH 42082 42083 42082\r\nS2 OK\r\n", 42081), vec![42082, 42083]);
+    }
+
+    #[test]
+    fn reversed_gmail_fetch_parses_uid_after_large_body() {
+        use crate::imap::protocol::parse_fetch_uid_from_block;
+        let padding = "x".repeat(2048);
+        let body = format!("<div>Tu codigo es 123456 {padding}</div>");
+        let raw = format!(
+            "* 41220 FETCH (BODY[TEXT]<0> {{{}}}\r\n{body} UID 42999 INTERNALDATE \"27-Dec-2026 20:58:39 +0000\")\r\n",
+            body.len()
+        );
+        assert_eq!(parse_fetch_uid_from_block(raw.as_bytes()), Some(42999));
+
+        // Body containing fake "UID 99999" inside literal must be ignored.
+        let fake_body = "<div>UID 99999 is not the real uid</div>";
+        let raw_spoof = format!(
+            "* 41221 FETCH (BODY[TEXT]<0> {{{}}}\r\n{fake_body} UID 43001)\r\n",
+            fake_body.len()
+        );
+        assert_eq!(parse_fetch_uid_from_block(raw_spoof.as_bytes()), Some(43001));
     }
 
     #[test]

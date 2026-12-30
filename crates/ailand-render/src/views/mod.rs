@@ -8,6 +8,7 @@ mod discord;
 mod drag_overlay;
 mod gamebar;
 mod home;
+mod liquid;
 mod live_badge;
 mod onboarding;
 mod osd;
@@ -17,6 +18,7 @@ mod privacy;
 mod quick_ask;
 mod shelf;
 mod shell;
+mod timer_tab;
 mod toast;
 mod weather;
 mod weather_icon;
@@ -128,12 +130,14 @@ pub fn paint_frame(d2d: &mut D2dContext, model: &IslandModel) -> Result<()> {
                 } else {
                     compact::paint_compact_idle(
                         &d2d.dc,
+                        &d2d.shared.d2d_factory,
                         &d2d.solid_brush,
                         &d2d.shared.vectors.moon_crescent,
                         &mut d2d.utf16_scratch,
                         &mut d2d.text_scratch,
                         &d2d.formats,
                         pill,
+                        r,
                         model,
                         theme,
                         accent_col,
@@ -164,12 +168,14 @@ pub fn paint_frame(d2d: &mut D2dContext, model: &IslandModel) -> Result<()> {
                 } else {
                     compact::paint_compact_idle(
                         &d2d.dc,
+                        &d2d.shared.d2d_factory,
                         &d2d.solid_brush,
                         &d2d.shared.vectors.moon_crescent,
                         &mut d2d.utf16_scratch,
                         &mut d2d.text_scratch,
                         &d2d.formats,
                         pill,
+                        r,
                         model,
                         theme,
                         accent_col,
@@ -187,6 +193,7 @@ pub fn paint_frame(d2d: &mut D2dContext, model: &IslandModel) -> Result<()> {
             if alpha > 0.05 {
                 paint_expanded(
                     &d2d.dc,
+                    &d2d.shared.d2d_factory,
                     &d2d.shared.dwrite,
                     &d2d.solid_brush,
                     &mut d2d.brushes,
@@ -270,6 +277,7 @@ pub fn paint_frame(d2d: &mut D2dContext, model: &IslandModel) -> Result<()> {
             if alpha > 0.05 {
                 toast::paint_toast(
                     &d2d.dc,
+                    &d2d.shared.d2d_factory,
                     &d2d.solid_brush,
                     &mut d2d.brushes,
                     &mut d2d.utf16_scratch,
@@ -331,13 +339,14 @@ pub fn paint_frame(d2d: &mut D2dContext, model: &IslandModel) -> Result<()> {
 #[allow(clippy::too_many_arguments)]
 fn paint_expanded(
     dc: &ID2D1DeviceContext,
+    factory: &windows::Win32::Graphics::Direct2D::ID2D1Factory1,
     dwrite: &windows::Win32::Graphics::DirectWrite::IDWriteFactory,
     brush: &ID2D1SolidColorBrush,
     brushes: &mut BrushCache,
     vectors: &VectorAssets,
     scratch: &mut Vec<u16>,
     text_buf: &mut String,
-    tab_widths: &mut [Option<f32>; 5],
+    tab_widths: &mut [Option<f32>; 6],
     formats: &TextFormats,
     pill: RectF,
     pill_radius: f32,
@@ -438,6 +447,19 @@ fn paint_expanded(
             brush,
             scratch,
             text_buf,
+            formats,
+            pill,
+            model,
+            translucent,
+            alpha,
+            prim_col,
+            sec_col,
+        ),
+        HubTab::Timer => timer_tab::paint_tab_timer_boxless(
+            dc,
+            factory,
+            brush,
+            scratch,
             formats,
             pill,
             model,

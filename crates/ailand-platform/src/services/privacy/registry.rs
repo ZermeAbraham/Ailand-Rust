@@ -125,7 +125,7 @@ fn collect_active_in_key(root: HKEY, non_packaged: bool, out: &mut Vec<(u64, Str
         } else {
             let start = read_u64_value(sub_key, w!("LastUsedTimeStart")).unwrap_or(0);
             let stop = read_u64_value(sub_key, w!("LastUsedTimeStop")).unwrap_or(0);
-            if start > 0 && stop == 0 {
+            if start > 0 && (stop == 0 || stop < start) {
                 let label = parse_consent_subkey_app_name(&sub_name, non_packaged);
                 if !label.is_empty() {
                     out.push((start, label));

@@ -35,6 +35,7 @@ pub struct ExpressTimer {
     pub label: String,
     pub total_secs: u32,
     pub remaining_secs: u32,
+    pub paused: bool,
 }
 
 impl ExpressTimer {
@@ -122,6 +123,7 @@ mod tests {
             label: "café".into(),
             total_secs: 600,
             remaining_secs: 125,
+            paused: false,
         };
         assert_eq!(t.formatted(), "02:05");
         assert!((t.progress() - (125.0 / 600.0)).abs() < 0.001);
@@ -130,6 +132,7 @@ mod tests {
             label: "reunión".into(),
             total_secs: 5400,
             remaining_secs: 3665,
+            paused: true,
         };
         assert_eq!(th.formatted(), "1:01:05");
     }

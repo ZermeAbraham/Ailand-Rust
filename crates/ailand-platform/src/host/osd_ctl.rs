@@ -4,7 +4,10 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use ailand_core::{IslandState, OsdKind, OsdState, StageMode, ToastData, ToastKind};
+use ailand_core::{
+    classify_audio_device_icon, friendly_audio_device_short_name, IslandState, OsdKind, OsdState,
+    StageMode, ToastData, ToastKind,
+};
 use ailand_gaming::{list_audio_devices, set_default_audio_device};
 
 use crate::services::{
@@ -108,28 +111,54 @@ impl AppState {
         self.sync_anim_timer();
     }
 
+    fn update_sys_audio(&mut self, level: f32, muted: bool, device_name: &str) {
+        self.model.sys_audio.volume = level.clamp(0.0, 1.0);
+        self.model.sys_audio.muted = muted;
+        if !device_name.is_empty() {
+            self.model.sys_audio.device_name = friendly_audio_device_short_name(device_name);
+            self.model.sys_audio.device_icon = classify_audio_device_icon(device_name);
+        }
+    }
+
     pub(super) fn on_osd_events(&mut self) {
         let events = match self.osd_monitor.as_ref() {
             Some(m) => m.drain(),
             None => return,
         };
+        let mut dirty_home = false;
         for ev in events {
             match ev {
-                OsdEvent::Volume { level, muted, device_name } => {
-                    let osd = OsdState::volume(level, muted, device_name);
-                    self.show_or_update_osd(osd, OSD_VOL_DURATION_SEC);
+                OsdEvent::Initial { level, muted, device_name } => {
+                    self.update_sys_audio(level, muted, &device_name);
+                    dirty_home = true;
                 }
-                OsdEvent::DeviceChanged { device_name } => {
+                OsdEvent::Volume { level, muted, device_name } => {
+                    self.update_sys_audio(level, muted, &device_name);
+                    self.model.liquid_energy = 1.0;
+                    if self.model.state == IslandState::Expanded {
+                        dirty_home = true;
+                    } else {
+                        let osd = OsdState::volume(level, muted, device_name);
+                        self.show_or_update_osd(osd, OSD_VOL_DURATION_SEC);
+                    }
+                }
+                OsdEvent::DeviceChanged { level, muted, device_name } => {
                     self.cached_audio_at = None;
+                    self.update_sys_audio(level, muted, &device_name);
                     let suppressed = self
                         .audio_switch_suppress_until
                         .is_some_and(|until| Instant::now() < until);
-                    if !suppressed {
+                    if self.model.state == IslandState::Expanded {
+                        dirty_home = true;
+                    } else if !suppressed {
                         let osd = OsdState::audio_device(&device_name, 0, 1);
                         self.show_or_update_osd(osd, OSD_DEV_DURATION_SEC);
                     }
                 }
             }
+        }
+        if dirty_home && self.model.state == IslandState::Expanded && !self.model.in_game_hidden {
+            self.render_now(false);
         }
     }
 
@@ -137,15 +166,50 @@ impl AppState {
         let Some(pct) = parse_brightness_broadcast(lparam) else {
             return;
         };
+        self.model.sys_audio.brightness_pct = Some(pct);
         if !self.brightness_initialized {
             self.brightness_initialized = true;
             return;
         }
-        let osd = OsdState::brightness(pct as f32 / 100.0);
-        self.show_or_update_osd(osd, OSD_VOL_DURATION_SEC);
+        self.model.liquid_energy = 1.0;
+        if self.model.state == IslandState::Expanded {
+            self.render_now(false);
+        } else {
+            let osd = OsdState::brightness(pct as f32 / 100.0);
+            self.show_or_update_osd(osd, OSD_VOL_DURATION_SEC);
+        }
+    }
+
+    pub(super) fn adjust_volume_wheel(&mut self, step_up: bool) {
+        let delta = if step_up { 0.04 } else { -0.04 };
+        if let Some((level, muted, name)) = crate::services::adjust_system_render_volume(delta) {
+            self.update_sys_audio(level, muted, &name);
+            self.model.liquid_energy = 1.0;
+            if self.model.state == IslandState::Expanded {
+                self.render_now(false);
+            } else {
+                self.show_or_update_osd(OsdState::volume(level, muted, name), OSD_VOL_DURATION_SEC);
+            }
+        }
+    }
+
+    pub(super) fn toggle_render_mute_from_home(&mut self) {
+        if let Some((level, muted)) = toggle_system_render_mute() {
+            self.model.sys_audio.volume = level;
+            self.model.sys_audio.muted = muted;
+            self.model.liquid_energy = 1.0;
+        }
+    }
+
+    pub(super) fn cycle_audio_output_from_home(&mut self, step_up: bool) {
+        self.cycle_audio_output_inner(step_up, false);
     }
 
     pub(super) fn cycle_audio_output_wheel(&mut self, step_up: bool) {
+        self.cycle_audio_output_inner(step_up, true);
+    }
+
+    fn cycle_audio_output_inner(&mut self, step_up: bool, show_osd: bool) {
         if self.last_wheel.elapsed().as_millis() < WHEEL_AUDIO_DEBOUNCE_MS {
             return;
         }
@@ -171,7 +235,10 @@ impl AppState {
             .unwrap_or(0);
         if len == 1 {
             let name = self.cached_audio_devices[0].1.clone();
-            self.show_or_update_osd(OsdState::audio_device(&name, 0, 1), OSD_DEV_DURATION_SEC);
+            self.update_sys_audio(self.model.sys_audio.volume, self.model.sys_audio.muted, &name);
+            if show_osd {
+                self.show_or_update_osd(OsdState::audio_device(&name, 0, 1), OSD_DEV_DURATION_SEC);
+            }
             return;
         }
         let next_idx = if step_up {
@@ -183,8 +250,11 @@ impl AppState {
             entry.2 = i == next_idx;
         }
         let (target_id, target_name, _) = self.cached_audio_devices[next_idx].clone();
-        let osd = OsdState::audio_device(&target_name, next_idx, len);
-        self.show_or_update_osd(osd, OSD_DEV_DURATION_SEC);
+        self.update_sys_audio(self.model.sys_audio.volume, self.model.sys_audio.muted, &target_name);
+        if show_osd {
+            let osd = OsdState::audio_device(&target_name, next_idx, len);
+            self.show_or_update_osd(osd, OSD_DEV_DURATION_SEC);
+        }
 
         self.audio_switch_suppress_until = Some(Instant::now() + Duration::from_millis(900));
         let seq = self.audio_switch_seq.fetch_add(1, Ordering::AcqRel) + 1;

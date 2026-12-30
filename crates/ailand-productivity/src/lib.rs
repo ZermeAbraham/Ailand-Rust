@@ -32,5 +32,11 @@ pub use updater::{
     stage_self_replace_update, verify_release_signature, UpdateInfo, APP_VERSION,
 };
 pub use weather::{search_city_geocoding, WeatherService};
-pub use zip_extract::{extract_zip_safely, is_safe_archive_entry, validate_zip_listing, MAX_UNZIP_ENTRIES};
-pub use zip_writer::{compress_paths_to_zip, is_drive_root, MAX_ZIP_FILES, MAX_ZIP_TOTAL_BYTES};
+pub use zip_extract::{
+    extract_zip_safely, extract_zip_safely_with_progress, is_safe_archive_entry,
+    validate_zip_listing, MAX_UNZIP_ENTRIES,
+};
+pub use zip_writer::{
+    compress_paths_to_zip, compress_paths_to_zip_with_progress, is_drive_root, MAX_ZIP_FILES,
+    MAX_ZIP_TOTAL_BYTES,
+};

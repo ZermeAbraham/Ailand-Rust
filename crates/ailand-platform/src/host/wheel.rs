@@ -3,8 +3,8 @@
 use std::time::Instant;
 
 use ailand_core::{
-    visible_hub_tabs, ExpandedHeaderLayout, GameBarTab, HubTab, IslandState,
-    CLIPBOARD_VISIBLE_ROWS, SHELF_VISIBLE_TILES,
+    rounded_rect_contains, visible_hub_tabs_with_timer, ExpandedButtons, ExpandedHeaderLayout,
+    GameBarTab, HubTab, IslandState, CLIPBOARD_VISIBLE_ROWS, SHELF_VISIBLE_TILES,
 };
 
 use super::AppState;
@@ -14,15 +14,23 @@ const WHEEL_TAB_DEBOUNCE_MS: u128 = 85;
 impl AppState {
     pub(super) fn on_mouse_wheel(&mut self, delta: i16) {
         let step_up = delta > 0;
-        if self.model.state == IslandState::Compact
-            || (self.model.state == IslandState::Toast
-                && self
-                    .model
-                    .toast
-                    .as_ref()
-                    .is_some_and(|t| t.kind == ailand_core::ToastKind::Osd))
+        if self.model.state == IslandState::Toast
+            && self
+                .model
+                .toast
+                .as_ref()
+                .is_some_and(|t| t.kind == ailand_core::ToastKind::Osd)
         {
-            self.cycle_audio_output_wheel(step_up);
+            if self
+                .model
+                .osd
+                .as_ref()
+                .is_some_and(|o| o.kind == ailand_core::OsdKind::Volume)
+            {
+                self.adjust_volume_wheel(step_up);
+            } else {
+                self.cycle_audio_output_wheel(step_up);
+            }
             return;
         }
         if self.model.state == IslandState::QuickAsk {
@@ -63,15 +71,39 @@ impl AppState {
         if self.model.state != IslandState::Expanded {
             return;
         }
+        let pill = self.model.current_pill().rect;
+        if self.model.active_tab == HubTab::Home {
+            if let Some((cx, cy)) = self.model.cursor_dip {
+                let btns = ExpandedButtons::for_pill(pill);
+                let (vol_r, _br_r, out_r) =
+                    btns.audio_chips(self.model.sys_audio.brightness_pct.is_some());
+                if rounded_rect_contains(vol_r, 12.0, cx, cy) {
+                    self.adjust_volume_wheel(step_up);
+                    return;
+                }
+                if rounded_rect_contains(out_r, 12.0, cx, cy) {
+                    self.cycle_audio_output_from_home(step_up);
+                    self.render_now(false);
+                    return;
+                }
+            }
+        }
         let in_header = self.model.cursor_dip.is_some_and(|(cx, cy)| {
-            ExpandedHeaderLayout::for_pill(self.model.current_pill().rect)
-                .header_band
-                .contains(cx, cy)
+            ExpandedHeaderLayout::for_pill_with_modules_and_timer(
+                pill,
+                self.model.effective_modules(),
+                self.model.express_timer.is_some(),
+            )
+            .header_band
+            .contains(cx, cy)
         });
         if in_header || matches!(self.model.active_tab, HubTab::Home | HubTab::Weather) {
             if self.last_wheel.elapsed().as_millis() >= WHEEL_TAB_DEBOUNCE_MS {
                 self.last_wheel = Instant::now();
-                let tabs = visible_hub_tabs(self.model.effective_modules());
+                let tabs = visible_hub_tabs_with_timer(
+                    self.model.effective_modules(),
+                    self.model.express_timer.is_some(),
+                );
                 if tabs.len() > 1 {
                     let cur_i = tabs
                         .iter()
@@ -126,7 +158,7 @@ impl AppState {
                     self.render_now(false);
                 }
             }
-            HubTab::Home | HubTab::Weather => {}
+            HubTab::Home | HubTab::Weather | HubTab::Timer => {}
         }
     }
 }

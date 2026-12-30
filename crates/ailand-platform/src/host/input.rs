@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ailand_core::{
-    hit_test_expanded_hub_full, rounded_rect_contains, DiscordStatus, ExpandedAction,
+    hit_test_expanded_hub_with_extras, rounded_rect_contains, DiscordStatus, ExpandedAction,
     GameBarHover, HubTab, IslandState, RectF, ShelfKind, ShelfLayout, SHELF_VISIBLE_TILES,
 };
 use ailand_productivity::ShelfService;
@@ -44,11 +44,13 @@ impl AppState {
         let discord_show_participants = d.in_call && !d.participants.is_empty();
         let discord_has_channels = matches!(d.status, DiscordStatus::Connected) && !d.channels.is_empty();
         let discord_multi_channels = d.channels.len() > 1;
-        hit_test_expanded_hub_full(
+        hit_test_expanded_hub_with_extras(
             pill.rect, self.model.active_tab, self.model.media.has_media,
             self.model.recent_clip.is_some(), self.model.visible_clipboard_count(),
             self.model.visible_shelf_count(), self.model.lyrics_expanded, zip_mask,
             discord_show_participants, discord_has_channels, discord_multi_channels,
+            self.model.express_timer.is_some(),
+            self.model.sys_audio.brightness_pct.is_some(),
             modules, px, py,
         )
     }

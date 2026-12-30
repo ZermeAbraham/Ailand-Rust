@@ -88,6 +88,19 @@ pub fn extract_zip_safely(
     zip_path: &Path,
     dest_dir: Option<&Path>,
 ) -> Result<(PathBuf, usize), String> {
+    let mut noop = |_pct: u8| {};
+    extract_zip_safely_with_progress(zip_path, dest_dir, &mut noop)
+}
+
+/// Same as `extract_zip_safely`, emitting real `0..=100` progress by counting `tar.exe -xvf` entries.
+pub fn extract_zip_safely_with_progress(
+    zip_path: &Path,
+    dest_dir: Option<&Path>,
+    on_progress: &mut dyn FnMut(u8),
+) -> Result<(PathBuf, usize), String> {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+
     if !zip_path.is_file() {
         return Err(String::from("Archivo ZIP no encontrado"));
     }
@@ -110,17 +123,42 @@ pub fn extract_zip_safely(
     std::fs::create_dir_all(&target)
         .map_err(|e| format!("No se pudo crear carpeta destino: {e}"))?;
 
-    let ext_out = Command::new(tar_exe)
-        .arg("-xf")
+    on_progress(0);
+    let mut child = Command::new(tar_exe)
+        .arg("-xvf")
         .arg(zip_path)
         .arg("-C")
         .arg(&target)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
         .creation_flags(CREATE_NO_WINDOW)
-        .output()
+        .spawn()
         .map_err(|e| format!("Error extrayendo ZIP: {e}"))?;
-    if !ext_out.status.success() {
+
+    let mut done = 0usize;
+    let mut last_pct = 0u8;
+    let denom = count.max(1);
+    if let Some(stderr) = child.stderr.take() {
+        let reader = BufReader::new(stderr);
+        for line in reader.lines().map_while(Result::ok) {
+            if !line.trim().is_empty() {
+                done = done.saturating_add(1);
+                let pct = ((done.saturating_mul(100)) / denom).min(99) as u8;
+                if pct != last_pct {
+                    last_pct = pct;
+                    on_progress(pct);
+                }
+            }
+        }
+    }
+
+    let status = child
+        .wait()
+        .map_err(|e| format!("Error esperando tar.exe: {e}"))?;
+    if !status.success() {
         return Err(String::from("tar.exe devolvió error al extraer"));
     }
+    on_progress(100);
     Ok((target, count))
 }
 

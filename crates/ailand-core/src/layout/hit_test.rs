@@ -9,7 +9,7 @@ use super::hub::{
     WeatherLayout,
 };
 
-#[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
 pub fn hit_test_expanded_hub_full(
     pill: RectF,
     tab: HubTab,
@@ -26,7 +26,33 @@ pub fn hit_test_expanded_hub_full(
     px: f32,
     py: f32,
 ) -> Option<ExpandedAction> {
-    let header = ExpandedHeaderLayout::for_pill_with_modules(pill, modules);
+    hit_test_expanded_hub_with_extras(
+        pill, tab, has_media, has_recent_clip, clip_visible_count, shelf_visible_count,
+        lyrics_expanded, shelf_zip_mask, discord_show_participants, discord_has_channels,
+        discord_multi_channels, false, false, modules, px, py,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn hit_test_expanded_hub_with_extras(
+    pill: RectF,
+    tab: HubTab,
+    has_media: bool,
+    has_recent_clip: bool,
+    clip_visible_count: usize,
+    shelf_visible_count: usize,
+    lyrics_expanded: bool,
+    shelf_zip_mask: u8,
+    discord_show_participants: bool,
+    discord_has_channels: bool,
+    discord_multi_channels: bool,
+    show_timer_tab: bool,
+    has_brightness: bool,
+    modules: ModuleFlags,
+    px: f32,
+    py: f32,
+) -> Option<ExpandedAction> {
+    let header = ExpandedHeaderLayout::for_pill_with_modules_and_timer(pill, modules, show_timer_tab);
     for &(id, r) in header.active_tabs() {
         if r.contains(px, py) {
             return Some(ExpandedAction::SelectTab(id));
@@ -129,6 +155,13 @@ pub fn hit_test_expanded_hub_full(
                     }
                     return Some(ExpandedAction::HomeCopyRecentClip);
                 }
+            }
+            let (vol_r, _br_r, out_r) = btns.audio_chips(has_brightness);
+            if rounded_rect_contains(vol_r, 12.0, px, py) {
+                return Some(ExpandedAction::HomeToggleVolMute);
+            }
+            if rounded_rect_contains(out_r, 12.0, px, py) {
+                return Some(ExpandedAction::HomeCycleAudioOut);
             }
         }
         HubTab::Clipboard => {
@@ -245,6 +278,18 @@ pub fn hit_test_expanded_hub_full(
                 }
             } else if rounded_rect_contains(layout.center_cta_btn, 10.0, px, py) {
                 return Some(ExpandedAction::DiscordAuthorize);
+            }
+        }
+        HubTab::Timer => {
+            let layout = super::hub::TimerTabLayout::for_pill(pill);
+            if rounded_rect_contains(layout.pause_btn, 10.0, px, py) {
+                return Some(ExpandedAction::TimerTogglePause);
+            }
+            if rounded_rect_contains(layout.add_min_btn, 10.0, px, py) {
+                return Some(ExpandedAction::TimerAddMinute);
+            }
+            if rounded_rect_contains(layout.stop_btn, 10.0, px, py) {
+                return Some(ExpandedAction::TimerStop);
             }
         }
     }

@@ -1,124 +1,175 @@
-//! Discreet Direct2D badge for universal Live Activities and Express countdown timers
-//! rendered inside `IslandState::Compact` (idle) and micro-dot in `IslandState::Peek`.
-//! Zero `dc.PushLayer` calls and zero animation timers between 1-second ticks.
+//! Full-pill ferrofluid liquid views for Express countdown timers and universal Live Activities
+//! inside `IslandState::Compact`, plus micro-dot indicator in `IslandState::Peek`.
+//! Zero `dc.PushLayer` calls and strictly 0 FPS in static idle.
 
 use ailand_core::{ColorRgba, IslandModel, RectF};
 use windows::core::Result;
-use windows::Win32::Graphics::Direct2D::{ID2D1DeviceContext, ID2D1SolidColorBrush, D2D1_ELLIPSE};
+use windows::Win32::Graphics::Direct2D::{
+    ID2D1DeviceContext, ID2D1Factory1, ID2D1SolidColorBrush, D2D1_ELLIPSE,
+};
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
 };
 use windows_numerics::Vector2;
 
 use crate::d2d::TextFormats;
-use crate::draw::{draw_text, rounded_rect, set_color};
+use crate::draw::{draw_text, set_color};
+use super::liquid::paint_pill_liquid_fill;
 
-/// Paints the active Express Timer or Live Activity inside the left side of the compact idle pill.
-/// Returns `true` if a badge was painted.
+/// Paints an Express Timer or Live Activity filling 100% of the compact pill with organic liquid.
+/// Returns `true` if a full-pill live view was painted.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn paint_compact_live_badge(
+pub(super) fn paint_compact_full_live(
     dc: &ID2D1DeviceContext,
+    factory: &ID2D1Factory1,
     brush: &ID2D1SolidColorBrush,
     scratch: &mut Vec<u16>,
     formats: &TextFormats,
-    badge: RectF,
+    pill: RectF,
+    pill_radius: f32,
+    right_reserve: f32,
     model: &IslandModel,
     translucent: bool,
     alpha: f32,
 ) -> Result<bool> {
     if let Some(ref timer) = model.express_timer {
-        let col = ColorRgba::from_hex(0xF59E0B, 1.0);
+        let col = if timer.paused {
+            ColorRgba::from_hex(0x94A3B8, 1.0)
+        } else {
+            ColorRgba::from_hex(0xF59E0B, 1.0)
+        };
+        paint_pill_liquid_fill(
+            dc,
+            factory,
+            brush,
+            pill,
+            pill_radius,
+            timer.progress(),
+            model.liquid_phase,
+            if timer.paused { 0.0 } else { model.liquid_energy },
+            col,
+            alpha,
+        );
+        let cx = pill.x + 17.0;
+        let cy = pill.center_y();
         unsafe {
-            dc.FillRoundedRectangle(
-                &rounded_rect(badge, 10.5),
-                set_color(brush, col.with_alpha(0.14 * alpha)),
-            );
-            // Tiny clock icon
-            let cx = badge.x + 10.0;
-            let cy = badge.center_y() - 0.5;
             dc.DrawEllipse(
-                &D2D1_ELLIPSE { point: Vector2 { X: cx, Y: cy }, radiusX: 4.2, radiusY: 4.2 },
-                set_color(brush, col.with_alpha(0.92 * alpha)),
-                1.2,
+                &D2D1_ELLIPSE { point: Vector2 { X: cx, Y: cy }, radiusX: 5.2, radiusY: 5.2 },
+                set_color(brush, col.with_alpha(0.95 * alpha)),
+                1.35,
                 None,
             );
-            dc.DrawLine(
-                Vector2 { X: cx, Y: cy },
-                Vector2 { X: cx, Y: cy - 2.3 },
-                set_color(brush, col.with_alpha(0.92 * alpha)),
-                1.1,
-                None,
-            );
-            dc.DrawLine(
-                Vector2 { X: cx, Y: cy },
-                Vector2 { X: cx + 2.0, Y: cy },
-                set_color(brush, col.with_alpha(0.92 * alpha)),
-                1.1,
-                None,
-            );
+            if timer.paused {
+                dc.DrawLine(
+                    Vector2 { X: cx - 1.6, Y: cy - 2.2 },
+                    Vector2 { X: cx - 1.6, Y: cy + 2.2 },
+                    set_color(brush, col.with_alpha(0.95 * alpha)),
+                    1.3,
+                    None,
+                );
+                dc.DrawLine(
+                    Vector2 { X: cx + 1.6, Y: cy - 2.2 },
+                    Vector2 { X: cx + 1.6, Y: cy + 2.2 },
+                    set_color(brush, col.with_alpha(0.95 * alpha)),
+                    1.3,
+                    None,
+                );
+            } else {
+                dc.DrawLine(
+                    Vector2 { X: cx, Y: cy },
+                    Vector2 { X: cx, Y: cy - 2.8 },
+                    set_color(brush, col.with_alpha(0.95 * alpha)),
+                    1.2,
+                    None,
+                );
+                dc.DrawLine(
+                    Vector2 { X: cx, Y: cy },
+                    Vector2 { X: cx + 2.3, Y: cy },
+                    set_color(brush, col.with_alpha(0.95 * alpha)),
+                    1.2,
+                    None,
+                );
+            }
         }
         let time_str = timer.formatted();
         draw_text(
             dc,
             scratch,
             brush,
-            ColorRgba::new(0.98, 0.98, 1.0, 0.96 * alpha),
+            ColorRgba::new(0.99, 0.99, 1.0, 0.98 * alpha),
             translucent,
             &time_str,
-            &formats.tiny,
-            RectF::new(badge.x + 17.5, badge.y, 40.0, badge.h - 2.0),
+            &formats.clock,
+            RectF::new(pill.x + 29.0, pill.y, 68.0, pill.h),
             DWRITE_TEXT_ALIGNMENT_LEADING,
         )?;
+        let label_text = if timer.paused { "En pausa" } else { timer.label.as_str() };
+        let lx = pill.x + 92.0;
+        let lw = (pill.right() - 14.0 - right_reserve - lx).max(24.0);
         draw_text(
             dc,
             scratch,
             brush,
-            ColorRgba::new(0.98, 0.98, 1.0, 0.72 * alpha),
+            if timer.paused {
+                ColorRgba::new(0.88, 0.90, 0.94, 0.78 * alpha)
+            } else {
+                ColorRgba::new(0.99, 0.96, 0.88, 0.84 * alpha)
+            },
             translucent,
-            &timer.label,
-            &formats.tiny,
-            RectF::new(badge.x + 56.0, badge.y, (badge.w - 62.0).max(20.0), badge.h - 2.0),
+            label_text,
+            &formats.label,
+            RectF::new(lx, pill.y, lw, pill.h),
             DWRITE_TEXT_ALIGNMENT_TRAILING,
         )?;
-        let bw = ((badge.w - 14.0) * timer.progress()).max(0.0);
-        if bw > 1.5 {
-            unsafe {
-                dc.FillRoundedRectangle(
-                    &rounded_rect(RectF::new(badge.x + 7.0, badge.bottom() - 2.6, bw, 1.8), 0.9),
-                    set_color(brush, col.with_alpha(0.88 * alpha)),
-                );
-            }
-        }
         return Ok(true);
     }
 
     if let Some(ref act) = model.live_activity {
         let col = ColorRgba::from_hex(0x38BDF8, 1.0);
+        let ratio = act.progress_ratio().unwrap_or(0.35);
+        paint_pill_liquid_fill(
+            dc,
+            factory,
+            brush,
+            pill,
+            pill_radius,
+            ratio,
+            model.liquid_phase,
+            model.liquid_energy,
+            col,
+            alpha,
+        );
         unsafe {
-            dc.FillRoundedRectangle(
-                &rounded_rect(badge, 10.5),
-                set_color(brush, col.with_alpha(0.14 * alpha)),
+            dc.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: Vector2 { X: pill.x + 15.0, Y: pill.center_y() },
+                    radiusX: 5.2,
+                    radiusY: 5.2,
+                },
+                set_color(brush, col.with_alpha(0.26 * alpha)),
             );
             dc.FillEllipse(
                 &D2D1_ELLIPSE {
-                    point: Vector2 { X: badge.x + 9.0, Y: badge.center_y() - 0.5 },
-                    radiusX: 2.7,
-                    radiusY: 2.7,
+                    point: Vector2 { X: pill.x + 15.0, Y: pill.center_y() },
+                    radiusX: 2.8,
+                    radiusY: 2.8,
                 },
-                set_color(brush, col.with_alpha(0.96 * alpha)),
+                set_color(brush, col.with_alpha(0.98 * alpha)),
             );
         }
         let short = act.short_title();
-        let right_reserve = if act.progress.is_some() { 32.0 } else { 6.0 };
+        let pct_reserve = if act.progress.is_some() { 42.0 } else { 8.0 };
+        let tx = pill.x + 26.0;
+        let tw = (pill.right() - 10.0 - right_reserve - pct_reserve - tx).max(32.0);
         draw_text(
             dc,
             scratch,
             brush,
-            ColorRgba::new(0.98, 0.98, 1.0, 0.94 * alpha),
+            ColorRgba::new(0.98, 0.99, 1.0, 0.96 * alpha),
             translucent,
             &short,
-            &formats.tiny,
-            RectF::new(badge.x + 15.0, badge.y, (badge.w - 15.0 - right_reserve).max(24.0), badge.h - 2.0),
+            &formats.label,
+            RectF::new(tx, pill.y, tw, pill.h),
             DWRITE_TEXT_ALIGNMENT_LEADING,
         )?;
         if let Some(pct) = act.progress {
@@ -127,22 +178,13 @@ pub(super) fn paint_compact_live_badge(
                 dc,
                 scratch,
                 brush,
-                col.with_alpha(0.95 * alpha),
+                col.with_alpha(0.98 * alpha),
                 translucent,
                 &pct_s,
-                &formats.tiny,
-                RectF::new(badge.right() - 32.0, badge.y, 26.0, badge.h - 2.0),
+                &formats.label,
+                RectF::new(pill.right() - 48.0 - right_reserve, pill.y, 38.0, pill.h),
                 DWRITE_TEXT_ALIGNMENT_TRAILING,
             )?;
-            let bw = ((badge.w - 14.0) * (pct.min(100) as f32 / 100.0)).max(0.0);
-            if bw > 1.5 {
-                unsafe {
-                    dc.FillRoundedRectangle(
-                        &rounded_rect(RectF::new(badge.x + 7.0, badge.bottom() - 2.6, bw, 1.8), 0.9),
-                        set_color(brush, col.with_alpha(0.90 * alpha)),
-                    );
-                }
-            }
         }
         return Ok(true);
     }

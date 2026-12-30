@@ -16,8 +16,9 @@ pub use geometry::{
     PEEK_W, QUICK_ASK_H, QUICK_ASK_RADIUS, QUICK_ASK_W, SHADOW_MARGIN, TOAST_H, TOAST_RADIUS,
     TOAST_W, TOP_MARGIN, TOP_PAD_NORMAL,
 };
-pub use hit_test::hit_test_expanded_hub_full;
+pub use hit_test::{hit_test_expanded_hub_full, hit_test_expanded_hub_with_extras};
 pub use hub::{
-    visible_hub_tabs, ClipboardLayout, ClipboardRowRects, ExpandedAction, ExpandedButtons,
-    ExpandedHeaderLayout, HubTab, ShelfLayout, ShelfTileRects, WeatherLayout,
+    visible_hub_tabs, visible_hub_tabs_with_timer, ClipboardLayout, ClipboardRowRects,
+    ExpandedAction, ExpandedButtons, ExpandedHeaderLayout, HubTab, ShelfLayout, ShelfTileRects,
+    TimerTabLayout, WeatherLayout,
 };

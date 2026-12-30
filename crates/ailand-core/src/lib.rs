@@ -58,10 +58,11 @@ pub use json::{json_escape, parse_json, JsonValue};
 pub use layout::{
     compute_compact_media_width, compute_stage_bounds_for_mode,
     compute_target_pill, compute_target_pill_in_mode, compute_target_pill_with_compact_w,
-    hit_test_expanded_hub_full, hover_pop_delta,
-    rounded_rect_contains, stage_size_for_mode, visible_hub_tabs, ClipboardLayout, ClipboardRowRects, ExpandedAction, ExpandedButtons,
+    hit_test_expanded_hub_full, hit_test_expanded_hub_with_extras, hover_pop_delta,
+    rounded_rect_contains, stage_size_for_mode, visible_hub_tabs, visible_hub_tabs_with_timer,
+    ClipboardLayout, ClipboardRowRects, ExpandedAction, ExpandedButtons,
     ExpandedHeaderLayout, HubTab, PillGeometry, RectF, ScreenRect, ShelfLayout, ShelfTileRects,
-    StageMode, WeatherLayout, COMPACT_H, COMPACT_MEDIA_H, COMPACT_MEDIA_MAX_W, COMPACT_MEDIA_MIN_W,
+    StageMode, TimerTabLayout, WeatherLayout, COMPACT_H, COMPACT_MEDIA_H, COMPACT_MEDIA_MAX_W, COMPACT_MEDIA_MIN_W,
     COMPACT_MEDIA_RADIUS, COMPACT_MEDIA_W, COMPACT_RADIUS, COMPACT_W, EXPANDED_H, EXPANDED_RADIUS,
     EXPANDED_W, HOVER_POP_H, HOVER_POP_W, OVERSHOOT_PAD, PEEK_H, PEEK_MEDIA_H, PEEK_MEDIA_W,
     PEEK_RADIUS, PEEK_W, QUICK_ASK_H, QUICK_ASK_RADIUS, QUICK_ASK_W, SHADOW_MARGIN, TOAST_H,
@@ -82,7 +83,7 @@ pub use motion::{
 };
 pub use osd::{
     classify_audio_device_icon, friendly_audio_device_short_name, AudioDeviceIcon, OsdKind,
-    OsdState,
+    OsdState, SystemAudioSnapshot,
 };
 pub use productivity::{
     default_city_for_country, ed25519_verify, format_file_size, parse_hex_bytes,

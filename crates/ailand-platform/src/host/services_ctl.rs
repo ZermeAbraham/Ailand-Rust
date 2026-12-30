@@ -52,6 +52,7 @@ impl AppState {
     pub(super) fn stop_phase_c_services(&mut self) {
         self.app_launch_hook = None;
         self.download_monitor = None;
+        self.steam_dl_monitor = None;
         self.notif_service = None;
         self.imap_watcher = None;
         self.active_otp = None;

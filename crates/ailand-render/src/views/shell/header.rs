@@ -16,6 +16,7 @@ fn tab_cache_idx(tab: HubTab) -> usize {
         HubTab::Shelf => 2,
         HubTab::Weather => 3,
         HubTab::Discord => 4,
+        HubTab::Timer => 5,
     }
 }
 
@@ -25,7 +26,7 @@ pub(in crate::views) fn paint_expanded_header(
     dwrite: &IDWriteFactory,
     brush: &ID2D1SolidColorBrush,
     scratch: &mut Vec<u16>,
-    tab_widths: &mut [Option<f32>; 5],
+    tab_widths: &mut [Option<f32>; 6],
     formats: &TextFormats,
     pill: RectF,
     model: &IslandModel,
@@ -35,7 +36,11 @@ pub(in crate::views) fn paint_expanded_header(
     sec_col: ColorRgba,
 ) -> Result<()> {
     let modules = model.effective_modules();
-    let header = ExpandedHeaderLayout::for_pill_with_modules(pill, modules);
+    let header = ExpandedHeaderLayout::for_pill_with_modules_and_timer(
+        pill,
+        modules,
+        model.express_timer.is_some(),
+    );
     for &(tab, rect) in header.active_tabs() {
         let active = model.active_tab == tab;
         let hovered = model.hovered_action == Some(ExpandedAction::SelectTab(tab));

@@ -24,7 +24,7 @@ use super::{
     AppState, WM_APP_ASYNC_TOAST, WM_APP_BT_BATTERY, WM_APP_CLIP_CAPTURED, WM_APP_DISCORD,
     WM_APP_DND, WM_APP_DOWNLOAD, WM_APP_GAME_STATE, WM_APP_IMAP, WM_APP_LAUNCH, WM_APP_MEDIA,
     WM_APP_NOTIFICATION, WM_APP_OSD, WM_APP_PRIVACY, WM_APP_QUICK_ASK, WM_APP_SCREENSHOT,
-    WM_APP_SETTINGS, WM_APP_SMOOTH_BRIDGE, WM_APP_WEATHER,
+    WM_APP_SETTINGS, WM_APP_SMOOTH_BRIDGE, WM_APP_STEAM_DL, WM_APP_WEATHER,
 };
 
 const WM_ACTIVATE_MSG: u32 = 0x0006;
@@ -242,6 +242,7 @@ unsafe extern "system" fn wnd_proc(
             WM_APP_CLIP_CAPTURED => { app.on_clip_captured_ready(); return LRESULT(0); }
             WM_APP_PRIVACY => { app.on_privacy_events(); return LRESULT(0); }
             WM_APP_OSD => { app.on_osd_events(); return LRESULT(0); }
+            WM_APP_STEAM_DL => { app.on_steam_download_events(); return LRESULT(0); }
             WM_INPUT_MSG => { app.on_raw_input(lparam); return LRESULT(0); }
             WM_POWERBROADCAST_MSG => {
                 if wparam.0 == crate::services::PBT_POWERSETTINGCHANGE {

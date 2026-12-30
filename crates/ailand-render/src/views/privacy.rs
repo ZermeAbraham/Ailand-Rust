@@ -271,7 +271,7 @@ pub(super) fn paint_expanded_privacy_chip(
     )
 }
 
-/// Static micro-dot next to the OLED Peek filament when mic/cam is active (0 FPS in idle).
+/// Discreet dot next to the OLED Peek filament when mic/cam is active (0 FPS in idle).
 pub(super) fn paint_peek_privacy_dot(
     dc: &ID2D1DeviceContext,
     brush: &ID2D1SolidColorBrush,
@@ -281,5 +281,5 @@ pub(super) fn paint_peek_privacy_dot(
     alpha: f32,
 ) {
     let color = primary_tint(privacy, alpha.clamp(0.0, 1.0));
-    draw_single_dot(dc, brush, x, y, 2.3, color, privacy.mic_muted && privacy.has_mic_device);
+    draw_single_dot(dc, brush, x, y, 3.5, color, privacy.mic_muted && privacy.has_mic_device);
 }

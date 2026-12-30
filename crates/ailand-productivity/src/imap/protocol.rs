@@ -299,14 +299,41 @@ pub(super) fn split_fetch_blocks(resp: &[u8]) -> Vec<&[u8]> {
     blocks
 }
 
+/// Literal-aware scan for `UID <digits>` inside a single `* <n> FETCH (...)` record.
+/// Skips `{N}` IMAP literal payloads so body text cannot spoof a UID and Gmail's
+/// reversed ordering (`BODY[TEXT]` before `UID`) still parses cleanly.
+pub(super) fn parse_fetch_uid_from_block(block: &[u8]) -> Option<u32> {
+    let mut pos = 0usize;
+    let mut found: Option<u32> = None;
+    while pos < block.len() {
+        let rel_nl = block[pos..].iter().position(|&b| b == b'\n');
+        let line_end = rel_nl.map_or(block.len(), |r| pos + r + 1);
+        let line_no_lf = match rel_nl {
+            Some(r) => &block[pos..pos + r],
+            None => &block[pos..],
+        };
+        let line_no_eol = line_no_lf.strip_suffix(b"\r").unwrap_or(line_no_lf);
+        if let Some(u) = parse_fetch_highest_uid(&String::from_utf8_lossy(line_no_eol)) {
+            found = Some(u);
+        }
+        if let Some(lit_len) = parse_trailing_literal_len(line_no_eol) {
+            let next_pos = line_end.checked_add(lit_len)?;
+            if next_pos > block.len() {
+                break;
+            }
+            pos = next_pos;
+        } else {
+            pos = line_end;
+        }
+    }
+    found
+}
+
 fn parse_single_fetch_block(
     block: &[u8],
     max_age_sec: Option<i64>,
 ) -> Option<(u32, String, String, String)> {
-    let uid = parse_fetch_highest_uid(&String::from_utf8_lossy(
-        &block[..block.len().min(512)],
-    ))
-    .unwrap_or(0);
+    let uid = parse_fetch_uid_from_block(block).unwrap_or(0);
     let hdrs = parse_fetch_headers(block);
     if let Some(max_age) = max_age_sec {
         match hdrs.internal_ts {

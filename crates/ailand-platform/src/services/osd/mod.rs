@@ -60,12 +60,19 @@ impl Drop for ComGuard {
 
 #[derive(Debug, Clone)]
 pub enum OsdEvent {
+    Initial {
+        level: f32,
+        muted: bool,
+        device_name: String,
+    },
     Volume {
         level: f32,
         muted: bool,
         device_name: String,
     },
     DeviceChanged {
+        level: f32,
+        muted: bool,
         device_name: String,
     },
 }
@@ -285,9 +292,13 @@ fn run_osd_loop(hwnd_raw: isize, notify_msg: u32, stop_event: HANDLE, tx: Sender
         return;
     }
 
-    // Bind initial endpoint silently (no flash OSD at app startup).
+    // Bind initial endpoint silently (populate Home chips, no flash OSD at app startup).
     let mut binding = bind_default_render(&enumerator, &tx, hwnd_raw, notify_msg)
-        .map(|(b, _, _, _)| b);
+        .map(|(b, name, level, muted)| {
+            let _ = tx.send(OsdEvent::Initial { level, muted, device_name: name });
+            post_notify(hwnd_raw, notify_msg);
+            b
+        });
 
     let handles = [stop_event, rebind_ev];
     loop {
@@ -301,11 +312,11 @@ fn run_osd_loop(hwnd_raw: isize, notify_msg: u32, stop_event: HANDLE, tx: Sender
             }
             if rebind.swap(false, Ordering::AcqRel) {
                 binding = None;
-                if let Some((new_b, name, _, _)) =
+                if let Some((new_b, name, level, muted)) =
                     bind_default_render(&enumerator, &tx, hwnd_raw, notify_msg)
                 {
                     binding = Some(new_b);
-                    let _ = tx.send(OsdEvent::DeviceChanged { device_name: name });
+                    let _ = tx.send(OsdEvent::DeviceChanged { level, muted, device_name: name });
                     post_notify(hwnd_raw, notify_msg);
                 }
             }
@@ -333,4 +344,24 @@ pub fn toggle_system_render_mute() -> Option<(f32, bool)> {
     unsafe { endpoint.SetMute(next_muted, std::ptr::null()).ok()? };
     let level = unsafe { endpoint.GetMasterVolumeLevelScalar() }.unwrap_or(0.0).clamp(0.0, 1.0);
     Some((level, next_muted))
+}
+
+/// Adjusts master volume on the default render endpoint by `delta` (`-1.0..=1.0`).
+/// Automatically unmutes when raising volume.
+pub fn adjust_system_render_volume(delta: f32) -> Option<(f32, bool, String)> {
+    let _com = ComGuard::init_sta();
+    let enumerator: IMMDeviceEnumerator =
+        unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()? };
+    let dev = unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole).ok()? };
+    let name = read_device_friendly_name(&dev);
+    let endpoint: IAudioEndpointVolume = unsafe { dev.Activate(CLSCTX_ALL, None).ok()? };
+    let cur = unsafe { endpoint.GetMasterVolumeLevelScalar() }.unwrap_or(0.5).clamp(0.0, 1.0);
+    let next = (cur + delta).clamp(0.0, 1.0);
+    unsafe { endpoint.SetMasterVolumeLevelScalar(next, std::ptr::null()).ok()? };
+    let mut muted = unsafe { endpoint.GetMute() }.map(|b| b.as_bool()).unwrap_or(false);
+    if delta > 0.0 && muted {
+        unsafe { let _ = endpoint.SetMute(false, std::ptr::null()); }
+        muted = false;
+    }
+    Some((next, muted, name))
 }

@@ -113,6 +113,17 @@ pub fn compress_paths_to_zip(
     out_zip: &Path,
     cancel: &AtomicBool,
 ) -> Result<usize, String> {
+    let mut noop = |_pct: u8| {};
+    compress_paths_to_zip_with_progress(paths, out_zip, cancel, &mut noop)
+}
+
+/// Same as `compress_paths_to_zip`, invoking `on_progress(0..=100)` whenever integer % changes.
+pub fn compress_paths_to_zip_with_progress(
+    paths: &[PathBuf],
+    out_zip: &Path,
+    cancel: &AtomicBool,
+    on_progress: &mut dyn FnMut(u8),
+) -> Result<usize, String> {
     let valid: Vec<&Path> = paths
         .iter()
         .map(PathBuf::as_path)
@@ -126,14 +137,17 @@ pub fn compress_paths_to_zip(
             return Err("No se permite comprimir la raíz de un disco completo".into());
         }
     }
-    let (entries, _total) = check_limits_and_collect(&valid, cancel)?;
+    let (entries, total_bytes) = check_limits_and_collect(&valid, cancel)?;
     if let Some(parent) = out_zip.parent() {
         let _ = fs::create_dir_all(parent);
     }
 
+    on_progress(0);
     // Always stream the exact pre-validated, deduplicated, symlink-free entry list.
-    let res = write_store_zip_streaming(&entries, out_zip, cancel);
-    if res.is_err() {
+    let res = write_store_zip_streaming(&entries, total_bytes, out_zip, cancel, on_progress);
+    if res.is_ok() {
+        on_progress(100);
+    } else {
         let _ = fs::remove_file(out_zip);
     }
     res
@@ -180,13 +194,17 @@ fn uniquify_name(name: String, used: &mut HashSet<String>) -> String {
 /// Streams each entry in 64 KB chunks (constant <1 MB RAM) and patches local header CRC/size via Seek.
 fn write_store_zip_streaming(
     entries: &[(String, PathBuf)],
+    expected_total_bytes: u64,
     out_zip: &Path,
     cancel: &AtomicBool,
+    on_progress: &mut dyn FnMut(u8),
 ) -> Result<usize, String> {
     let mut file = File::create(out_zip).map_err(|e| e.to_string())?;
     let mut central = Vec::new();
     let mut offset = 0u32;
     let mut total_written = 0u64;
+    let mut last_pct: u8 = 0;
+    let denom = expected_total_bytes.max(1);
     let mut buf = vec![0u8; STREAM_BUF_BYTES];
 
     for (arc_name, disk_path) in entries {
@@ -228,6 +246,11 @@ fn write_store_zip_streaming(
             file.write_all(&buf[..n]).map_err(|e| e.to_string())?;
             written = written.saturating_add(n as u64);
             total_written = total_written.saturating_add(n as u64);
+            let pct = ((total_written.saturating_mul(100)) / denom).min(99) as u8;
+            if pct != last_pct {
+                last_pct = pct;
+                on_progress(pct);
+            }
             if total_written > MAX_ZIP_TOTAL_BYTES {
                 return Err(format!(
                     "El tamaño total excede el límite de {} MB",
@@ -316,8 +339,9 @@ mod tests {
         fs::write(&f2, vec![42u8; 100_000]).unwrap(); // > 64 KB chunk!
 
         let out_fb = root.join("fb.zip");
-        let (entries, _) = check_limits_and_collect(&[f1.as_path(), sub.as_path()], &cancel).unwrap();
-        assert_eq!(write_store_zip_streaming(&entries, &out_fb, &cancel).unwrap(), 2);
+        let (entries, total_bytes) = check_limits_and_collect(&[f1.as_path(), sub.as_path()], &cancel).unwrap();
+        let mut noop = |_pct: u8| {};
+        assert_eq!(write_store_zip_streaming(&entries, total_bytes, &out_fb, &cancel, &mut noop).unwrap(), 2);
         let bytes = fs::read(&out_fb).unwrap();
         assert_eq!(&bytes[..4], &[0x50, 0x4B, 0x03, 0x04]);
         assert!(bytes.windows(4).any(|w| w == [0x50, 0x4B, 0x05, 0x06]));

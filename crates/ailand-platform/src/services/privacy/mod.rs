@@ -1,23 +1,45 @@
 //! Event-driven mic/cam privacy monitor (`RegNotifyChangeKeyValue` + CoreAudio callbacks).
 //! Strictly 0% polling at idle: blocks on `WaitForMultipleObjects(..., INFINITE)`.
 
+mod capture_sessions;
 mod mic_audio;
 mod registry;
 
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
 use ailand_core::PrivacyState;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, WAIT_OBJECT_0, WPARAM};
+use windows::Win32::Media::Audio::{IMMDeviceEnumerator, MMDeviceEnumerator};
+use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
 use windows::Win32::System::Threading::{
     CreateEventW, ResetEvent, SetEvent, WaitForMultipleObjects, INFINITE,
 };
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
+use capture_sessions::CaptureSessionWatcher;
 pub use mic_audio::{query_system_mic_mute, toggle_system_mic_mute};
 use mic_audio::{CaptureAudioWatcher, ComGuard};
-pub use registry::scan_current_privacy_apps;
 use registry::{scan_active_from_hkey, ConsentKeyWatch, CAM_SUBKEY, MIC_SUBKEY};
+
+fn merge_app_lists(primary: &[String], secondary: &[String]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::with_capacity(primary.len() + secondary.len());
+    for s in primary.iter().chain(secondary.iter()) {
+        if seen.insert(s.to_ascii_lowercase()) {
+            out.push(s.clone());
+        }
+    }
+    out
+}
+
+/// Read-only snapshot of `(mic_apps, cam_apps)` merging ConsentStore + CoreAudio sessions.
+pub fn scan_current_privacy_apps() -> (Vec<String>, Vec<String>) {
+    let (consent_mic, cam) = registry::scan_current_privacy_apps();
+    let session_mic = capture_sessions::scan_active_capture_session_apps();
+    (merge_app_lists(&session_mic, &consent_mic), cam)
+}
 
 pub struct PrivacyMonitor {
     latest: Arc<Mutex<PrivacyState>>,
@@ -90,6 +112,11 @@ fn run_privacy_loop(
     let mic_watch = ConsentKeyWatch::open(MIC_SUBKEY);
     let cam_watch = ConsentKeyWatch::open(CAM_SUBKEY);
     let mut audio_watcher = CaptureAudioWatcher::new(audio_event.0 as isize);
+    let session_enum: Option<IMMDeviceEnumerator> =
+        unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok() };
+    let mut session_watcher = session_enum
+        .as_ref()
+        .map(|en| CaptureSessionWatcher::new(en, audio_event.0 as isize));
 
     let mut handles = Vec::with_capacity(4);
     handles.push(stop_event);
@@ -118,7 +145,11 @@ fn run_privacy_loop(
         .as_mut()
         .map(CaptureAudioWatcher::sync)
         .unwrap_or((false, false));
-    let mut mic_apps = mic_watch
+    let mut session_mic_apps = match (session_watcher.as_mut(), session_enum.as_ref()) {
+        (Some(sw), Some(en)) => sw.sync(false, en),
+        _ => Vec::new(),
+    };
+    let mut consent_mic_apps = mic_watch
         .as_ref()
         .map(|w| scan_active_from_hkey(w.hkey))
         .unwrap_or_default();
@@ -128,7 +159,7 @@ fn run_privacy_loop(
         .unwrap_or_default();
 
     let mut prev = PrivacyState {
-        mic_apps: mic_apps.clone(),
+        mic_apps: merge_app_lists(&session_mic_apps, &consent_mic_apps),
         cam_apps: cam_apps.clone(),
         mic_muted,
         has_mic_device,
@@ -152,15 +183,22 @@ fn run_privacy_loop(
             unsafe {
                 let _ = ResetEvent(audio_event);
             }
+            let mut rebound = false;
             if let Some(ref mut aw) = audio_watcher {
                 let (h, m) = aw.sync();
+                if h != has_mic_device {
+                    rebound = true;
+                }
                 has_mic_device = h;
                 mic_muted = m;
+            }
+            if let (Some(sw), Some(en)) = (session_watcher.as_mut(), session_enum.as_ref()) {
+                session_mic_apps = sw.sync(rebound, en);
             }
         } else if Some(signaled) == mic_idx {
             if let Some(ref w) = mic_watch {
                 let _ = w.rearm();
-                mic_apps = scan_active_from_hkey(w.hkey);
+                consent_mic_apps = scan_active_from_hkey(w.hkey);
             }
         } else if Some(signaled) == cam_idx {
             if let Some(ref w) = cam_watch {
@@ -170,7 +208,7 @@ fn run_privacy_loop(
         }
 
         let next = PrivacyState {
-            mic_apps: mic_apps.clone(),
+            mic_apps: merge_app_lists(&session_mic_apps, &consent_mic_apps),
             cam_apps: cam_apps.clone(),
             mic_muted,
             has_mic_device,
@@ -184,6 +222,8 @@ fn run_privacy_loop(
         }
     }
 
+    drop(session_watcher);
+    drop(session_enum);
     drop(audio_watcher);
     drop(mic_watch);
     drop(cam_watch);

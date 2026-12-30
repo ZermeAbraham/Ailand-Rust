@@ -244,6 +244,12 @@ impl AppState {
                         self.trigger_toast(&title, &body, 2.8);
                     }
                 }
+                AsyncToast::LiveProgress { title, progress, ttl_secs } => {
+                    self.set_internal_live_activity(title, progress, ttl_secs);
+                }
+                AsyncToast::LiveClear => {
+                    self.clear_internal_live_activity();
+                }
                 AsyncToast::ShelfZipReady { path, ok, msg } => {
                     self.clear_internal_live_activity();
                     if ok {

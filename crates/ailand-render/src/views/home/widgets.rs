@@ -227,7 +227,110 @@ pub(super) fn paint_home_right_pane(
             )?;
         }
     }
+
+    paint_home_audio_chips(dc, brush, scratch, text_buf, formats, btns, model, alpha, prim_col, sec_col);
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_home_audio_chips(
+    dc: &ID2D1DeviceContext,
+    brush: &ID2D1SolidColorBrush,
+    scratch: &mut Vec<u16>,
+    text_buf: &mut String,
+    formats: &TextFormats,
+    btns: &ExpandedButtons,
+    model: &IslandModel,
+    alpha: f32,
+    prim_col: ColorRgba,
+    sec_col: ColorRgba,
+) {
+    let sa = &model.sys_audio;
+    let (vol_r, br_opt, out_r) = btns.audio_chips(sa.brightness_pct.is_some());
+
+    // Volume chip (hover+wheel adjusts volume, click toggles mute)
+    let vol_hov = model.hovered_action == Some(ExpandedAction::HomeToggleVolMute);
+    let vol_tint = if sa.muted {
+        ColorRgba::from_hex(0xEF4444, if vol_hov { 0.28 } else { 0.16 } * alpha)
+    } else {
+        ColorRgba::new(1.0, 1.0, 1.0, if vol_hov { 0.15 } else { 0.075 } * alpha)
+    };
+    unsafe {
+        dc.FillRoundedRectangle(&rounded_rect(vol_r, 12.0), set_color(brush, vol_tint));
+    }
+    text_buf.clear();
+    if sa.muted {
+        text_buf.push_str("🔇 OFF");
+    } else {
+        let pct = (sa.volume.clamp(0.0, 1.0) * 100.0).round() as i32;
+        let _ = write!(text_buf, "♪ {pct}%");
+    }
+    let _ = draw_text(
+        dc,
+        scratch,
+        brush,
+        if sa.muted { ColorRgba::from_hex(0xFCA5A5, alpha) } else { prim_col.with_alpha(0.92 * alpha) },
+        false,
+        text_buf,
+        &formats.tiny,
+        vol_r,
+        DWRITE_TEXT_ALIGNMENT_CENTER,
+    );
+
+    // Optional brightness chip (laptops/monitors supporting PBT_POWERSETTINGCHANGE)
+    if let (Some(br_r), Some(pct)) = (br_opt, sa.brightness_pct) {
+        unsafe {
+            dc.FillRoundedRectangle(
+                &rounded_rect(br_r, 12.0),
+                set_color(brush, ColorRgba::new(1.0, 1.0, 1.0, 0.075 * alpha)),
+            );
+        }
+        text_buf.clear();
+        let _ = write!(text_buf, "☀ {pct}%");
+        let _ = draw_text(
+            dc,
+            scratch,
+            brush,
+            sec_col.with_alpha(0.90 * alpha),
+            false,
+            text_buf,
+            &formats.tiny,
+            br_r,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+        );
+    }
+
+    // Audio output chip (hover+wheel or click cycles output without closing Expanded)
+    let out_hov = model.hovered_action == Some(ExpandedAction::HomeCycleAudioOut);
+    unsafe {
+        dc.FillRoundedRectangle(
+            &rounded_rect(out_r, 12.0),
+            set_color(
+                brush,
+                ColorRgba::from_hex(0x38BDF8, if out_hov { 0.24 } else { 0.11 } * alpha),
+            ),
+        );
+    }
+    let short_out = if sa.device_name.is_empty() {
+        "Salida"
+    } else {
+        match sa.device_icon {
+            ailand_core::AudioDeviceIcon::Headphones => "Audíf.",
+            ailand_core::AudioDeviceIcon::Tv => "TV/HDMI",
+            ailand_core::AudioDeviceIcon::Speaker => "Bocinas",
+        }
+    };
+    let _ = draw_text(
+        dc,
+        scratch,
+        brush,
+        prim_col.with_alpha(0.92 * alpha),
+        false,
+        short_out,
+        &formats.tiny,
+        out_r,
+        DWRITE_TEXT_ALIGNMENT_CENTER,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]

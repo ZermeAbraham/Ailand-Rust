@@ -3,7 +3,7 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use ailand_core::{ColorRgba, ExpressTimer, ExpressTimerSpec, LiveActivity, ToastKind};
+use ailand_core::{ColorRgba, ExpressTimer, ExpressTimerSpec, HubTab, LiveActivity, ToastKind};
 
 use crate::services::read_live_activity_file;
 
@@ -40,11 +40,20 @@ impl AppState {
         ttl_secs: u64,
     ) {
         let expires_at_ms = now_ms().saturating_add(ttl_secs.clamp(1, 3600) * 1000);
+        let new_prog = progress.map(|p| p.min(100));
+        let changed_prog = self
+            .model
+            .live_activity
+            .as_ref()
+            .is_none_or(|a| a.progress != new_prog);
         self.model.live_activity = Some(LiveActivity {
             title: title.into(),
-            progress: progress.map(|p| p.min(100)),
+            progress: new_prog,
             expires_at_ms,
         });
+        if changed_prog {
+            self.model.liquid_energy = 1.0;
+        }
         self.model.sync_compact_idle_width();
         self.sync_live_tick_timer();
         self.sync_anim_timer();
@@ -69,7 +78,9 @@ impl AppState {
             label: spec.label,
             total_secs: spec.total_secs,
             remaining_secs: spec.total_secs,
+            paused: false,
         });
+        self.model.liquid_energy = 1.0;
         self.model.sync_compact_idle_width();
         self.sync_live_tick_timer();
         self.sync_anim_timer();
@@ -78,8 +89,37 @@ impl AppState {
         }
     }
 
+    pub(super) fn toggle_express_timer_pause(&mut self) {
+        if let Some(ref mut t) = self.model.express_timer {
+            t.paused = !t.paused;
+            if !t.paused {
+                self.model.liquid_energy = 0.7;
+            }
+            self.sync_live_tick_timer();
+            self.sync_anim_timer();
+            if !self.model.in_game_hidden {
+                self.render_now(false);
+            }
+        }
+    }
+
+    pub(super) fn add_express_timer_minute(&mut self) {
+        if let Some(ref mut t) = self.model.express_timer {
+            t.total_secs = t.total_secs.saturating_add(60);
+            t.remaining_secs = t.remaining_secs.saturating_add(60);
+            self.model.liquid_energy = 0.9;
+            self.sync_anim_timer();
+            if !self.model.in_game_hidden {
+                self.render_now(false);
+            }
+        }
+    }
+
     pub(super) fn cancel_express_timer(&mut self) {
         if self.model.express_timer.take().is_some() {
+            if self.model.active_tab == HubTab::Timer {
+                self.model.active_tab = HubTab::Home;
+            }
             self.model.sync_compact_idle_width();
             self.sync_live_tick_timer();
             self.sync_anim_timer();
@@ -104,15 +144,21 @@ impl AppState {
 
         let mut finished_label: Option<String> = None;
         if let Some(ref mut t) = self.model.express_timer {
-            if t.remaining_secs <= 1 {
-                finished_label = Some(t.label.clone());
-            } else {
-                t.remaining_secs -= 1;
-                dirty = true;
+            if !t.paused {
+                if t.remaining_secs <= 1 {
+                    finished_label = Some(t.label.clone());
+                } else {
+                    t.remaining_secs -= 1;
+                    self.model.liquid_energy = 0.65;
+                    dirty = true;
+                }
             }
         }
         if let Some(label) = finished_label {
             self.model.express_timer = None;
+            if self.model.active_tab == HubTab::Timer {
+                self.model.active_tab = HubTab::Home;
+            }
             self.model.sync_compact_idle_width();
             self.sync_live_tick_timer();
             self.trigger_toast_kind(

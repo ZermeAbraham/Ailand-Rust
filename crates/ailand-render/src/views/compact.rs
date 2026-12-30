@@ -8,7 +8,7 @@ use ailand_core::{
 };
 use windows::core::Result;
 use windows::Win32::Graphics::Direct2D::{
-    ID2D1DeviceContext, ID2D1PathGeometry, ID2D1SolidColorBrush, D2D1_ELLIPSE,
+    ID2D1DeviceContext, ID2D1Factory1, ID2D1PathGeometry, ID2D1SolidColorBrush, D2D1_ELLIPSE,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -21,16 +21,18 @@ use crate::draw::{paint_rounded_bitmap, paint_rounded_bitmap_cached};
 use super::weather_icon::paint_weather_icon;
 use super::{draw_text, rounded_rect, set_color};
 
-/// Sleek idle compact pill: glowing accent gem + centered HH:MM clock + optional weather icon/temp.
+/// Sleek idle compact pill: full-pill live timer/activity, OR glowing gem + clock + weather.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn paint_compact_idle(
     dc: &ID2D1DeviceContext,
+    factory: &ID2D1Factory1,
     brush: &ID2D1SolidColorBrush,
     moon_geom: &ID2D1PathGeometry,
     scratch: &mut Vec<u16>,
     text_buf: &mut String,
     formats: &crate::d2d::TextFormats,
     pill: RectF,
+    pill_radius: f32,
     model: &IslandModel,
     theme: ThemeSpec,
     accent_col: ColorRgba,
@@ -40,22 +42,33 @@ pub(super) fn paint_compact_idle(
 ) -> Result<()> {
     let cy = pill.center_y();
     let has_live = model.express_timer.is_some() || model.live_activity.is_some();
-    let live_badge_rect = if has_live && pill.w >= 190.0 {
-        let bw = 114.0f32.min((pill.w - 64.0).max(80.0));
-        Some(RectF::new(pill.x + 7.0, pill.center_y() - 11.0, bw, 22.0))
-    } else {
-        None
-    };
-    let priv_badge = if live_badge_rect.is_some() {
-        None
-    } else {
-        compact_privacy_hit_rect(pill, false, &model.privacy)
-    };
-    if let Some(lb) = live_badge_rect {
-        let _ = super::live_badge::paint_compact_live_badge(
-            dc, brush, scratch, formats, lb, model, translucent, alpha,
+    if has_live {
+        let priv_dot = compact_privacy_hit_rect(pill, true, &model.privacy);
+        let right_reserve = if priv_dot.is_some() { 26.0 } else { 0.0 };
+        let _ = super::live_badge::paint_compact_full_live(
+            dc,
+            factory,
+            brush,
+            scratch,
+            formats,
+            pill,
+            pill_radius,
+            right_reserve,
+            model,
+            translucent,
+            alpha,
         )?;
-    } else if let Some(badge) = priv_badge {
+        if let Some(dot_r) = priv_dot {
+            let hovered = model
+                .cursor_dip
+                .is_some_and(|(cx, cpy)| rounded_rect_contains(dot_r, 11.0, cx, cpy));
+            super::privacy::paint_compact_media_privacy_dot(dc, brush, dot_r, model, hovered, alpha);
+        }
+        return Ok(());
+    }
+
+    let priv_badge = compact_privacy_hit_rect(pill, false, &model.privacy);
+    if let Some(badge) = priv_badge {
         let hovered = model
             .cursor_dip
             .is_some_and(|(cx, cpy)| rounded_rect_contains(badge, 11.0, cx, cpy));
@@ -101,7 +114,7 @@ pub(super) fn paint_compact_idle(
         }
     }
 
-    let left_anchor = live_badge_rect.or(priv_badge);
+    let left_anchor = priv_badge;
     let has_weather = model.settings.mod_weather && model.weather.is_some();
     if let Some(w) = model.weather.as_ref().filter(|_| has_weather) {
         let clock_x = left_anchor.map_or(pill.x + 24.0, |b| b.right() + 3.0);

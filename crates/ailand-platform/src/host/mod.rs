@@ -91,6 +91,7 @@ pub(super) const WM_APP_BT_BATTERY: u32 = WM_APP + 17;
 pub(super) const WM_APP_CLIP_CAPTURED: u32 = WM_APP + 18;
 pub(super) const WM_APP_PRIVACY: u32 = WM_APP + 19;
 pub(super) const WM_APP_OSD: u32 = WM_APP + 20;
+pub(super) const WM_APP_STEAM_DL: u32 = WM_APP + 21;
 
 pub(super) enum AsyncToast {
     Show {
@@ -98,6 +99,12 @@ pub(super) enum AsyncToast {
         body: String,
         tv_state: Option<bool>,
     },
+    LiveProgress {
+        title: String,
+        progress: Option<u8>,
+        ttl_secs: u64,
+    },
+    LiveClear,
     ShelfZipReady {
         path: std::path::PathBuf,
         ok: bool,
@@ -212,6 +219,7 @@ pub(super) struct AppState {
     pub(super) notif_service: Option<NotificationService>,
     pub(super) notif_status: String,
     pub(super) download_monitor: Option<DownloadMonitor>,
+    pub(super) steam_dl_monitor: Option<crate::services::SteamDownloadMonitor>,
     pub(super) power_monitor: PowerMonitor,
     pub(super) imap_watcher: Option<ImapOtpWatcher>,
     pub(super) otp_diag: OtpDiagnostic,
@@ -387,6 +395,7 @@ impl AppState {
             notif_service: None,
             notif_status: String::from("Desactivado"),
             download_monitor: None,
+            steam_dl_monitor: None,
             power_monitor: PowerMonitor::new(),
             imap_watcher: None,
             otp_diag: OtpDiagnostic::default(),

@@ -1,5 +1,15 @@
 //! Pure OSD state model for liquid volume/brightness bars and Quick Audio Switcher.
 
+/// Current system output audio & brightness snapshot for interactive `Home` chips.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct SystemAudioSnapshot {
+    pub volume: f32,
+    pub muted: bool,
+    pub device_name: String,
+    pub device_icon: AudioDeviceIcon,
+    pub brightness_pct: Option<u8>,
+}
+
 /// Active OSD display variant shown inside `IslandState::Toast`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum OsdKind {

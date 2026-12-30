@@ -11,7 +11,7 @@ use windows::Win32::System::SystemInformation::{GetLocalTime, GetSystemTime};
 
 use super::AppState;
 
-const SMART_CLIP_DURATION_SEC: f32 = 4.0;
+const SMART_CLIP_DURATION_SEC: f32 = 5.5;
 
 fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     let y = y - if m <= 2 { 1 } else { 0 };
@@ -68,10 +68,15 @@ impl AppState {
         }
         self.model.app_launch = None;
         self.model.osd = None;
+        let subtitle = if suggestion.subtitle.chars().count() <= 38 {
+            format!("{} · Clic der. cerrar", suggestion.subtitle)
+        } else {
+            suggestion.subtitle.clone()
+        };
         self.model.toast = Some(
             ToastData::with_kind(
                 suggestion.title,
-                suggestion.subtitle,
+                subtitle,
                 SMART_CLIP_DURATION_SEC,
                 ToastKind::SmartClip,
                 Some(suggestion.accent),

@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 
 use ailand_core::{MediaCommand, MediaSnapshot};
 use audio::AudioVisualizer;
+pub use smtc::focus_media_app_window;
 use smtc::SmtcWorker;
 
 /// Manages SMTC metadata, artwork decoding, WASAPI audio bars, and cached synced lyrics.

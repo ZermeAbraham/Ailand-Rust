@@ -1,39 +1,157 @@
-//! Lazy Discord Local RPC helpers (`\\.\pipe\discord-ipc-0..9`), channel URL parsing,
-//! and game trigger matching. Zero threads and 0 MB RAM when idle.
+//! Lazy Discord Local RPC helpers (`\\.\pipe\discord-ipc-*`), OAuth2, process launch/focus,
+//! channel URL parsing, and game trigger matching. Zero threads and 0 MB RAM when idle.
 
+pub mod commands;
+pub mod events;
+pub mod invite;
 pub mod ipc;
+pub mod oauth;
+pub mod process;
+pub mod service;
+mod worker;
+mod worker_auth;
 
-use windows::core::{HSTRING, PCWSTR};
-use windows::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
-use windows::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_FLAG_OVERLAPPED, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
-};
+use std::os::windows::process::CommandExt;
+use std::path::PathBuf;
+use std::process::Command;
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Default competitive/voice game triggers (1:1 parity with Python `discord_ipc.py`).
+pub const DEFAULT_DISCORD_TRIGGER_GAMES: &str = "cs2.exe, valorant-win64-shipping.exe, valorant.exe, overwatch.exe, r5apex.exe, fortniteclient-win64-shipping.exe, league of legends.exe, dota2.exe, rocketleague.exe, helldivers2.exe, rainbowsix.exe";
+
+use windows::core::{BOOL, HSTRING, PCWSTR};
+use windows::Win32::Foundation::{HWND, LPARAM};
+use windows::Win32::Storage::FileSystem::{FindClose, FindFirstFileW, WIN32_FIND_DATAW};
 use windows::Win32::UI::Shell::ShellExecuteW;
-use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GetWindowTextLengthW, GetWindowTextW, IsIconic, IsWindowVisible,
+    SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOWNORMAL,
+};
 
+pub use events::{DiscordCmd, DiscordConfig, DiscordEvent};
+pub use invite::{extract_discord_invite_code, resolve_discord_invite, ResolvedDiscordInvite};
 pub use ipc::DiscordIpcClient;
+pub use oauth::DiscordTokens;
+pub use process::{
+    close_discord_cleanly, find_discord_pids, is_process_name_running, minimize_discord_windows,
+};
+pub use service::DiscordService;
 
-const GENERIC_RW: u32 = 0xC000_0000;
-
-/// Probes whether a local Discord desktop client IPC pipe is currently open.
+/// Probes whether a local Discord desktop client IPC pipe exists WITHOUT opening it (zero churn).
 pub fn is_discord_ipc_available() -> bool {
-    for idx in 0..10 {
-        let pipe = HSTRING::from(format!(r"\\.\pipe\discord-ipc-{idx}"));
+    let pattern = HSTRING::from(r"\\.\pipe\discord-ipc-*");
+    let mut data = WIN32_FIND_DATAW::default();
+    unsafe {
+        if let Ok(h) = FindFirstFileW(PCWSTR(pattern.as_ptr()), &mut data) {
+            let _ = FindClose(h);
+            return true;
+        }
+    }
+    false
+}
+
+/// Finds `Update.exe` for Discord Stable / PTB / Canary under `%LOCALAPPDATA%`.
+pub fn find_discord_update_exe() -> Option<(PathBuf, &'static str)> {
+    let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from)?;
+    for (dir, exe) in [
+        ("Discord", "Discord.exe"),
+        ("DiscordPTB", "DiscordPTB.exe"),
+        ("DiscordCanary", "DiscordCanary.exe"),
+    ] {
+        let up = local.join(dir).join("Update.exe");
+        if up.is_file() {
+            return Some((up, exe));
+        }
+    }
+    None
+}
+
+/// Finds newest direct `app-*\Discord.exe` under `%LOCALAPPDATA%` (skips slow Squirrel `Update.exe`).
+pub fn find_discord_direct_exe() -> Option<PathBuf> {
+    let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from)?;
+    for (dir, exe) in [
+        ("Discord", "Discord.exe"),
+        ("DiscordPTB", "DiscordPTB.exe"),
+        ("DiscordCanary", "DiscordCanary.exe"),
+    ] {
+        let base = local.join(dir);
+        let Ok(entries) = std::fs::read_dir(&base) else {
+            continue;
+        };
+        let mut dirs: Vec<PathBuf> = entries
+            .filter_map(|e| e.ok().map(|x| x.path()))
+            .filter(|p| {
+                p.is_dir()
+                    && p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with("app-"))
+                    && p.join(exe).is_file()
+            })
+            .collect();
+        dirs.sort();
+        if let Some(best) = dirs.pop() {
+            return Some(best.join(exe));
+        }
+    }
+    None
+}
+
+/// Launches Discord minimized directly via `app-*\Discord.exe` (fast, 2–4 s) with `Update.exe` fallback.
+pub fn launch_discord_minimized() -> bool {
+    if let Some(exe) = find_discord_direct_exe() {
+        if Command::new(exe)
+            .arg("--start-minimized")
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .is_ok()
+        {
+            return true;
+        }
+    }
+    let Some((update_exe, proc_name)) = find_discord_update_exe() else {
+        return false;
+    };
+    Command::new(update_exe)
+        .args(["--processStart", proc_name, "--process-start-args", "--start-minimized"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .is_ok()
+}
+
+/// Brings an open Discord window to the foreground (returns true if found).
+pub fn focus_discord_window() -> bool {
+    let mut found = HWND::default();
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
         unsafe {
-            if let Ok(h) = CreateFileW(
-                PCWSTR(pipe.as_ptr()),
-                GENERIC_RW,
-                FILE_SHARE_READ | FILE_SHARE_WRITE,
-                None,
-                OPEN_EXISTING,
-                FILE_FLAG_OVERLAPPED,
-                None,
-            ) {
-                if h != INVALID_HANDLE_VALUE {
-                    let _ = CloseHandle(h);
-                    return true;
+            if !IsWindowVisible(hwnd).as_bool() {
+                return BOOL(1);
+            }
+            let len = GetWindowTextLengthW(hwnd);
+            if len <= 0 || len > 256 {
+                return BOOL(1);
+            }
+            let mut buf = vec![0u16; (len + 1) as usize];
+            let n = GetWindowTextW(hwnd, &mut buf);
+            if n > 0 {
+                let title = String::from_utf16_lossy(&buf[..n as usize]).to_ascii_lowercase();
+                if title.ends_with(" - discord") || title == "discord" {
+                    let out = &mut *(lparam.0 as *mut HWND);
+                    *out = hwnd;
+                    return BOOL(0);
                 }
             }
+        }
+        BOOL(1)
+    }
+    unsafe {
+        let _ = EnumWindows(Some(enum_proc), LPARAM(&mut found as *mut HWND as isize));
+        if !found.0.is_null() {
+            if IsIconic(found).as_bool() {
+                let _ = ShowWindow(found, SW_RESTORE);
+            }
+            let _ = SetForegroundWindow(found);
+            return true;
         }
     }
     false
@@ -52,6 +170,25 @@ pub fn parse_discord_channel_url(url: &str) -> Option<(String, String)> {
     } else {
         None
     }
+}
+
+/// Parses a target voice channel ID from either a `/channels/<g>/<c>` URL or a bare snowflake ID.
+pub fn parse_discord_channel_target(input: &str) -> Option<String> {
+    if let Some((_g, c)) = parse_discord_channel_url(input) {
+        return Some(c);
+    }
+    let clean = input.trim();
+    if (15..=22).contains(&clean.len()) && clean.bytes().all(|b| b.is_ascii_digit()) {
+        Some(clean.to_string())
+    } else {
+        None
+    }
+}
+
+/// Detects invite links (`discord.gg/...` or `discord.com/invite/...`) which cannot be joined via RPC directly.
+pub fn is_discord_invite_url(input: &str) -> bool {
+    let low = input.trim().to_ascii_lowercase();
+    low.contains("discord.gg/") || low.contains("discord.com/invite/") || low.contains("discordapp.com/invite/")
 }
 
 /// Checks whether a launched game name matches a comma-separated Discord trigger list.
@@ -106,6 +243,11 @@ mod tests {
             Some(("111".into(), "222".into()))
         );
         assert_eq!(parse_discord_channel_url("https://example.com/nope"), None);
+        assert_eq!(parse_discord_channel_target("539698661303779338"), Some("539698661303779338".into()));
+        assert_eq!(parse_discord_channel_target("https://discord.gg/abc123"), None);
+        assert!(is_discord_invite_url("https://discord.gg/abc123"));
+        assert!(is_discord_invite_url("https://discord.com/invite/xyz"));
+        assert!(!is_discord_invite_url("https://discord.com/channels/111/222"));
 
         assert!(matches_discord_trigger_game("valorant-win64-shipping", "cs2.exe, valorant, dota2"));
         assert!(matches_discord_trigger_game("cs2", "cs2.exe, apex"));

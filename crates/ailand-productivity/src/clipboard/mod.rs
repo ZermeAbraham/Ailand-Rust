@@ -1,0 +1,244 @@
+//! Event-driven clipboard history service with deduplication, self-ignore TTL, and incognito mode.
+
+mod dib;
+mod win32;
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use ailand_core::{sha256_hex, ClipboardFilter, ClipboardItem, ClipboardItemKind};
+use ailand_storage::{unix_now_sec, Storage};
+use windows::Win32::Foundation::HWND;
+use windows::Win32::System::DataExchange::{EmptyClipboard, IsClipboardFormatAvailable};
+
+pub use dib::{decode_dib_to_bgra, dib_to_png_bytes, encode_bgra_to_png, MAX_IMAGE_DIM};
+use dib::{decode_png_to_dib, maybe_downscale_bgra};
+pub use win32::is_clipboard_excluded_from_monitor;
+use win32::{
+    read_global_bytes, read_hdrop_files_locked, read_unicode_text_locked, write_global_bytes,
+    ClipboardGuard, CF_DIB, CF_DIBV5, CF_HDROP, CF_UNICODETEXT,
+};
+
+pub const DEFAULT_MAX_TEXTS: usize = 30;
+pub const DEFAULT_MAX_IMAGES: usize = 10;
+pub const MAX_TEXT_CHARS: usize = 20_000;
+const IGNORE_HASH_TTL: Duration = Duration::from_millis(2500);
+
+/// Data extracted when pasting clipboard contents directly into the floating Shelf.
+pub enum ShelfPasteData {
+    Files(Vec<PathBuf>),
+    ImagePng(Vec<u8>),
+    Text(String),
+}
+
+pub fn clipboard_images_dir() -> Option<PathBuf> {
+    let base = std::env::var_os("LOCALAPPDATA")?;
+    Some(PathBuf::from(base).join("AilandNative").join("clipboard_images"))
+}
+
+fn unlink_paths(paths: &[String]) {
+    for p in paths {
+        if !p.is_empty() {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+pub struct ClipboardService {
+    incognito: bool,
+    ignore_hash: Option<(String, Instant)>,
+    cleaned_orphans: bool,
+}
+
+impl Default for ClipboardService {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ClipboardService {
+    pub fn new() -> Self {
+        Self {
+            incognito: false,
+            ignore_hash: None,
+            cleaned_orphans: false,
+        }
+    }
+
+    pub fn is_incognito(&self) -> bool { self.incognito }
+    pub fn set_incognito(&mut self, enabled: bool) { self.incognito = enabled; }
+    pub fn toggle_incognito(&mut self) -> bool { self.incognito = !self.incognito; self.incognito }
+
+    fn set_ignore_hash(&mut self, hash: String) {
+        self.ignore_hash = Some((hash, Instant::now() + IGNORE_HASH_TTL));
+    }
+
+    fn consume_if_ignored(&mut self, hash: &str) -> bool {
+        let Some((ref h, until)) = self.ignore_hash else { return false };
+        if Instant::now() > until {
+            self.ignore_hash = None;
+            return false;
+        }
+        if h == hash {
+            self.ignore_hash = None;
+            return true;
+        }
+        false
+    }
+
+    pub fn cleanup_orphans_once(&mut self, storage: &Storage) {
+        if self.cleaned_orphans { return; }
+        self.cleaned_orphans = true;
+        let Some(dir) = clipboard_images_dir() else { return };
+        if !dir.exists() { return; }
+        let referenced: HashSet<String> = storage
+            .list_clipboard_image_paths()
+            .into_iter()
+            .map(|p| p.to_ascii_lowercase())
+            .collect();
+        let Ok(entries) = std::fs::read_dir(&dir) else { return };
+        for entry in entries.filter_map(|e| e.ok()) {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with("clip_") && name.ends_with(".png")
+                && !referenced.contains(&path.to_string_lossy().to_ascii_lowercase())
+            {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+
+    pub fn capture_from_os_clipboard(
+        &mut self,
+        hwnd: HWND,
+        storage: &Storage,
+        max_texts: usize,
+        max_images: usize,
+    ) -> Option<ClipboardItem> {
+        if self.incognito || is_clipboard_excluded_from_monitor() {
+            return None;
+        }
+        self.cleanup_orphans_once(storage);
+        let _guard = ClipboardGuard::open(hwnd)?;
+
+        let dib = unsafe {
+            if IsClipboardFormatAvailable(CF_DIBV5).is_ok() {
+                read_global_bytes(CF_DIBV5).or_else(|| read_global_bytes(CF_DIB))
+            } else if IsClipboardFormatAvailable(CF_DIB).is_ok() {
+                read_global_bytes(CF_DIB)
+            } else {
+                None
+            }
+        };
+        if let Some(raw_dib) = dib {
+            if let Some((w, h, bgra)) = decode_dib_to_bgra(&raw_dib) {
+                let (dw, dh, scaled) = maybe_downscale_bgra(w, h, bgra, MAX_IMAGE_DIM);
+                let raw_hex = sha256_hex(&scaled);
+                let digest = sha256_hex(format!("{dw}x{dh}:{raw_hex}").as_bytes());
+                if self.consume_if_ignored(&digest) { return None; }
+                let label = format!("Imagen {dw}×{dh} px");
+                let (id, image_path) = if let Some(hit) = storage.touch_clipboard_by_hash(ClipboardItemKind::Image, &digest) {
+                    hit
+                } else {
+                    let png = encode_bgra_to_png(dw, dh, &scaled)?;
+                    let dir = clipboard_images_dir()?;
+                    let _ = std::fs::create_dir_all(&dir);
+                    let out_path = dir.join(format!("clip_{}.png", &digest[..12]));
+                    std::fs::write(&out_path, &png).ok()?;
+                    let out_str = out_path.to_string_lossy().into_owned();
+                    let (new_id, pruned) = storage.upsert_clipboard_item(
+                        ClipboardItemKind::Image, &digest, &label, &out_str, dw, dh, max_images.max(1),
+                    )?;
+                    unlink_paths(&pruned);
+                    (new_id, out_str)
+                };
+                return Some(ClipboardItem {
+                    id, kind: ClipboardItemKind::Image, content_text: label, image_path,
+                    content_hash: digest, width: dw, height: dh, pinned: false, created_at: unix_now_sec(),
+                });
+            }
+        }
+
+        if unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT) }.is_ok() {
+            let mut text = read_unicode_text_locked()?;
+            if text.chars().count() > MAX_TEXT_CHARS {
+                text = text.chars().take(MAX_TEXT_CHARS).collect();
+            }
+            let digest = sha256_hex(text.as_bytes());
+            if self.consume_if_ignored(&digest) { return None; }
+            let (id, _) = storage.upsert_clipboard_item(
+                ClipboardItemKind::Text, &digest, &text, "", 0, 0, max_texts.max(1),
+            )?;
+            return Some(ClipboardItem {
+                id, kind: ClipboardItemKind::Text, content_text: text, image_path: String::new(),
+                content_hash: digest, width: 0, height: 0, pinned: false, created_at: unix_now_sec(),
+            });
+        }
+        None
+    }
+
+    pub fn list_items(&self, storage: &Storage, filter: ClipboardFilter) -> Vec<ClipboardItem> {
+        storage.list_clipboard_items(filter)
+    }
+
+    pub fn copy_item_to_clipboard(&mut self, hwnd: HWND, item: &ClipboardItem) -> bool {
+        match item.kind {
+            ClipboardItemKind::Text => {
+                if item.content_text.is_empty() { return false; }
+                self.set_ignore_hash(sha256_hex(item.content_text.as_bytes()));
+                let mut wide: Vec<u16> = item.content_text.encode_utf16().collect();
+                wide.push(0);
+                let bytes: Vec<u8> = wide.iter().flat_map(|c| c.to_le_bytes()).collect();
+                let Some(_guard) = ClipboardGuard::open(hwnd) else { return false };
+                unsafe { if EmptyClipboard().is_err() { return false; } }
+                write_global_bytes(CF_UNICODETEXT, &bytes)
+            }
+            ClipboardItemKind::Image => {
+                let path = Path::new(&item.image_path);
+                if item.image_path.is_empty() || !path.exists() { return false; }
+                let Some(dib) = decode_png_to_dib(path) else { return false };
+                if !item.content_hash.is_empty() { self.set_ignore_hash(item.content_hash.clone()); }
+                let Some(_guard) = ClipboardGuard::open(hwnd) else { return false };
+                unsafe { if EmptyClipboard().is_err() { return false; } }
+                write_global_bytes(CF_DIB, &dib)
+            }
+        }
+    }
+
+    pub fn toggle_pin(&self, storage: &Storage, id: i64) -> bool { storage.toggle_clipboard_pin(id) }
+
+    pub fn delete_item(&self, storage: &Storage, id: i64) {
+        if let Some(img) = storage.delete_clipboard_item(id) {
+            let _ = std::fs::remove_file(img);
+        }
+    }
+
+    pub fn clear_unpinned(&self, storage: &Storage) {
+        unlink_paths(&storage.clear_unpinned_clipboard());
+    }
+
+    pub fn read_clipboard_for_shelf(hwnd: HWND) -> Option<ShelfPasteData> {
+        let _guard = ClipboardGuard::open(hwnd)?;
+        unsafe {
+            if IsClipboardFormatAvailable(CF_HDROP).is_ok() {
+                if let Some(files) = read_hdrop_files_locked() {
+                    return Some(ShelfPasteData::Files(files));
+                }
+            }
+            if IsClipboardFormatAvailable(CF_DIBV5).is_ok() || IsClipboardFormatAvailable(CF_DIB).is_ok() {
+                if let Some(raw_dib) = read_global_bytes(CF_DIBV5).or_else(|| read_global_bytes(CF_DIB)) {
+                    if let Some(png) = dib_to_png_bytes(&raw_dib) {
+                        return Some(ShelfPasteData::ImagePng(png));
+                    }
+                }
+            }
+            if IsClipboardFormatAvailable(CF_UNICODETEXT).is_ok() {
+                if let Some(text) = read_unicode_text_locked() {
+                    return Some(ShelfPasteData::Text(text));
+                }
+            }
+        }
+        None
+    }
+}

@@ -1,7 +1,7 @@
-//! Pure Rust application settings model & JSON serialization (zero OS dependencies).
+//! Pure Rust application settings model (zero OS dependencies).
+//! JSON serialization/deserialization lives in `settings_serde.rs`.
 
 use crate::hotkeys::HotkeyConfig;
-use crate::json::{json_escape, parse_json};
 use crate::theme::ThemeId;
 
 /// Navigation sections for the native Settings window.
@@ -52,6 +52,7 @@ pub struct AppSettings {
     pub auto_close_on_leave: bool,
     pub oled_care: bool,
     pub game_mode_hide_island: bool,
+    pub app_launch_animations: bool,
     pub gamepad_haptics: bool,
     pub clipboard_max_texts: usize,
     pub clipboard_max_images: usize,
@@ -65,6 +66,9 @@ pub struct AppSettings {
     pub mod_otp: bool,
     pub mod_discord: bool,
     pub mod_notifications: bool,
+    pub otp_windows_notifications: bool,
+    pub smooth_auto_lite: bool,
+    pub battery_alerts: bool,
     pub smart_browser_peek: bool,
     pub otp_allow_any_app: bool,
     pub imap_enabled: bool,
@@ -75,7 +79,13 @@ pub struct AppSettings {
     pub discord_client_id: String,
     pub discord_channel_url: String,
     pub discord_trigger_games: String,
+    pub discord_target_channel_id: String,
+    pub discord_target_channel_name: String,
+    pub discord_target_guild_name: String,
+    pub discord_close_after_call: bool,
     pub onboarding_completed: bool,
+    pub monitor_index: i32,
+    pub x_offset_dip: i32,
     pub hotkeys: HotkeyConfig,
 }
 
@@ -90,6 +100,7 @@ impl Default for AppSettings {
             auto_close_on_leave: true,
             oled_care: true,
             game_mode_hide_island: true,
+            app_launch_animations: true,
             gamepad_haptics: true,
             clipboard_max_texts: 30,
             clipboard_max_images: 10,
@@ -103,6 +114,9 @@ impl Default for AppSettings {
             mod_otp: true,
             mod_discord: false,
             mod_notifications: false,
+            otp_windows_notifications: true,
+            smooth_auto_lite: true,
+            battery_alerts: true,
             smart_browser_peek: true,
             otp_allow_any_app: false,
             imap_enabled: false,
@@ -113,7 +127,13 @@ impl Default for AppSettings {
             discord_client_id: String::new(),
             discord_channel_url: String::new(),
             discord_trigger_games: String::new(),
+            discord_target_channel_id: String::new(),
+            discord_target_channel_name: String::new(),
+            discord_target_guild_name: String::new(),
+            discord_close_after_call: true,
             onboarding_completed: false,
+            monitor_index: -1,
+            x_offset_dip: 0,
             hotkeys: HotkeyConfig::default(),
         }
     }
@@ -136,160 +156,13 @@ impl AppSettings {
         }
     }
 
-    pub fn to_json(&self) -> String {
-        format!(
-            r#"{{"theme":"{}","show_lyrics":{},"audio_reactive_waves":{},"aura_intensity":{},"hover_to_open":{},"auto_close_on_leave":{},"oled_care":{},"game_mode_hide_island":{},"gamepad_haptics":{},"clipboard_max_texts":{},"clipboard_max_images":{},"tv_profile_id":"{}","desktop_profile_id":"{}","playnite_path":"{}","mod_clipboard":{},"mod_shelf":{},"mod_weather":{},"mod_gaming":{},"mod_otp":{},"mod_discord":{},"mod_notifications":{},"smart_browser_peek":{},"otp_allow_any_app":{},"imap_enabled":{},"imap_provider":"{}","imap_host":"{}","imap_port":{},"imap_email":"{}","discord_client_id":"{}","discord_channel_url":"{}","discord_trigger_games":"{}","onboarding_completed":{},"hotkeys":{}}}"#,
-            Self::theme_key(self.theme),
-            self.show_lyrics,
-            self.audio_reactive_waves,
-            self.aura_intensity,
-            self.hover_to_open,
-            self.auto_close_on_leave,
-            self.oled_care,
-            self.game_mode_hide_island,
-            self.gamepad_haptics,
-            self.clipboard_max_texts,
-            self.clipboard_max_images,
-            json_escape(&self.tv_profile_id),
-            json_escape(&self.desktop_profile_id),
-            json_escape(&self.playnite_path),
-            self.mod_clipboard,
-            self.mod_shelf,
-            self.mod_weather,
-            self.mod_gaming,
-            self.mod_otp,
-            self.mod_discord,
-            self.mod_notifications,
-            self.smart_browser_peek,
-            self.otp_allow_any_app,
-            self.imap_enabled,
-            json_escape(&self.imap_provider),
-            json_escape(&self.imap_host),
-            self.imap_port,
-            json_escape(&self.imap_email),
-            json_escape(&self.discord_client_id),
-            json_escape(&self.discord_channel_url),
-            json_escape(&self.discord_trigger_games),
-            self.onboarding_completed,
-            self.hotkeys.to_json(),
-        )
-    }
-
-    pub fn from_json(raw: &str) -> Option<Self> {
-        let v = parse_json(raw)?;
-        let mut s = Self::default();
-        if let Some(t) = v.get("theme").and_then(|x| x.as_str()) {
-            s.theme = Self::parse_theme_key(t);
-        }
-        if let Some(b) = v.get("show_lyrics").and_then(|x| x.as_bool()) {
-            s.show_lyrics = b;
-        }
-        if let Some(b) = v.get("audio_reactive_waves").and_then(|x| x.as_bool()) {
-            s.audio_reactive_waves = b;
-        }
-        if let Some(n) = v.get("aura_intensity").and_then(|x| x.as_i64()) {
-            s.aura_intensity = n.clamp(10, 100) as u8;
-        }
-        if let Some(b) = v.get("hover_to_open").and_then(|x| x.as_bool()) {
-            s.hover_to_open = b;
-        }
-        if let Some(b) = v.get("auto_close_on_leave").and_then(|x| x.as_bool()) {
-            s.auto_close_on_leave = b;
-        }
-        if let Some(b) = v.get("oled_care").and_then(|x| x.as_bool()) {
-            s.oled_care = b;
-        }
-        if let Some(b) = v.get("game_mode_hide_island").and_then(|x| x.as_bool()) {
-            s.game_mode_hide_island = b;
-        }
-        if let Some(b) = v.get("gamepad_haptics").and_then(|x| x.as_bool()) {
-            s.gamepad_haptics = b;
-        }
-        if let Some(n) = v.get("clipboard_max_texts").and_then(|x| x.as_i64()) {
-            s.clipboard_max_texts = n.clamp(5, 200) as usize;
-        }
-        if let Some(n) = v.get("clipboard_max_images").and_then(|x| x.as_i64()) {
-            s.clipboard_max_images = n.clamp(2, 100) as usize;
-        }
-        if let Some(st) = v.get("tv_profile_id").and_then(|x| x.as_str()) {
-            s.tv_profile_id = st.to_string();
-        }
-        if let Some(st) = v.get("desktop_profile_id").and_then(|x| x.as_str()) {
-            s.desktop_profile_id = st.to_string();
-        }
-        if let Some(st) = v.get("playnite_path").and_then(|x| x.as_str()) {
-            s.playnite_path = st.to_string();
-        }
-        if let Some(b) = v.get("mod_clipboard").and_then(|x| x.as_bool()) {
-            s.mod_clipboard = b;
-        }
-        if let Some(b) = v.get("mod_shelf").and_then(|x| x.as_bool()) {
-            s.mod_shelf = b;
-        }
-        if let Some(b) = v.get("mod_weather").and_then(|x| x.as_bool()) {
-            s.mod_weather = b;
-        }
-        if let Some(b) = v.get("mod_gaming").and_then(|x| x.as_bool()) {
-            s.mod_gaming = b;
-        }
-        if let Some(b) = v.get("mod_otp").and_then(|x| x.as_bool()) {
-            s.mod_otp = b;
-        }
-        if let Some(b) = v.get("mod_discord").and_then(|x| x.as_bool()) {
-            s.mod_discord = b;
-        }
-        if let Some(b) = v.get("mod_notifications").and_then(|x| x.as_bool()) {
-            s.mod_notifications = b;
-        }
-        if let Some(b) = v.get("smart_browser_peek").and_then(|x| x.as_bool()) {
-            s.smart_browser_peek = b;
-        }
-        if let Some(b) = v.get("otp_allow_any_app").and_then(|x| x.as_bool()) {
-            s.otp_allow_any_app = b;
-        }
-        if let Some(b) = v.get("imap_enabled").and_then(|x| x.as_bool()) {
-            s.imap_enabled = b;
-        }
-        if let Some(st) = v.get("imap_provider").and_then(|x| x.as_str()) {
-            s.imap_provider = st.to_string();
-        }
-        if let Some(st) = v.get("imap_host").and_then(|x| x.as_str()) {
-            s.imap_host = st.to_string();
-        }
-        if let Some(n) = v.get("imap_port").and_then(|x| x.as_i64()) {
-            if (1..=65535).contains(&n) {
-                s.imap_port = n as u16;
-            }
-        }
-        if let Some(st) = v.get("imap_email").and_then(|x| x.as_str()) {
-            s.imap_email = st.to_string();
-        }
-        if let Some(st) = v.get("discord_client_id").and_then(|x| x.as_str()) {
-            s.discord_client_id = st.to_string();
-        }
-        if let Some(st) = v.get("discord_channel_url").and_then(|x| x.as_str()) {
-            s.discord_channel_url = st.to_string();
-        }
-        if let Some(st) = v.get("discord_trigger_games").and_then(|x| x.as_str()) {
-            s.discord_trigger_games = st.to_string();
-        }
-        // Existing v0/v4 configs without the field are assumed already onboarded.
-        s.onboarding_completed = v
-            .get("onboarding_completed")
-            .and_then(|x| x.as_bool())
-            .unwrap_or(true);
-        if let Some(hk) = v.get("hotkeys") {
-            s.hotkeys = HotkeyConfig::from_json_value(hk);
-        }
-        Some(s)
-    }
-
     pub fn cycle_aura_intensity(&mut self) {
         self.aura_intensity = match self.aura_intensity {
-            0..=29 => 40,
-            30..=54 => 70,
-            55..=84 => 100,
-            _ => 20,
+            0..=12 => 25,
+            13..=37 => 50,
+            38..=62 => 75,
+            63..=87 => 100,
+            _ => 0,
         };
     }
 }
@@ -306,7 +179,14 @@ mod tests {
             aura_intensity: 70,
             tv_profile_id: "tv_couch".into(),
             mod_discord: true,
+            discord_target_channel_id: "123456789012345678".into(),
+            discord_target_channel_name: "General".into(),
+            discord_target_guild_name: "Squad".into(),
+            discord_close_after_call: false,
             otp_allow_any_app: true,
+            otp_windows_notifications: false,
+            smooth_auto_lite: false,
+            battery_alerts: false,
             imap_enabled: true,
             imap_provider: "icloud".into(),
             imap_host: "imap.mail.me.com".into(),

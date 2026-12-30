@@ -159,7 +159,7 @@ impl XInputBackend {
                 let (pct, chg, transport) = self.read_battery(slot);
                 out.push(ControllerSnapshot {
                     key: format!("xinput:{slot}"),
-                    name: format!("Mando XInput {}", slot + 1),
+                    name: super::raw_devices::friendly_xinput_name(slot),
                     transport,
                     battery_percent: pct,
                     battery_charging: chg,

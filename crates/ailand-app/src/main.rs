@@ -101,6 +101,9 @@ fn parse_gamebar_tab(args: &[String]) -> GameBarTab {
             if v.eq_ignore_ascii_case("games") || v.eq_ignore_ascii_case("juegos") {
                 return GameBarTab::Games;
             }
+            if v.eq_ignore_ascii_case("discord") {
+                return GameBarTab::Discord;
+            }
         }
     }
     GameBarTab::Utilities
@@ -113,6 +116,7 @@ fn main() {
     let start_theme = parse_theme(&args);
     let start_tab = parse_tab(&args);
     let demo_media = args.iter().any(|a| a == "--demo-media");
+    let demo_lyrics = args.iter().any(|a| a == "--demo-lyrics");
     let demo_productivity = args.iter().any(|a| a == "--demo-productivity");
     let open_settings = args.iter().any(|a| a == "--open-settings");
     let open_settings_integrations = args.iter().any(|a| a == "--open-settings-integrations");
@@ -176,6 +180,7 @@ fn main() {
         start_theme,
         start_tab,
         demo_media,
+        demo_lyrics,
         demo_productivity,
         open_settings,
         open_settings_integrations,

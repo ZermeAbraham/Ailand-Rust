@@ -1,9 +1,11 @@
 //! Modular 1:1 Screenshot Editor overlay layout & hit-testing (zero `dc.PushLayer`).
 
+mod bake;
 mod painter;
 
 use ailand_core::{RectF, ShotEditorModel, ShotTool, SHOT_COLORS, SHOT_STROKES};
 
+pub use bake::bake_text_and_steps_into_pbgra;
 pub use painter::{paint_pin_frame, paint_screenshot_frame};
 
 #[derive(Debug, Clone)]
@@ -47,6 +49,7 @@ pub struct ScreenshotViewState<'a> {
     pub ocr_mode: bool,
     pub monitor_idx: usize,
     pub monitor_count: usize,
+    pub is_active_monitor: bool,
     pub magnifier: Option<&'a MagnifierPatch>,
 }
 

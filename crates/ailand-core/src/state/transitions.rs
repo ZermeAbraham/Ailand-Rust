@@ -102,6 +102,7 @@ impl IslandModel {
         self.pill_spring.is_settled()
             && self.hover_spring.is_settled(0.004, 0.02)
             && self.hover_pop_spring.is_settled(0.004, 0.02)
+            && self.lyric_fade >= 0.999
             && !matches!(self.state, IslandState::Toast | IslandState::AppLaunch)
             && self.drop_burst_progress <= 0.0
             && (self.state != IslandState::GameBar
@@ -324,7 +325,10 @@ impl IslandModel {
     }
 
     pub fn step(&mut self, dt_sec: f32) -> bool {
-        let clamped_dt = dt_sec.clamp(0.0, 0.033);
+        if !dt_sec.is_finite() || dt_sec <= 0.0 {
+            return false;
+        }
+        let clamped_dt = dt_sec.min(0.033);
         let pill_active = self.pill_spring.step(clamped_dt, self.active_spring);
 
         self.hover_spring.step(clamped_dt, SPRING_HOVER);
@@ -359,13 +363,16 @@ impl IslandModel {
                 launch.elapsed_sec += clamped_dt;
                 if launch.elapsed_sec >= launch.total_sec {
                     let back = self.return_state;
-                    let end_rect = launch.end_rect;
                     self.app_launch = None;
                     self.transition_to(back);
-                    self.pill_spring.snap(PillGeometry {
-                        rect: end_rect,
-                        radius: end_rect.h * 0.5,
-                    });
+                    self.pill_spring.snap(compute_target_pill_with_compact_w(
+                        back,
+                        self.media.has_media,
+                        self.compact_media_w_dip,
+                        self.stage_w_dip,
+                        TOP_PAD_NORMAL,
+                        0.0,
+                    ));
                     return true;
                 }
                 toast_active = true;
@@ -387,6 +394,13 @@ impl IslandModel {
             }
         }
 
-        pill_active || hover_active || pop_active || gamebar_active || toast_active || burst_active
+        let lyric_fade_active = if self.lyric_fade < 1.0 {
+            self.lyric_fade = (self.lyric_fade + clamped_dt / 0.16).min(1.0);
+            self.lyric_fade < 0.999
+        } else {
+            false
+        };
+
+        pill_active || hover_active || pop_active || gamebar_active || toast_active || burst_active || lyric_fade_active
     }
 }

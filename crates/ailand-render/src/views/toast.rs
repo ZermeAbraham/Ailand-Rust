@@ -9,7 +9,8 @@ use windows::Win32::Graphics::DirectWrite::{
 };
 use windows_numerics::Vector2;
 
-use super::{draw_text, paint_soft_spot, rounded_rect, set_color};
+use crate::d2d::BrushCache;
+use super::{draw_text, rounded_rect, set_color};
 
 /// Rect of the right-side interactive action pill (e.g. `[Pegar]` on OTP banners).
 pub fn toast_action_btn_rect(pill: RectF) -> RectF {
@@ -175,6 +176,7 @@ fn draw_kind_glyph(
 pub(super) fn paint_toast(
     dc: &ID2D1DeviceContext,
     brush: &ID2D1SolidColorBrush,
+    brushes: &mut BrushCache,
     scratch: &mut Vec<u16>,
     formats: &crate::d2d::TextFormats,
     pill: RectF,
@@ -189,7 +191,7 @@ pub(super) fn paint_toast(
         return Ok(());
     };
     let cat_col = toast_accent(toast.kind, toast.accent, accent_col);
-    let _ = paint_soft_spot(
+    let _ = brushes.fill_soft_spot(
         dc,
         pill,
         pill_radius,

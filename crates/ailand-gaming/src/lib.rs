@@ -4,6 +4,8 @@
 
 pub mod app_icon;
 pub mod app_launch_hook;
+pub mod bluetooth_battery;
+mod com_guard;
 pub mod discord;
 pub mod display;
 pub mod game_library;
@@ -13,17 +15,23 @@ pub mod otp;
 
 pub use app_icon::extract_exe_icon_pbgra;
 pub use app_launch_hook::AppLaunchHook;
+pub use bluetooth_battery::BluetoothBatteryService;
 pub use discord::{
-    is_discord_ipc_available, matches_discord_trigger_game, open_discord_channel_url,
-    parse_discord_channel_url, DiscordIpcClient,
+    close_discord_cleanly, find_discord_pids, find_discord_update_exe, focus_discord_window,
+    is_discord_invite_url, is_discord_ipc_available, is_process_name_running,
+    launch_discord_minimized, matches_discord_trigger_game, minimize_discord_windows,
+    open_discord_channel_url, parse_discord_channel_target, parse_discord_channel_url,
+    DiscordCmd, DiscordConfig, DiscordEvent, DiscordIpcClient, DiscordService, DiscordTokens,
+    DEFAULT_DISCORD_TRIGGER_GAMES,
 };
 pub use display::{
-    apply_profile, capture_current_profile, list_audio_devices, list_displays, load_profiles,
-    save_profiles, set_default_audio_device, set_monitor_hdr, toggle_monitor_hdr,
+    apply_profile, capture_current_profile, is_oled_display_detected, is_oled_name,
+    list_audio_devices, list_displays, load_profiles, save_profiles, set_default_audio_device,
+    set_monitor_hdr, toggle_monitor_hdr,
 };
 pub use game_library::{
     decode_game_cover_wic, find_playnite_exe, launch_game, launch_or_focus_playnite,
-    scan_installed_games,
+    scan_installed_games, scan_installed_games_cached,
 };
 pub use game_tracker::{ForegroundKind, GameTracker};
 pub use gamepad::{

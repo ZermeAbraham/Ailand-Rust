@@ -1,17 +1,20 @@
 //! Compact pill views: sleek idle clock + weather, and Nusa single-line lyrics.
 
-use ailand_core::{wmo_to_icon, ColorRgba, IslandModel, RectF, ThemeSpec};
+use std::fmt::Write;
+
+use ailand_core::{wmo_to_icon, ColorRgba, IslandModel, RectF, ThemeId, ThemeSpec};
 use windows::core::Result;
-use windows::Win32::Graphics::Direct2D::{
-    ID2D1Bitmap1, ID2D1DeviceContext, ID2D1SolidColorBrush, D2D1_ELLIPSE,
-};
+use windows::Win32::Graphics::Direct2D::{ID2D1DeviceContext, ID2D1SolidColorBrush, D2D1_ELLIPSE};
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
 };
 use windows_numerics::Vector2;
 
-use super::weather::paint_weather_icon;
-use super::{draw_text, paint_rounded_bitmap, rounded_rect, set_color};
+use crate::d2d::CachedBitmap;
+use crate::draw::{paint_rounded_bitmap, paint_rounded_bitmap_cached};
+
+use super::weather_icon::paint_weather_icon;
+use super::{draw_text, rounded_rect, set_color};
 
 /// Sleek idle compact pill: glowing accent gem + centered HH:MM clock + optional weather icon/temp.
 #[allow(clippy::too_many_arguments)]
@@ -19,6 +22,7 @@ pub(super) fn paint_compact_idle(
     dc: &ID2D1DeviceContext,
     brush: &ID2D1SolidColorBrush,
     scratch: &mut Vec<u16>,
+    text_buf: &mut String,
     formats: &crate::d2d::TextFormats,
     pill: RectF,
     model: &IslandModel,
@@ -31,6 +35,14 @@ pub(super) fn paint_compact_idle(
     let cy = pill.center_y();
     let gx = pill.x + 16.0;
     let r_dot = 2.9 + hover * 0.5;
+    let (dot_col, halo_col) = if model.effective_theme_id() == ThemeId::OledPure {
+        (accent_col.with_alpha(alpha), accent_col.with_alpha((0.26 + hover * 0.22) * alpha))
+    } else {
+        (
+            ColorRgba::new(0.92, 0.94, 0.98, 0.86 * alpha),
+            ColorRgba::new(1.0, 1.0, 1.0, (0.16 + hover * 0.14) * alpha),
+        )
+    };
     unsafe {
         dc.FillEllipse(
             &D2D1_ELLIPSE {
@@ -38,7 +50,7 @@ pub(super) fn paint_compact_idle(
                 radiusX: r_dot + 3.2,
                 radiusY: r_dot + 3.2,
             },
-            set_color(brush, accent_col.with_alpha((0.26 + hover * 0.22) * alpha)),
+            set_color(brush, halo_col),
         );
         dc.FillEllipse(
             &D2D1_ELLIPSE {
@@ -46,7 +58,7 @@ pub(super) fn paint_compact_idle(
                 radiusX: r_dot,
                 radiusY: r_dot,
             },
-            set_color(brush, accent_col.with_alpha(alpha)),
+            set_color(brush, dot_col),
         );
     }
 
@@ -73,13 +85,15 @@ pub(super) fn paint_compact_idle(
             wmo_to_icon(w.code, w.is_day),
             alpha,
         );
+        text_buf.clear();
+        let _ = write!(text_buf, "{}°", model.weather_unit.convert(w.temp_c));
         draw_text(
             dc,
             scratch,
             brush,
             theme.text_primary.with_alpha(0.92 * alpha),
             translucent,
-            &model.weather_unit.format_short(w.temp_c),
+            text_buf,
             &formats.label,
             RectF::new(pill.right() - 32.0, pill.y, 24.0, pill.h),
             DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -113,24 +127,16 @@ pub(super) fn paint_compact_media_nusa(
     accent_col: ColorRgba,
     translucent: bool,
     alpha: f32,
-    artwork: Option<&ID2D1Bitmap1>,
+    artwork: Option<&CachedBitmap>,
 ) -> Result<()> {
-    // Ultra-subtle bass breathing accent line along bottom edge
-    if model.settings.audio_reactive_waves && model.media.is_playing && model.aura_bass > 0.04 {
-        let wave_w = (pill.w - 40.0) * (0.35 + 0.55 * model.aura_bass);
-        let wave_r = RectF::new(pill.center_x() - wave_w * 0.5, pill.bottom() - 2.6, wave_w, 1.8);
-        unsafe {
-            dc.FillRoundedRectangle(
-                &rounded_rect(wave_r, 0.9),
-                set_color(brush, accent_col.with_alpha(0.45 * model.aura_bass * alpha)),
-            );
-        }
-    }
-
     let art_s = 26.0;
     let art_rect = RectF::new(pill.x + 8.0, pill.center_y() - art_s * 0.5, art_s, art_s);
-    if let Some(bmp) = artwork {
-        let _ = paint_rounded_bitmap(dc, bmp, art_rect, 13.0, alpha);
+    if let Some(cb) = artwork {
+        if let Some(ref bb) = cb.brush {
+            paint_rounded_bitmap_cached(dc, &cb.bmp, bb, art_rect, 13.0, alpha);
+        } else {
+            let _ = paint_rounded_bitmap(dc, &cb.bmp, art_rect, 13.0, alpha);
+        }
     } else {
         unsafe {
             dc.FillRoundedRectangle(
@@ -152,17 +158,21 @@ pub(super) fn paint_compact_media_nusa(
     }
 
     let line = model.active_compact_lyric_line().unwrap_or_default();
+    let f = model.lyric_fade.clamp(0.0, 1.0);
+    let ease_out = 1.0 - (1.0 - f).powi(3);
+    let text_alpha = (0.25 + 0.75 * ease_out) * 0.98 * alpha;
+    let y_settle = (1.0 - ease_out) * 2.5;
     let tx = art_rect.right() + 10.0;
     let tw = (pill.right() - 16.0 - tx).max(40.0);
     draw_text(
         dc,
         scratch,
         brush,
-        ColorRgba::new(1.0, 1.0, 1.0, 0.98 * alpha),
+        ColorRgba::new(1.0, 1.0, 1.0, text_alpha),
         translucent,
         &line,
         &formats.lyric,
-        RectF::new(tx, pill.y + 1.0, tw, pill.h - 2.0),
+        RectF::new(tx, pill.y + 1.0 + y_settle, tw, pill.h - 2.0),
         DWRITE_TEXT_ALIGNMENT_LEADING,
     )
 }

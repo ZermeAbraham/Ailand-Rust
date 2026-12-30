@@ -12,8 +12,9 @@ use windows_numerics::Vector2;
 use crate::d2d::TextFormats;
 
 use super::{
-    col, draw_sep, draw_toggle, hotkey_reset_rect, hotkey_row_rects, row_pill_rect, row_rect,
-    row_toggle_rect, rr, text, SettingsViewState, HOTKEY_VISIBLE_ROWS,
+    col, draw_sep, draw_toggle, general_row_rect, general_toggle_rect, hotkey_reset_rect,
+    hotkey_row_rects, row_pill_rect, row_rect, row_toggle_rect, rr, text, SettingsViewState,
+    HOTKEY_VISIBLE_ROWS,
 };
 
 #[allow(clippy::too_many_arguments)]
@@ -33,16 +34,17 @@ pub(super) fn paint_active_section(
             let rows = [
                 ("Abrir al pasar el cursor", "Expande la píldora tras una breve pausa", st.settings.hover_to_open),
                 ("Cerrar al salir el cursor", "Contrae automáticamente el Hub", st.settings.auto_close_on_leave),
-                ("Repliegue inteligente en navegadores", "Pasa a barra 76×5 px sobre pestañas o fullscreen no-juego", st.settings.smart_browser_peek),
+                ("Repliegue inteligente en navegadores", "Pasa a barra 96×7 px sobre pestañas o fullscreen no-juego", st.settings.smart_browser_peek),
                 ("Cuidado OLED (pixel-shift)", "Micro-desplazamiento cada 3 min en tema OLED", st.settings.oled_care),
                 ("Ocultar isla durante juegos", "0% CPU solo en juegos reales y emuladores", st.settings.game_mode_hide_island),
+                ("Animación al abrir apps", "Giro de ícono nativo en la isla al lanzar ventanas nuevas", st.settings.app_launch_animations),
                 ("Háptica en mando", "Pulsos calibrados XInput + Sony DualSense/DS4", st.settings.gamepad_haptics),
             ];
             for (i, (title, sub, val)) in rows.iter().enumerate() {
-                let r = row_rect(i);
-                text(dc, scratch, brush, prim, title, &f.label, RectF::new(r.x, r.y + 4.0, r.w - 60.0, 20.0), DWRITE_TEXT_ALIGNMENT_LEADING);
-                text(dc, scratch, brush, muted, sub, &f.sub, RectF::new(r.x, r.y + 23.0, r.w - 60.0, 18.0), DWRITE_TEXT_ALIGNMENT_LEADING);
-                draw_toggle(dc, brush, row_toggle_rect(i), *val, accent);
+                let r = general_row_rect(i);
+                text(dc, scratch, brush, prim, title, &f.label, RectF::new(r.x, r.y + 3.0, r.w - 60.0, 19.0), DWRITE_TEXT_ALIGNMENT_LEADING);
+                text(dc, scratch, brush, muted, sub, &f.sub, RectF::new(r.x, r.y + 21.0, r.w - 60.0, 17.0), DWRITE_TEXT_ALIGNMENT_LEADING);
+                draw_toggle(dc, brush, general_toggle_rect(i), *val, accent);
                 draw_sep(dc, brush, r.x, r.bottom(), r.w);
             }
         }
@@ -76,7 +78,7 @@ pub(super) fn paint_active_section(
                 draw_sep(dc, brush, r.x, r.bottom(), r.w);
             }
             for (idx, title, sub, val) in [
-                (4, "Intensidad del aura musical", "Pulsa para alternar (20% / 40% / 70% / 100%)", format!("{}%", st.settings.aura_intensity)),
+                (4, "Intensidad del aura musical", "Pulsa para alternar (0% / 25% / 50% / 75% / 100%)", format!("{}%", st.settings.aura_intensity)),
                 (5, "Límite imágenes en portapapeles", "Pulsa para alternar (5 / 10 / 20 / 40)", st.settings.clipboard_max_images.to_string()),
             ] {
                 let r = row_rect(idx);
@@ -89,24 +91,30 @@ pub(super) fn paint_active_section(
             }
         }
         SettingsSection::Displays => {
-            let btn_hdr = RectF::new(24.0, 108.0, 148.0, 30.0);
-            let btn_cap = RectF::new(182.0, 108.0, 184.0, 30.0);
+            let btn_hdr = RectF::new(24.0, 104.0, 148.0, 28.0);
+            let btn_cap = RectF::new(182.0, 104.0, 184.0, 28.0);
+            let btn_mon = RectF::new(24.0, 138.0, 210.0, 26.0);
+            let btn_rec = RectF::new(244.0, 138.0, 122.0, 26.0);
             unsafe {
                 dc.FillRoundedRectangle(&rr(btn_hdr, 10.0), col(brush, accent.with_alpha(0.28)));
                 dc.FillRoundedRectangle(&rr(btn_cap, 10.0), col(brush, ColorRgba::new(1.0, 1.0, 1.0, 0.10)));
+                dc.FillRoundedRectangle(&rr(btn_mon, 9.0), col(brush, ColorRgba::new(1.0, 1.0, 1.0, 0.09)));
+                dc.FillRoundedRectangle(&rr(btn_rec, 9.0), col(brush, ColorRgba::new(1.0, 1.0, 1.0, 0.09)));
             }
             text(dc, scratch, brush, prim, "Alternar HDR", &f.chip, btn_hdr, DWRITE_TEXT_ALIGNMENT_CENTER);
             text(dc, scratch, brush, prim, "Capturar perfil actual", &f.chip, btn_cap, DWRITE_TEXT_ALIGNMENT_CENTER);
+            text(dc, scratch, brush, prim, st.island_monitor_label, &f.tiny, btn_mon, DWRITE_TEXT_ALIGNMENT_CENTER);
+            text(dc, scratch, brush, prim, "Centrar isla", &f.tiny, btn_rec, DWRITE_TEXT_ALIGNMENT_CENTER);
             if st.profiles.is_empty() {
-                text(dc, scratch, brush, muted, "Sin perfiles guardados. Captura tu configuración actual de pantallas y audio.", &f.sub, RectF::new(24.0, 166.0, SETTINGS_WIN_W - 48.0, 30.0), DWRITE_TEXT_ALIGNMENT_LEADING);
+                text(dc, scratch, brush, muted, "Sin perfiles guardados. Captura tu configuración actual de pantallas y audio.", &f.sub, RectF::new(24.0, 182.0, SETTINGS_WIN_W - 48.0, 30.0), DWRITE_TEXT_ALIGNMENT_LEADING);
             } else {
                 for (i, prof) in st.profiles.iter().take(4).enumerate() {
-                    let pr = RectF::new(24.0, 158.0 + i as f32 * 56.0, SETTINGS_WIN_W - 48.0, 48.0);
+                    let pr = RectF::new(24.0, 176.0 + i as f32 * 50.0, SETTINGS_WIN_W - 48.0, 44.0);
                     let is_tv = st.settings.tv_profile_id == prof.id;
                     let is_desk = st.settings.desktop_profile_id == prof.id;
                     let sub = format!("{} monitor(es) · {}", prof.monitors.len(), if prof.audio_name.is_empty() { "Audio actual" } else { &prof.audio_name });
-                    text(dc, scratch, brush, prim, &prof.name, &f.label, RectF::new(pr.x, pr.y + 4.0, 260.0, 20.0), DWRITE_TEXT_ALIGNMENT_LEADING);
-                    text(dc, scratch, brush, muted, &sub, &f.sub, RectF::new(pr.x, pr.y + 23.0, 260.0, 18.0), DWRITE_TEXT_ALIGNMENT_LEADING);
+                    text(dc, scratch, brush, prim, &prof.name, &f.label, RectF::new(pr.x, pr.y + 3.0, 260.0, 19.0), DWRITE_TEXT_ALIGNMENT_LEADING);
+                    text(dc, scratch, brush, muted, &sub, &f.sub, RectF::new(pr.x, pr.y + 21.0, 260.0, 17.0), DWRITE_TEXT_ALIGNMENT_LEADING);
                     let del_r = RectF::new(pr.right() - 26.0, pr.center_y() - 12.0, 24.0, 24.0);
                     let desk_r = RectF::new(del_r.x - 74.0, pr.center_y() - 12.0, 68.0, 24.0);
                     let tv_r = RectF::new(desk_r.x - 48.0, pr.center_y() - 12.0, 42.0, 24.0);
@@ -131,7 +139,7 @@ pub(super) fn paint_active_section(
                     format!("{} ({}×{}{})", m.name, m.width, m.height, if m.hdr_supported { if m.hdr_enabled { " · HDR ON" } else { " · HDR OFF" } } else { "" })
                 }).collect::<Vec<_>>().join("  •  ")
             };
-            text(dc, scratch, brush, sec, &mon_summary, &f.tiny, RectF::new(24.0, 392.0, SETTINGS_WIN_W - 48.0, 22.0), DWRITE_TEXT_ALIGNMENT_LEADING);
+            text(dc, scratch, brush, sec, &mon_summary, &f.tiny, RectF::new(24.0, 388.0, SETTINGS_WIN_W - 48.0, 22.0), DWRITE_TEXT_ALIGNMENT_LEADING);
         }
         SettingsSection::Modules => {
             for (i, (t, s, v)) in [
@@ -200,25 +208,21 @@ pub(super) fn paint_active_section(
             text(dc, scratch, brush, prim, "Restaurar predeterminados", &f.tiny, rst, DWRITE_TEXT_ALIGNMENT_CENTER);
         }
         SettingsSection::System => {
-            let r0 = row_rect(0);
+            let r0 = general_row_rect(0);
             text(dc, scratch, brush, prim, "Iniciar con Windows", &f.label, RectF::new(r0.x, r0.y + 4.0, r0.w - 60.0, 20.0), DWRITE_TEXT_ALIGNMENT_LEADING);
             text(dc, scratch, brush, muted, "Arranca Ailand automáticamente al iniciar sesión en Windows", &f.sub, RectF::new(r0.x, r0.y + 23.0, r0.w - 60.0, 18.0), DWRITE_TEXT_ALIGNMENT_LEADING);
-            draw_toggle(dc, brush, row_toggle_rect(0), st.start_with_windows, accent);
+            draw_toggle(dc, brush, general_toggle_rect(0), st.start_with_windows, accent);
             draw_sep(dc, brush, r0.x, r0.bottom(), r0.w);
 
             let items = [
                 ("Versión", format!("v{}", env!("CARGO_PKG_VERSION"))),
                 ("Memoria (Privada / WS)", format!("{:.2} / {:.2} MB", st.private_mb, st.ws_mb)),
-                ("Motor gráfico", String::from("D3D11 WARP + DWM HostBackdrop")),
+                ("Motor gráfico", format!("D3D11 {} + DWM HostBackdrop", st.backend_name)),
                 ("Mando detectado", st.gamepad_summary.to_string()),
-                ("Atajo Quick Ask / Captura", format!(
-                    "{}  ·  {}",
-                    st.settings.hotkeys.get(HotkeyAction::QuickAsk).format_label(),
-                    st.settings.hotkeys.get(HotkeyAction::Screenshot).format_label(),
-                )),
+                ("Modo ligero Smooth", if st.smooth_lite_active { "Activo (Clima/Portap. en pausa · Estante ON)".into() } else { "Inactivo (Modo completo)".into() }),
             ];
             for (idx, (k, v)) in items.iter().enumerate() {
-                let r = row_rect(idx + 1);
+                let r = general_row_rect(idx + 1);
                 text(dc, scratch, brush, prim, k, &f.label, RectF::new(r.x, r.y, 240.0, r.h), DWRITE_TEXT_ALIGNMENT_LEADING);
                 text(dc, scratch, brush, sec, v, &f.chip, RectF::new(r.x + 240.0, r.y, r.w - 240.0, r.h), DWRITE_TEXT_ALIGNMENT_TRAILING);
                 draw_sep(dc, brush, r.x, r.bottom(), r.w);

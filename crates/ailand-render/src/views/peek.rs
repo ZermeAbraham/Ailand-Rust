@@ -3,19 +3,16 @@
 //! ZERO `dc.PushLayer` calls.
 
 use ailand_core::{ColorRgba, IslandModel, RectF};
-use windows::Win32::Graphics::Direct2D::Common::D2D1_GRADIENT_STOP;
-use windows::Win32::Graphics::Direct2D::{
-    ID2D1DeviceContext, ID2D1RenderTarget, ID2D1SolidColorBrush, D2D1_EXTEND_MODE_CLAMP,
-    D2D1_GAMMA_2_2, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
-};
-use windows_numerics::Vector2;
+use windows::Win32::Graphics::Direct2D::{ID2D1DeviceContext, ID2D1SolidColorBrush};
 
-use super::{paint_soft_spot, rounded_rect, set_color, to_d2d_color};
+use crate::d2d::BrushCache;
+use super::{rounded_rect, set_color};
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn paint_peek(
     dc: &ID2D1DeviceContext,
     brush: &ID2D1SolidColorBrush,
+    brushes: &mut BrushCache,
     pill: RectF,
     r: f32,
     model: &IslandModel,
@@ -62,7 +59,7 @@ pub(super) fn paint_peek(
         } else {
             0.22 + hover * 0.12
         }) * alpha;
-        let _ = paint_soft_spot(
+        let _ = brushes.fill_soft_spot(
             dc,
             pill,
             r,
@@ -73,7 +70,7 @@ pub(super) fn paint_peek(
             accent_col,
             wash_a,
         );
-        let _ = paint_soft_spot(
+        let _ = brushes.fill_soft_spot(
             dc,
             pill,
             r,
@@ -98,29 +95,11 @@ pub(super) fn paint_peek(
         ColorRgba::new(1.0, 1.0, 1.0, (0.28 + hover * 0.24) * alpha)
     };
     let bot_rim = ColorRgba::new(1.0, 1.0, 1.0, (0.08 + hover * 0.08) * alpha);
-    let stops = [
-        D2D1_GRADIENT_STOP { position: 0.0, color: to_d2d_color(top_rim) },
-        D2D1_GRADIENT_STOP { position: 1.0, color: to_d2d_color(bot_rim) },
-    ];
-    if let Ok(col) = unsafe {
-        ID2D1RenderTarget::CreateGradientStopCollection(
-            dc,
-            &stops,
-            D2D1_GAMMA_2_2,
-            D2D1_EXTEND_MODE_CLAMP,
-        )
-    } {
-        let lg = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-            startPoint: Vector2 { X: pill.center_x(), Y: pill.y },
-            endPoint: Vector2 { X: pill.center_x(), Y: pill.bottom() },
-        };
-        if let Ok(grad) = unsafe { dc.CreateLinearGradientBrush(&lg, None, &col) } {
-            let rim = RectF::new(pill.x + 0.4, pill.y + 0.4, pill.w - 0.8, pill.h - 0.8);
-            unsafe {
-                dc.DrawRoundedRectangle(&rounded_rect(rim, (r - 0.4).max(0.5)), &grad, 0.9, None);
-            }
-        }
-    }
+    let mid_rim = top_rim.with_alpha((top_rim.a + bot_rim.a) * 0.5);
+    let rim = RectF::new(pill.x + 0.4, pill.y + 0.4, pill.w - 0.8, pill.h - 0.8);
+    let _ = brushes.fill_linear_vertical(
+        dc, true, rim, (r - 0.4).max(0.5), top_rim, mid_rim, bot_rim, true,
+    );
 
     // 5. Center detail: luminous jewel (idle) OR 3 animated micro-equalizer bars (playing)
     if playing {

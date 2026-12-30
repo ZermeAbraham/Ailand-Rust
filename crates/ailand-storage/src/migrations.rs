@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::sqlite::{WinSqlite, SQLITE_ROW};
+use crate::sqlite::{IntegrityCheck, WinSqlite, SQLITE_DONE, SQLITE_ROW};
 
 pub const CURRENT_SCHEMA_VERSION: i64 = 1;
 const MAX_BACKUPS: usize = 3;
@@ -54,9 +54,17 @@ fn backup_db_file(db_path: &Path, cur_ver: i64) {
     }
 }
 
-fn recover_corrupt_db(db_path: &Path) {
+fn recover_corrupt_db(db_path: &Path) -> bool {
     let ts = unix_now_sec();
-    for suffix in ["", "-wal", "-shm"] {
+    let main_src = sidecar_path(db_path, "");
+    if main_src.exists() {
+        let main_dst = sidecar_path(db_path, &format!(".corrupt.{ts}"));
+        if std::fs::rename(&main_src, &main_dst).is_err() {
+            // Live file is locked/unmovable — abort so we never mix old WAL with a restored DB.
+            return false;
+        }
+    }
+    for suffix in ["-wal", "-shm"] {
         let src = sidecar_path(db_path, suffix);
         if src.exists() {
             let dst = sidecar_path(db_path, &format!(".corrupt.{ts}{suffix}"));
@@ -68,11 +76,11 @@ fn recover_corrupt_db(db_path: &Path) {
         db_path.parent(),
         db_path.file_name().and_then(|n| n.to_str()),
     ) else {
-        return;
+        return false;
     };
     let prefix = format!("{file_name}.bak.");
     let Ok(entries) = std::fs::read_dir(parent) else {
-        return;
+        return false;
     };
     let mut candidates: Vec<(std::time::SystemTime, PathBuf)> = entries
         .filter_map(|e| e.ok())
@@ -89,15 +97,16 @@ fn recover_corrupt_db(db_path: &Path) {
     candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
 
     for (_, cand) in candidates {
-        if let Some(check) = WinSqlite::open(&cand) {
+        // Validate backups as immutable read-only so SQLite never mutates backups or creates WAL/SHM sidecars.
+        if let Some(check) = WinSqlite::open_immutable_readonly(&cand) {
             let ok = check.quick_check_ok();
             drop(check);
-            if ok {
-                let _ = std::fs::copy(&cand, db_path);
-                return;
+            if ok && std::fs::copy(&cand, db_path).is_ok() {
+                return true;
             }
         }
     }
+    false
 }
 
 fn table_column_names(conn: &WinSqlite, table: &str) -> Vec<String> {
@@ -196,14 +205,19 @@ fn run_migration_v1(conn: &WinSqlite) -> bool {
             return false;
         }
 
-        if let Some(stmt) = conn.prepare(
+        let Some(stmt) = conn.prepare(
             "INSERT OR REPLACE INTO schema_migrations (version, applied_at, note) VALUES (?1, ?2, ?3);",
-        ) {
-            stmt.bind_int64(1, CURRENT_SCHEMA_VERSION);
-            stmt.bind_int64(2, unix_now_sec());
-            stmt.bind_text(3, "hito1c_productivity_core");
-            stmt.step();
+        ) else {
+            return false;
+        };
+        if !stmt.bind_int64(1, CURRENT_SCHEMA_VERSION)
+            || !stmt.bind_int64(2, unix_now_sec())
+            || !stmt.bind_text(3, "hito1c_productivity_core")
+            || stmt.step() != SQLITE_DONE
+        {
+            return false;
         }
+        drop(stmt);
         conn.exec_sql(&format!("PRAGMA user_version = {CURRENT_SCHEMA_VERSION};"))
     })();
 
@@ -217,17 +231,30 @@ fn run_migration_v1(conn: &WinSqlite) -> bool {
 
 /// Opens `db_path`, validates integrity, backs up pre-migration databases, and upgrades to v1.
 pub fn open_and_migrate(db_path: &Path) -> Option<WinSqlite> {
-    let existed = db_path.exists()
+    let mut existed = db_path.exists()
         && db_path
             .metadata()
             .map(|m| m.len() > 0)
             .unwrap_or(false);
 
     let mut conn = WinSqlite::open(db_path)?;
-    if !conn.quick_check_ok() {
-        drop(conn);
-        recover_corrupt_db(db_path);
-        conn = WinSqlite::open(db_path)?;
+    match conn.check_integrity() {
+        IntegrityCheck::Ok => {}
+        IntegrityCheck::Busy => {
+            // Never treat transient lock contention as corruption!
+            return None;
+        }
+        IntegrityCheck::Corrupt => {
+            drop(conn);
+            let restored = recover_corrupt_db(db_path);
+            if !restored {
+                existed = false;
+            }
+            conn = WinSqlite::open(db_path)?;
+            if !matches!(conn.check_integrity(), IntegrityCheck::Ok) {
+                return None;
+            }
+        }
     }
 
     let cur_ver = conn.query_i64("PRAGMA user_version;").unwrap_or(0);
@@ -238,9 +265,11 @@ pub fn open_and_migrate(db_path: &Path) -> Option<WinSqlite> {
 
     if cur_ver < CURRENT_SCHEMA_VERSION {
         if existed {
-            // Checkpoint and close briefly for a clean consistent file backup.
+            // Checkpoint and close connection before copying for a consistent backup.
             let _ = conn.exec_sql("PRAGMA wal_checkpoint(TRUNCATE);");
+            drop(conn);
             backup_db_file(db_path, cur_ver);
+            conn = WinSqlite::open(db_path)?;
         }
         if !run_migration_v1(&conn) {
             return None;

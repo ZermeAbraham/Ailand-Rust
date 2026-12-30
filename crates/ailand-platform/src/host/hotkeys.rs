@@ -1,14 +1,18 @@
 //! Customizable global hotkeys (`RegisterHotKey`) with conflict diagnostics and tray commands.
 
 use ailand_core::{validate_hotkey_binding, GameBarTab, HotkeyAction, HotkeyValidation, IslandState, ThemeId};
+use windows::Win32::Foundation::{LPARAM, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS,
 };
-use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
+use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
+
+const MOD_NOREPEAT: u32 = 0x4000;
 
 use crate::tray::{
-    CMD_OPEN_GAMEBAR, CMD_OPEN_SETTINGS, CMD_QUIT, CMD_THEME_AURA, CMD_THEME_GLASS,
-    CMD_THEME_OLED, CMD_TOGGLE_EXPAND, CMD_TOGGLE_HDR, CMD_TOGGLE_PEEK,
+    CMD_OPEN_GAMEBAR, CMD_OPEN_ONBOARDING, CMD_OPEN_SETTINGS, CMD_QUIT, CMD_RECENTER,
+    CMD_THEME_AURA, CMD_THEME_GLASS, CMD_THEME_OLED, CMD_TOGGLE_EXPAND, CMD_TOGGLE_HDR,
+    CMD_TOGGLE_PEEK,
 };
 
 use super::AppState;
@@ -34,8 +38,22 @@ impl AppState {
                 ));
                 continue;
             }
+            if let Some(other) = self.model.settings.hotkeys.find_conflict(act, b) {
+                self.hotkey_statuses.push((
+                    act,
+                    false,
+                    format!("Duplicado con «{}»", other.label()),
+                ));
+                continue;
+            }
             let ok = unsafe {
-                RegisterHotKey(Some(self.hwnd), act.id(), HOT_KEY_MODIFIERS(b.modifiers), b.vk).is_ok()
+                RegisterHotKey(
+                    Some(self.hwnd),
+                    act.id(),
+                    HOT_KEY_MODIFIERS(b.modifiers | MOD_NOREPEAT),
+                    b.vk,
+                )
+                .is_ok()
             };
             if ok {
                 self.hotkey_statuses.push((act, true, String::from("Activo")));
@@ -63,6 +81,12 @@ impl AppState {
     }
 
     pub(super) fn on_hotkey(&mut self, id: i32) {
+        if id == super::quick_ask_ctl::HOTKEY_QUICK_ASK_ESC {
+            if self.model.state == IslandState::QuickAsk {
+                self.close_quick_ask();
+            }
+            return;
+        }
         let Some(act) = HotkeyAction::from_id(id) else {
             return;
         };
@@ -117,14 +141,19 @@ impl AppState {
             CMD_TOGGLE_PEEK => self.toggle_manual_peek(),
             CMD_OPEN_GAMEBAR => self.toggle_gamebar(GameBarTab::Utilities),
             CMD_OPEN_SETTINGS => self.open_settings_window(),
+            CMD_OPEN_ONBOARDING => {
+                self.model.onboarding_step = 0;
+                self.transition_to(IslandState::Onboarding);
+            }
             CMD_TOGGLE_HDR => self.spawn_hdr_toggle(),
+            CMD_RECENTER => self.recenter_island(),
             CMD_THEME_GLASS => {
                 self.model.theme = ThemeId::LiquidGlass;
                 self.model.settings.theme = ThemeId::LiquidGlass;
                 self.sync_oled_timer();
                 self.persist_settings();
                 self.refresh_telemetry();
-                let _ = self.render.render(&self.model, true);
+                self.render_now(true);
             }
             CMD_THEME_AURA => {
                 self.model.theme = ThemeId::AlbumAura;
@@ -132,7 +161,7 @@ impl AppState {
                 self.sync_oled_timer();
                 self.persist_settings();
                 self.refresh_telemetry();
-                let _ = self.render.render(&self.model, true);
+                self.render_now(true);
             }
             CMD_THEME_OLED => {
                 self.model.theme = ThemeId::OledPure;
@@ -140,10 +169,10 @@ impl AppState {
                 self.sync_oled_timer();
                 self.persist_settings();
                 self.refresh_telemetry();
-                let _ = self.render.render(&self.model, true);
+                self.render_now(true);
             }
             CMD_QUIT => unsafe {
-                let _ = DestroyWindow(self.hwnd);
+                let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
             },
             _ => {}
         }

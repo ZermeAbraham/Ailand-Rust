@@ -92,17 +92,17 @@ pub const fn theme_spec(id: ThemeId) -> ThemeSpec {
     match id {
         ThemeId::LiquidGlass => ThemeSpec {
             blur_sigma: 32.0,
-            blur_saturation: 1.60,
-            glass_tint: ColorRgba::from_hex(0x111115, 0.52),
+            blur_saturation: 1.20,
+            glass_tint: ColorRgba::from_hex(0x121316, 0.50),
             sheen_top: ColorRgba::from_hex(0xFFFFFF, 0.045),
             sheen_bottom: ColorRgba::from_hex(0x000000, 0.08),
             outer_rim: ColorRgba::from_hex(0x000000, 0.48),
             border_top: ColorRgba::from_hex(0xFFFFFF, 0.22),
             border_bottom: ColorRgba::from_hex(0xFFFFFF, 0.06),
             specular_top: ColorRgba::from_hex(0xFFFFFF, 0.14),
-            text_primary: ColorRgba::from_hex(0xF6F6F9, 0.99),
-            text_secondary: ColorRgba::from_hex(0xCFCFD8, 0.88),
-            accent: ColorRgba::from_hex(0xF45D8B, 1.0),
+            text_primary: ColorRgba::from_hex(0xF6F7FA, 0.99),
+            text_secondary: ColorRgba::from_hex(0xC8CDD6, 0.88),
+            accent: ColorRgba::from_hex(0xE4E8F0, 1.0),
             aura_glow: ColorRgba::from_hex(0x000000, 0.0),
             card_bg: ColorRgba::from_hex(0xFFFFFF, 0.055),
             chip_bg: ColorRgba::from_hex(0xFFFFFF, 0.07),
@@ -123,7 +123,7 @@ pub const fn theme_spec(id: ThemeId) -> ThemeSpec {
             text_primary: ColorRgba::from_hex(0xFCF5FF, 0.99),
             text_secondary: ColorRgba::from_hex(0xDFCAE8, 0.90),
             accent: ColorRgba::from_hex(0xFF5FA2, 1.0),
-            aura_glow: ColorRgba::from_hex(0xFF5FA2, 0.16),
+            aura_glow: ColorRgba::from_hex(0x000000, 0.0),
             card_bg: ColorRgba::from_hex(0xFFFFFF, 0.055),
             chip_bg: ColorRgba::from_hex(0xFFFFFF, 0.07),
             chip_hover_bg: ColorRgba::from_hex(0xFFFFFF, 0.13),
@@ -150,5 +150,20 @@ pub const fn theme_spec(id: ThemeId) -> ThemeSpec {
             chip_active_bg: ColorRgba::from_hex(0x4ADE80, 0.24),
             shadow_alpha: 0.0,
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_liquid_glass_theme_is_neutral_without_pink_cast() {
+        assert_eq!(ThemeId::default(), ThemeId::LiquidGlass);
+        let spec = theme_spec(ThemeId::LiquidGlass);
+        let max_diff = |c: ColorRgba| (c.r - c.g).abs().max((c.g - c.b).abs()).max((c.r - c.b).abs());
+        assert!(max_diff(spec.accent) < 0.08, "accent should be neutral, got {:?}", spec.accent);
+        assert!(max_diff(spec.glass_tint) < 0.04, "tint should be neutral, got {:?}", spec.glass_tint);
+        assert!(spec.blur_saturation <= 1.25);
     }
 }

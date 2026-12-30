@@ -7,13 +7,14 @@ use std::time::Duration;
 use windows::core::w;
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND};
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, RegisterClipboardFormatW,
-    SetClipboardData,
+    CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber, OpenClipboard,
+    RegisterClipboardFormatW, SetClipboardData,
 };
-use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VIRTUAL_KEY,
-    VK_CONTROL, VK_V,
+    GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
+    VIRTUAL_KEY, VK_CONTROL, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_RCONTROL,
+    VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_V,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, IsWindow, SetForegroundWindow,
@@ -65,8 +66,14 @@ pub fn read_clipboard_text_win32(hwnd: HWND) -> Option<String> {
             if ptr.is_null() {
                 return None;
             }
+            let max_units = GlobalSize(mem) / 2;
+            if max_units == 0 {
+                let _ = GlobalUnlock(mem);
+                return None;
+            }
+            let cap = max_units.min(65_536);
             let mut len = 0usize;
-            while len < 65_536 && *ptr.add(len) != 0 {
+            while len < cap && *ptr.add(len) != 0 {
                 len += 1;
             }
             let s = String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len));
@@ -168,15 +175,23 @@ fn make_key_input(vk: VIRTUAL_KEY, key_up: bool) -> INPUT {
 }
 
 /// Atomically pastes an OTP into `target_hwnd` via excluded clipboard + `SendInput` Ctrl+V,
-/// then restores the previous clipboard text (or clears it) after 220 ms so no OTP lingers.
+/// then restores the previous clipboard text (with Win+V exclusion flags) or clears it only if
+/// the clipboard sequence number is unchanged so user copies are never clobbered.
 pub fn paste_otp_into_window(owner_hwnd: HWND, target_hwnd: isize, code: &str) -> bool {
     if code.is_empty() {
         return false;
     }
-    let backup = read_clipboard_text_win32(owner_hwnd);
+    let mut backup = read_clipboard_text_win32(owner_hwnd);
+    // Never back up and restore the OTP itself without Win+V exclusion flags!
+    if backup.as_deref().is_some_and(|s| s.trim() == code.trim()) {
+        backup = None;
+    }
     if !copy_otp_excluded(owner_hwnd, code) {
         return false;
     }
+    let otp_seq = unsafe { GetClipboardSequenceNumber() };
+
+    let mut focus_ok = true;
     if target_hwnd != 0 && target_hwnd != owner_hwnd.0 as isize {
         let tgt = HWND(target_hwnd as *mut _);
         if unsafe { IsWindow(Some(tgt)).as_bool() } {
@@ -184,31 +199,53 @@ pub fn paste_otp_into_window(owner_hwnd: HWND, target_hwnd: isize, code: &str) -
                 let _ = SetForegroundWindow(tgt);
             }
             std::thread::sleep(Duration::from_millis(45));
+            focus_ok = unsafe { GetForegroundWindow() } == tgt;
+        } else {
+            focus_ok = false;
         }
     }
-    let inputs = [
-        make_key_input(VK_CONTROL, false),
-        make_key_input(VK_V, false),
-        make_key_input(VK_V, true),
-        make_key_input(VK_CONTROL, true),
-    ];
-    let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
+
+    let sent_ok = if focus_ok {
+        // Release any held hotkey modifiers (e.g. Shift/Alt/Win from Ctrl+Alt+O / Ctrl+Alt+Shift+V).
+        let mut inputs: Vec<INPUT> = Vec::with_capacity(16);
+        for mod_vk in [
+            VK_LSHIFT, VK_RSHIFT, VK_SHIFT, VK_LMENU, VK_RMENU, VK_MENU, VK_LWIN, VK_RWIN,
+            VK_LCONTROL, VK_RCONTROL, VK_CONTROL,
+        ] {
+            if unsafe { (GetAsyncKeyState(mod_vk.0 as i32) as u16) & 0x8000 != 0 } {
+                inputs.push(make_key_input(mod_vk, true));
+            }
+        }
+        inputs.push(make_key_input(VK_CONTROL, false));
+        inputs.push(make_key_input(VK_V, false));
+        inputs.push(make_key_input(VK_V, true));
+        inputs.push(make_key_input(VK_CONTROL, true));
+        let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
+        sent == inputs.len() as u32
+    } else {
+        false
+    };
 
     let owner_raw = owner_hwnd.0 as isize;
     let _ = std::thread::Builder::new()
         .name("ailand-otp-restore".into())
         .stack_size(128 * 1024)
         .spawn(move || {
-            std::thread::sleep(Duration::from_millis(220));
+            std::thread::sleep(Duration::from_millis(350));
+            // Abort restore if the user copied something new in the meantime.
+            if unsafe { GetClipboardSequenceNumber() } != otp_seq {
+                return;
+            }
             let hwnd = HWND(owner_raw as *mut _);
             match backup {
                 Some(prev) => {
-                    let _ = write_clipboard_text_plain(hwnd, &prev);
+                    // Restore with exclusion flags so previous text isn't duplicated into Win+V history.
+                    let _ = copy_otp_excluded(hwnd, &prev);
                 }
                 None => {
                     let _ = clear_clipboard_win32(hwnd);
                 }
             }
         });
-    sent == inputs.len() as u32
+    sent_ok
 }

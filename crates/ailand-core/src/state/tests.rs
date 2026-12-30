@@ -12,7 +12,7 @@ use crate::layout::{
 };
 use crate::media::MediaSnapshot;
 use crate::motion::{Spring1D, SPRING_COLLAPSE, SPRING_EXPAND, SPRING_LYRIC_GLIDE};
-use crate::theme::ThemeId;
+use crate::theme::{theme_spec, ThemeId};
 
 #[test]
 fn spring_converges_and_settles() {
@@ -178,7 +178,9 @@ fn gamebar_morph_fits_stage_and_releases_resources() {
 fn quick_ask_morph_fits_stage_and_releases_resources() {
     let mut model = IslandModel::new();
     model.quick_ask.query = "100 usd a mxn".into();
+    model.quick_ask.ai_loading = true;
     model.quick_ask.ai_text = "Respuesta temporal".into();
+    model.quick_ask.ai_error = "Error temporal".into();
     model.quick_ask.local_hits.push(QuickAskHit {
         name: "Notepad".into(),
         subtitle: "App".into(),
@@ -197,7 +199,9 @@ fn quick_ask_morph_fits_stage_and_releases_resources() {
 
     model.release_quick_ask_resources();
     assert!(model.quick_ask.query.is_empty());
+    assert!(!model.quick_ask.ai_loading);
     assert!(model.quick_ask.ai_text.is_empty());
+    assert!(model.quick_ask.ai_error.is_empty());
     assert!(model.quick_ask.local_hits.is_empty());
     assert_eq!(model.quick_ask.query.capacity(), 0);
     assert_eq!(model.quick_ask.local_hits.capacity(), 0);
@@ -215,12 +219,43 @@ fn oled_theme_supports_album_aura_without_backdrop_blur() {
 }
 
 #[test]
-fn compact_media_width_clamps_and_buckets() {
+fn compact_media_width_clamps_and_stays_continuous() {
     assert_eq!(compute_compact_media_width(0.0), COMPACT_MEDIA_MIN_W);
     assert_eq!(compute_compact_media_width(40.0), COMPACT_MEDIA_MIN_W);
     let mid = compute_compact_media_width(221.0);
-    assert_eq!(mid, 284.0);
+    assert_eq!(mid, 285.0);
     assert_eq!(compute_compact_media_width(900.0), COMPACT_MEDIA_MAX_W);
+}
+
+#[test]
+fn app_launch_from_expanded_restores_expanded_radius() {
+    let mut model = IslandModel::new();
+    model.transition_to(IslandState::Expanded);
+    while model.step(1.0 / 60.0) {}
+    model.trigger_app_launch(crate::app_launch::AppLaunchSpec {
+        display_name: "Test".into(),
+        subtitle: "Launching".into(),
+        accent: ColorRgba::from_hex(0x3B82F6, 1.0),
+        kind: crate::app_launch::AppLaunchKind::Full,
+        duration_sec: 1.0,
+        icon: None,
+    });
+    if let Some(ref mut l) = model.app_launch {
+        l.elapsed_sec = l.total_sec;
+    }
+    model.step(1.0 / 60.0);
+    assert_eq!(model.state, IslandState::Expanded);
+    assert!((model.current_pill().radius - crate::layout::EXPANDED_RADIUS).abs() < 0.01);
+}
+
+#[test]
+fn lyric_fade_progresses_and_settles() {
+    let mut model = IslandModel::new();
+    model.lyric_fade = 0.0;
+    assert!(!model.is_settled());
+    while model.step(1.0 / 60.0) {}
+    assert_eq!(model.lyric_fade, 1.0);
+    assert!(model.is_settled());
 }
 
 #[test]
@@ -249,4 +284,17 @@ fn lyric_glide_and_collapse_preserve_dynamic_width() {
     assert_eq!(model.active_spring, SPRING_COLLAPSE);
     while model.step(1.0 / 60.0) {}
     assert!((model.current_pill().rect.w - 380.0).abs() < 0.5);
+}
+
+#[test]
+fn idle_album_aura_falls_back_to_neutral_liquid_glass() {
+    let mut model = IslandModel::new();
+    assert_eq!(model.effective_theme_id(), ThemeId::LiquidGlass);
+    let glass_acc = theme_spec(ThemeId::LiquidGlass).accent;
+    assert_eq!(model.effective_accent(), glass_acc);
+
+    model.theme = ThemeId::AlbumAura;
+    assert!(!model.media.has_media);
+    assert_eq!(model.effective_theme_id(), ThemeId::LiquidGlass);
+    assert_eq!(model.effective_accent(), glass_acc);
 }

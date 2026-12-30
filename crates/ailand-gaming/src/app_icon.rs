@@ -20,6 +20,7 @@ pub fn extract_exe_icon_pbgra(exe_path: &str, size_hint: u32) -> Option<MediaArt
     if exe_path.trim().is_empty() {
         return None;
     }
+    let _com = crate::com_guard::ComGuard::init_sta();
     let path_w = HSTRING::from(exe_path);
     let mut sfi = SHFILEINFOW::default();
     let res = unsafe {

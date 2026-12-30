@@ -67,6 +67,26 @@ impl ShelfService {
         }
     }
 
+    /// Removes orphan files left behind in `shelf_dir` from a previous crashed session.
+    pub fn cleanup_orphan_files(&self) -> usize {
+        let Ok(entries) = std::fs::read_dir(&self.shelf_dir) else {
+            return 0;
+        };
+        let keep: std::collections::HashSet<String> = self
+            .items
+            .iter()
+            .map(|it| norm_key(Path::new(&it.path)))
+            .collect();
+        let mut removed = 0usize;
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_file() && !keep.contains(&norm_key(&p)) && std::fs::remove_file(&p).is_ok() {
+                removed += 1;
+            }
+        }
+        removed
+    }
+
     fn is_managed(&self, path: &Path) -> bool {
         let Some(parent) = path.parent() else {
             return false;

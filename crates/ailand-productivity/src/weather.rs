@@ -32,7 +32,7 @@ fn detect_system_country_code() -> String {
     String::new()
 }
 
-fn detect_city_by_ip() -> WeatherCity {
+fn detect_city_by_ip() -> (WeatherCity, bool) {
     if let Some(body) = winhttp_get("ipwho.is", "/", 4500, 16 * 1024) {
         if let Some(v) = parse_json(&body) {
             let ok = v.get("success").and_then(|x| x.as_bool()).unwrap_or(false);
@@ -41,20 +41,11 @@ fn detect_city_by_ip() -> WeatherCity {
                     v.get("latitude").and_then(|x| x.as_f64()),
                     v.get("longitude").and_then(|x| x.as_f64()),
                 ) {
-                    let name = v
-                        .get("city")
-                        .and_then(|x| x.as_str())
-                        .unwrap_or("Mi Ciudad")
-                        .to_string();
+                    let name = v.get("city").and_then(|x| x.as_str()).unwrap_or("Mi Ciudad").to_string();
                     let reg = v.get("region").and_then(|x| x.as_str()).unwrap_or("");
                     let country = v.get("country").and_then(|x| x.as_str()).unwrap_or("");
                     let region = format!("{reg}, {country}").trim_matches([',', ' ']).to_string();
-                    return WeatherCity {
-                        name,
-                        region,
-                        latitude: lat,
-                        longitude: lon,
-                    };
+                    return (WeatherCity { name, region, latitude: lat, longitude: lon }, true);
                 }
             }
         }
@@ -65,24 +56,48 @@ fn detect_city_by_ip() -> WeatherCity {
                 v.get("latitude").and_then(|x| x.as_f64()),
                 v.get("longitude").and_then(|x| x.as_f64()),
             ) {
-                let name = v
-                    .get("city")
-                    .and_then(|x| x.as_str())
-                    .unwrap_or("Mi Ciudad")
-                    .to_string();
+                let name = v.get("city").and_then(|x| x.as_str()).unwrap_or("Mi Ciudad").to_string();
                 let reg = v.get("region").and_then(|x| x.as_str()).unwrap_or("");
                 let country = v.get("country_name").and_then(|x| x.as_str()).unwrap_or("");
                 let region = format!("{reg}, {country}").trim_matches([',', ' ']).to_string();
-                return WeatherCity {
-                    name,
-                    region,
-                    latitude: lat,
-                    longitude: lon,
-                };
+                return (WeatherCity { name, region, latitude: lat, longitude: lon }, true);
             }
         }
     }
-    default_city_for_country(&detect_system_country_code())
+    (default_city_for_country(&detect_system_country_code()), false)
+}
+
+fn url_encode_simple(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() * 2);
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else if b == b' ' {
+            out.push_str("%20");
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// Resolves a user-entered city query via Open-Meteo Geocoding API (zero API key required).
+pub fn search_city_geocoding(query: &str) -> Option<WeatherCity> {
+    let q = query.trim();
+    if q.len() < 2 {
+        return None;
+    }
+    let path = format!("/v1/search?name={}&count=1&language=es&format=json", url_encode_simple(q));
+    let body = winhttp_get("geocoding-api.open-meteo.com", &path, 5000, 16 * 1024)?;
+    let root = parse_json(&body)?;
+    let first = root.get("results")?.as_array()?.first()?;
+    let name = first.get("name")?.as_str()?.trim().to_string();
+    let lat = first.get("latitude")?.as_f64()?;
+    let lon = first.get("longitude")?.as_f64()?;
+    let admin = first.get("admin1").and_then(|v| v.as_str()).unwrap_or("");
+    let country = first.get("country").and_then(|v| v.as_str()).unwrap_or("");
+    let region = format!("{admin}, {country}").trim_matches([',', ' ']).to_string();
+    Some(WeatherCity { name, region, latitude: lat, longitude: lon })
 }
 
 fn post_notify(hwnd_raw: isize, msg: u32) {
@@ -185,6 +200,7 @@ impl WeatherService {
 
         let _ = thread::Builder::new()
             .name("ailand-weather".into())
+            .stack_size(256 * 1024)
             .spawn(move || {
                 let db = storage.or_else(|| Storage::open_default().map(Arc::new));
                 let city = db
@@ -192,9 +208,12 @@ impl WeatherService {
                     .and_then(|s| s.get_setting("weather_city"))
                     .and_then(|raw| WeatherCity::from_json(&raw))
                     .unwrap_or_else(|| {
-                        let c = detect_city_by_ip();
-                        if let Some(ref s) = db {
-                            s.set_setting("weather_city", &c.to_json());
+                        let (c, from_ip) = detect_city_by_ip();
+                        // Never persist the offline locale fallback so IP lookup runs once online.
+                        if from_ip {
+                            if let Some(ref s) = db {
+                                s.set_setting("weather_city", &c.to_json());
+                            }
                         }
                         c
                     });

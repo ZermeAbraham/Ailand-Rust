@@ -1,0 +1,215 @@
+//! Left-click routing and expanded hub action dispatch.
+
+use ailand_core::{rounded_rect_contains, ExpandedAction, GameBarTab, HubTab, IslandState, RectF, StageMode};
+use ailand_productivity::ShelfService;
+use ailand_render::{
+    hit_test_gamebar_in_pill, hit_test_onboarding_in_pill, hit_test_quick_ask_in_pill,
+    OnboardingHit,
+};
+
+use super::AppState;
+
+impl AppState {
+    pub(super) fn on_left_click(&mut self, px_phys: f32, py_phys: f32) {
+        self.release_shelf_capture();
+        self.drag_candidate = None;
+        self.drag_all_candidate = None;
+        if self.drag_started {
+            self.drag_started = false;
+            return;
+        }
+        let px = px_phys / self.scale;
+        let py = py_phys / self.scale;
+        let pill = self.model.current_pill();
+        if self.model.state == IslandState::QuickAsk {
+            if !rounded_rect_contains(pill.rect, pill.radius, px, py) {
+                self.close_quick_ask();
+                return;
+            }
+            if let Some(hit) = hit_test_quick_ask_in_pill(pill.rect, &self.model.quick_ask, px, py) {
+                self.handle_quick_ask_hit(hit);
+            }
+            return;
+        }
+        if self.model.state == IslandState::GameBar {
+            if !rounded_rect_contains(pill.rect, pill.radius, px, py) {
+                self.close_gamebar();
+                return;
+            }
+            if let Some(hit) = hit_test_gamebar_in_pill(pill.rect, &self.model.gamebar, px, py) {
+                self.handle_gamebar_hit(hit);
+            }
+            return;
+        }
+        if !rounded_rect_contains(pill.rect, pill.radius, px, py) {
+            return;
+        }
+        match self.model.state {
+            IslandState::Toast => {
+                if self.model.toast.as_ref().is_some_and(|t| t.kind == ailand_core::ToastKind::Otp) {
+                    self.paste_active_otp_now();
+                } else if self.discord_toast_mode == 1 {
+                    self.stop_discord_topmost();
+                    self.discord_toast_mode = 0;
+                    let in_game = self.game_tracker.as_ref()
+                        .is_some_and(|gt| matches!(gt.current_state(), ailand_gaming::ForegroundKind::Game(_)));
+                    let has_target = self.discord_selected_channel_id().is_some()
+                        || ailand_gaming::is_discord_invite_url(&self.model.settings.discord_channel_url);
+                    if !has_target {
+                        if !ailand_gaming::is_discord_ipc_available() {
+                            self.discord_launched_by_ailand = true;
+                            self.ensure_discord_service_fast();
+                            if let Some(ref svc) = self.discord_service {
+                                svc.send(ailand_gaming::DiscordCmd::LaunchAndConnect);
+                            }
+                        }
+                        if in_game {
+                            self.open_gamebar(GameBarTab::Discord);
+                        } else {
+                            self.model.active_tab = HubTab::Discord;
+                            self.transition_to(IslandState::Expanded);
+                            self.sync_discord_tab_visibility();
+                        }
+                        self.model.discord.status_hint = "Configura o elige un canal de voz primero".into();
+                        if self.model.state == IslandState::GameBar {
+                            self.model.gamebar.status_text = "Configura o elige un canal de voz primero".into();
+                        }
+                    } else {
+                        self.discord_joined_for_game = true;
+                        let target = self.discord_target_display_name();
+                        self.discord_join_or_leave();
+                        self.discord_toast_mode = 3;
+                        self.model.toast = Some(ailand_core::ToastData::with_kind(
+                            format!("Conectando a {target}…"),
+                            "Discord se iniciará minimizado sin tapar el juego",
+                            12.0,
+                            ailand_core::ToastKind::Info,
+                            Some(ailand_core::ColorRgba::from_hex(0x5865F2, 1.0)),
+                            None,
+                        ));
+                        self.render_now(true);
+                        self.sync_anim_timer();
+                    }
+                } else if self.discord_toast_mode == 2 {
+                    self.stop_discord_topmost();
+                    self.discord_toast_mode = 0;
+                    self.discord_leave_and_close();
+                    self.transition_to(IslandState::Compact);
+                } else if self.discord_toast_mode == 3 {
+                    self.discord_toast_mode = 0;
+                    let in_game = self.game_tracker.as_ref()
+                        .is_some_and(|gt| matches!(gt.current_state(), ailand_gaming::ForegroundKind::Game(_)));
+                    if in_game && self.model.settings.game_mode_hide_island {
+                        self.hide_island_for_game();
+                    } else {
+                        self.transition_to(IslandState::Compact);
+                    }
+                } else if let Some(path) = self.model.toast.as_ref().and_then(|t| t.action_path.clone()) {
+                    ShelfService::open_item(&path);
+                    let back = self.idle_return_state();
+                    self.transition_to(back);
+                } else {
+                    self.transition_to(IslandState::Expanded);
+                }
+            }
+            IslandState::Compact => {
+                if self.model.media.has_media && pill.rect.w >= 180.0 {
+                    let art_rect = RectF::new(pill.rect.x + 8.0, pill.rect.center_y() - 13.0, 26.0, 26.0);
+                    if rounded_rect_contains(art_rect, 13.0, px, py) {
+                        self.handle_media_action(ExpandedAction::MediaFocusApp);
+                        return;
+                    }
+                }
+                self.transition_to(IslandState::Expanded);
+            }
+            IslandState::Peek | IslandState::AppLaunch => {
+                self.transition_to(IslandState::Expanded);
+            }
+            IslandState::Expanded => {
+                if let Some(action) = self.hit_test_current_hub(px, py) {
+                    self.dispatch_expanded_action(action);
+                    self.refresh_telemetry();
+                    self.render_now(true);
+                    self.sync_anim_timer();
+                } else {
+                    let back = self.idle_return_state();
+                    self.transition_to(back);
+                }
+            }
+            IslandState::Onboarding => {
+                if let Some(hit) = hit_test_onboarding_in_pill(pill.rect, self.model.onboarding_step, px, py) {
+                    match hit {
+                        OnboardingHit::Theme(t) => {
+                            self.model.settings.theme = t;
+                            self.model.theme = t;
+                            self.sync_oled_timer();
+                        }
+                        OnboardingHit::ToggleNotif => {
+                            self.model.settings.mod_notifications = !self.model.settings.mod_notifications;
+                            self.sync_notification_service();
+                        }
+                        OnboardingHit::ToggleOtp => {
+                            self.model.settings.mod_otp = !self.model.settings.mod_otp;
+                        }
+                        OnboardingHit::ToggleSmartPeek => {
+                            self.model.settings.smart_browser_peek = !self.model.settings.smart_browser_peek;
+                            self.sync_foreground_tracker();
+                        }
+                        OnboardingHit::Skip => {
+                            self.model.settings.onboarding_completed = true;
+                            self.persist_settings();
+                            self.transition_to(IslandState::Compact);
+                            return;
+                        }
+                        OnboardingHit::NextOrFinish => {
+                            if self.model.onboarding_step >= 2 {
+                                self.model.settings.onboarding_completed = true;
+                                self.persist_settings();
+                                self.transition_to(IslandState::Compact);
+                                return;
+                            } else {
+                                self.model.onboarding_step += 1;
+                            }
+                        }
+                    }
+                    self.render_now(false);
+                }
+            }
+            IslandState::QuickAsk | IslandState::GameBar => {}
+        }
+    }
+
+    fn dispatch_expanded_action(&mut self, action: ExpandedAction) {
+        if self.handle_media_action(action) || self.handle_productivity_action(action) {
+            return;
+        }
+        match action {
+            ExpandedAction::DiscordToggleMute
+            | ExpandedAction::DiscordToggleDeaf
+            | ExpandedAction::DiscordJoinOrLeave
+            | ExpandedAction::DiscordPrevChannel
+            | ExpandedAction::DiscordNextChannel
+            | ExpandedAction::DiscordJoinChannel(_)
+            | ExpandedAction::DiscordAuthorize
+            | ExpandedAction::DiscordLaunchOrFocus
+            | ExpandedAction::DiscordCloseApp
+            | ExpandedAction::DiscordRefresh => {
+                self.handle_discord_hub_action(action);
+            }
+            ExpandedAction::SelectTab(tab) => {
+                self.activate_tab(tab);
+                self.sync_discord_tab_visibility();
+            }
+            ExpandedAction::OpenGameBar => self.toggle_gamebar(GameBarTab::Utilities),
+            ExpandedAction::OpenSettings => self.open_settings_window(),
+            other => {
+                let prev_state = self.model.state;
+                self.model.handle_expanded_action(other);
+                if self.model.state != prev_state {
+                    self.cancel_hover_timers();
+                    self.ensure_stage_mode(StageMode::FullStage);
+                }
+            }
+        }
+    }
+}

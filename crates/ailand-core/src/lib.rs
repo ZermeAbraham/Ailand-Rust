@@ -1,7 +1,9 @@
 //! Pure Rust core for Ailand Native: themes, media, productivity, gaming, settings, physics, and layout.
 
 pub mod app_launch;
+pub mod base64;
 pub mod converter;
+pub mod discord;
 pub mod gaming;
 pub mod hotkeys;
 pub mod json;
@@ -12,6 +14,8 @@ pub mod otp;
 pub mod productivity;
 pub mod screenshot;
 pub mod settings;
+mod settings_serde;
+pub mod smooth;
 pub mod state;
 pub mod theme;
 
@@ -22,10 +26,15 @@ pub use app_launch::{
     APP_LAUNCH_PULSE_W,
 };
 pub use converter::{evaluate_quick_query, QuickCalcResult};
+pub use discord::{
+    DiscordModel, DiscordParticipant, DiscordStatus, DiscordTabLayout, DiscordVoiceChannel,
+};
 
 pub use gaming::{
-    parse_profiles_json, serialize_profiles_json, DisplayAudioProfile, DisplayMonitorInfo,
-    GameBarModel, GameBarTab, GameEntry, ProfileMonitorSpec, GAMEBAR_H, GAMEBAR_RADIUS, GAMEBAR_W,
+    parse_profiles_json, serialize_profiles_json, BatteryAlert, BatteryAlertKind,
+    BatteryAlertTracker, BatterySourceKind, DisplayAudioProfile, DisplayMonitorInfo, GameBarModel,
+    GameBarTab, GameEntry, PeripheralBattery, ProfileMonitorSpec, BATTERY_CRITICAL_THRESHOLD,
+    BATTERY_LOW_THRESHOLD, BATTERY_RESET_THRESHOLD, GAMEBAR_H, GAMEBAR_RADIUS, GAMEBAR_W,
     SETTINGS_WIN_H, SETTINGS_WIN_RADIUS, SETTINGS_WIN_W, SPRING_CAROUSEL, SPRING_FOCUS_POP,
 };
 pub use otp::{
@@ -41,7 +50,8 @@ pub use json::{json_escape, parse_json, JsonValue};
 pub use layout::{
     compute_compact_media_width, compute_stage_bounds, compute_stage_bounds_for_mode,
     compute_target_pill, compute_target_pill_in_mode, compute_target_pill_with_compact_w,
-    hit_test_expanded, hit_test_expanded_hub, hit_test_expanded_hub_with_settings,
+    hit_test_expanded, hit_test_expanded_hub, hit_test_expanded_hub_ex,
+    hit_test_expanded_hub_full, hit_test_expanded_hub_with_settings,
     rounded_rect_contains, stage_size_dip, stage_size_for_mode, visible_hub_tabs, ClipboardLayout, ClipboardRowRects, ExpandedAction, ExpandedButtons,
     ExpandedHeaderLayout, HubTab, PillGeometry, RectF, ScreenRect, ShelfLayout, ShelfTileRects,
     StageMode, WeatherLayout, COMPACT_H, COMPACT_MEDIA_H, COMPACT_MEDIA_MAX_W, COMPACT_MEDIA_MIN_W,
@@ -70,5 +80,9 @@ pub use screenshot::{
     SHOT_STROKES,
 };
 pub use settings::{AppSettings, SettingsSection};
+pub use smooth::{
+    extract_wpn_toast_texts, parse_guard_state_json, parse_smooth_config_toml, GuardEventKind,
+    GuardStatePayload, SmoothConfigSnapshot,
+};
 pub use state::{IslandModel, IslandState, QuickAskHit, QuickAskModel, ToastData, ToastKind};
 pub use theme::{theme_spec, ColorRgba, ThemeId, ThemeSpec};

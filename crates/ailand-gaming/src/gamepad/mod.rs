@@ -1,16 +1,20 @@
 //! Unified gamepad input combining XInput (4 slots) + Sony HID (DualSense/DS4) + monotonic haptics.
 
+mod generic_hid;
 mod haptics;
 mod parser;
+mod raw_devices;
 mod sony_hid;
 mod xinput;
 
 use std::time::{Duration, Instant};
 
+use generic_hid::GenericHidBackend;
 pub use haptics::HapticPattern;
 use haptics::HapticEngine;
 pub use parser::is_raw_consumer_home_report;
 use parser::UnifiedGamepadInput;
+use raw_devices::has_any_hid_gamepad_raw;
 use sony_hid::SonyHidBackend;
 use xinput::XInputBackend;
 
@@ -49,9 +53,11 @@ pub enum GamepadAction {
 }
 
 pub struct GamepadInput {
+    // Declared FIRST so `HapticEngine::drop` joins worker BEFORE `xinput`/`sony` close handles/DLLs!
+    haptics: HapticEngine,
     xinput: Option<XInputBackend>,
     sony: Option<SonyHidBackend>,
-    haptics: HapticEngine,
+    generic: Option<GenericHidBackend>,
     known_devices: Vec<ControllerSnapshot>,
     prev_confirm: bool,
     prev_back: bool,
@@ -68,14 +74,20 @@ pub struct GamepadInput {
 impl GamepadInput {
     pub fn try_load() -> Option<Self> {
         let xinput = XInputBackend::try_load();
-        let sony = SonyHidBackend::try_load();
-        if xinput.is_none() && sony.is_none() {
+        // Zero-DLL pre-check: skip loading `setupapi.dll` (4.6 MB) + `hid.dll` when 0 HID pads are connected.
+        let (sony, generic) = if has_any_hid_gamepad_raw() {
+            (SonyHidBackend::try_load(), GenericHidBackend::try_load())
+        } else {
+            (None, None)
+        };
+        if xinput.is_none() && sony.is_none() && generic.is_none() {
             return None;
         }
         let mut gp = Self {
+            haptics: HapticEngine::new(),
             xinput,
             sony,
-            haptics: HapticEngine::new(),
+            generic,
             known_devices: Vec::new(),
             prev_confirm: false,
             prev_back: false,
@@ -97,6 +109,9 @@ impl GamepadInput {
         if let Some(ref s) = self.sony {
             out.extend(s.device_snapshots());
         }
+        if let Some(ref g) = self.generic {
+            out.extend(g.device_snapshots());
+        }
         if let Some(ref x) = self.xinput {
             out.extend(x.slot_snapshots());
         }
@@ -104,8 +119,31 @@ impl GamepadInput {
     }
 
     pub fn rescan_and_diff(&mut self) -> Vec<ControllerEvent> {
-        if let Some(ref mut s) = self.sony {
-            s.rescan();
+        if let Some(ref s) = self.sony {
+            for dev in &s.devices {
+                dev.cancel_pending_io();
+            }
+            if !self.haptics.stop_and_barrier() {
+                // Worker is still finishing a stalled BT write; keep existing Sony handles alive
+                // instead of risking use-after-close.
+                return Vec::new();
+            }
+        }
+        if has_any_hid_gamepad_raw() {
+            if let Some(ref mut s) = self.sony {
+                s.rescan();
+            } else {
+                self.sony = SonyHidBackend::try_load();
+            }
+            if let Some(ref mut g) = self.generic {
+                g.rescan();
+            } else {
+                self.generic = GenericHidBackend::try_load();
+            }
+        } else {
+            // Unload `setupapi.dll`/`hid.dll` when no HID gamepad is attached.
+            self.sony = None;
+            self.generic = None;
         }
         let now = self.current_snapshots();
         let mut events = Vec::new();
@@ -130,12 +168,63 @@ impl GamepadInput {
     pub fn has_any_connected(&self) -> bool {
         self.xinput.as_ref().is_some_and(|x| x.connected_count() > 0)
             || self.sony.as_ref().is_some_and(|s| !s.devices.is_empty())
+            || self.generic.as_ref().is_some_and(|g| !g.is_empty())
+    }
+
+    /// Returns precise native battery readings (Sony HID & Generic HID prioritized over XInput).
+    pub fn battery_readings(&self) -> Vec<ailand_core::PeripheralBattery> {
+        let mut out = Vec::new();
+        if let Some(ref s) = self.sony {
+            for snap in s.device_snapshots() {
+                if let Some(pct) = snap.battery_percent {
+                    out.push(ailand_core::PeripheralBattery {
+                        key: snap.key,
+                        name: snap.name,
+                        percent: pct,
+                        charging: snap.battery_charging,
+                        source: ailand_core::BatterySourceKind::GamepadHid,
+                    });
+                }
+            }
+        }
+        if let Some(ref g) = self.generic {
+            for snap in g.device_snapshots() {
+                if let Some(pct) = snap.battery_percent {
+                    out.push(ailand_core::PeripheralBattery {
+                        key: snap.key,
+                        name: snap.name,
+                        percent: pct,
+                        charging: snap.battery_charging,
+                        source: ailand_core::BatterySourceKind::GamepadHid,
+                    });
+                }
+            }
+        }
+        if let Some(ref x) = self.xinput {
+            for snap in x.slot_snapshots() {
+                if let Some(pct) = snap.battery_percent {
+                    out.push(ailand_core::PeripheralBattery {
+                        key: snap.key,
+                        name: snap.name,
+                        percent: pct,
+                        charging: snap.battery_charging,
+                        source: ailand_core::BatterySourceKind::GamepadXInput,
+                    });
+                }
+            }
+        }
+        out
     }
 
     pub fn connected_summary(&self) -> String {
         let mut parts = Vec::new();
         if let Some(ref s) = self.sony {
             if let Some(label) = s.summary() {
+                parts.push(label);
+            }
+        }
+        if let Some(ref g) = self.generic {
+            if let Some(label) = g.summary() {
                 parts.push(label);
             }
         }
@@ -152,16 +241,41 @@ impl GamepadInput {
         }
     }
 
-    /// Reads ALL XInput slots AND ALL Sony HID devices simultaneously without short-circuiting.
+    /// Reads ALL XInput slots AND ALL Sony/Generic HID devices simultaneously without short-circuiting.
     fn read_unified(&mut self) -> Option<UnifiedGamepadInput> {
         let x_inp = self.xinput.as_ref().and_then(XInputBackend::read_all);
-        let s_inp = self.sony.as_mut().and_then(SonyHidBackend::poll_all);
-        match (x_inp, s_inp) {
+        let s_inp = if let Some(ref mut s) = self.sony {
+            let (inp, any_disconnected) = s.poll_all_no_drop();
+            if any_disconnected {
+                self.haptics.stop_and_barrier();
+                s.prune_disconnected();
+            }
+            inp
+        } else {
+            None
+        };
+        let g_inp = if let Some(ref mut g) = self.generic {
+            let (inp, any_disconnected) = g.poll_all_no_drop();
+            if any_disconnected {
+                g.prune_disconnected();
+            }
+            inp
+        } else {
+            None
+        };
+        let mut merged = match (x_inp, s_inp) {
             (Some(a), Some(b)) => Some(a.merge(b)),
             (Some(a), None) => Some(a),
             (None, Some(b)) => Some(b),
             (None, None) => None,
+        };
+        if let Some(c) = g_inp {
+            merged = Some(match merged {
+                Some(prev) => prev.merge(c),
+                None => c,
+            });
         }
+        merged
     }
 
     fn check_guide_edge(&mut self, guide: bool) -> bool {
@@ -279,7 +393,7 @@ impl GamepadInput {
         self.active_dir = None;
     }
 
-    pub fn trigger_haptic(&self, pattern: HapticPattern) {
+    pub fn trigger_haptic(&mut self, pattern: HapticPattern) {
         let (x_addr, x_slots) = match self.xinput {
             Some(ref x) => (x.set_state_addr(), x.active_slots()),
             None => (None, Vec::new()),

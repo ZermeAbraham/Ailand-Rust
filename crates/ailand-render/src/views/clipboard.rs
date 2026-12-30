@@ -5,12 +5,13 @@ use ailand_core::{
     CLIPBOARD_VISIBLE_ROWS,
 };
 use windows::core::Result;
-use windows::Win32::Graphics::Direct2D::{ID2D1DeviceContext, ID2D1SolidColorBrush};
+use windows::Win32::Graphics::Direct2D::{ID2D1Bitmap1, ID2D1DeviceContext, ID2D1SolidColorBrush};
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
 };
 use windows_numerics::Vector2;
 
+use crate::draw::paint_rounded_bitmap;
 use super::{draw_text, rounded_rect, set_color, to_d2d_rect};
 
 #[allow(clippy::too_many_arguments)]
@@ -27,6 +28,7 @@ pub(super) fn paint_tab_clipboard_boxless(
     hairline: ColorRgba,
     prim_col: ColorRgba,
     sec_col: ColorRgba,
+    clip_thumbs: &[(i64, ID2D1Bitmap1)],
 ) -> Result<()> {
     let layout = ClipboardLayout::for_pill(pill);
 
@@ -54,7 +56,20 @@ pub(super) fn paint_tab_clipboard_boxless(
     }
 
     let incog = model.clipboard_incognito;
+    let search_active = model.clipboard_search_active;
+    let search_hov = model.hovered_action == Some(ExpandedAction::ClipToggleSearch);
     unsafe {
+        dc.FillRoundedRectangle(
+            &rounded_rect(layout.search_btn, 10.0),
+            set_color(
+                brush,
+                if search_active {
+                    accent_col.with_alpha(0.30 * alpha)
+                } else {
+                    ColorRgba::new(1.0, 1.0, 1.0, if search_hov { 0.14 } else { 0.065 } * alpha)
+                },
+            ),
+        );
         dc.FillRoundedRectangle(
             &rounded_rect(layout.incognito_btn, 10.0),
             set_color(
@@ -78,13 +93,31 @@ pub(super) fn paint_tab_clipboard_boxless(
             ),
         );
     }
+    let search_lbl = if !model.clipboard_search.is_empty() {
+        format!("⌕ {}", model.clipboard_search)
+    } else if search_active {
+        "Escribe…".to_string()
+    } else {
+        "Buscar".to_string()
+    };
+    draw_text(
+        dc,
+        scratch,
+        brush,
+        if search_active || !model.clipboard_search.is_empty() { prim_col } else { sec_col },
+        false,
+        &search_lbl,
+        &formats.tiny,
+        RectF::new(layout.search_btn.x + 6.0, layout.search_btn.y, layout.search_btn.w - 12.0, layout.search_btn.h),
+        DWRITE_TEXT_ALIGNMENT_CENTER,
+    )?;
     draw_text(
         dc,
         scratch,
         brush,
         if incog { ColorRgba::from_hex(0xFDE68A, alpha) } else { sec_col },
         false,
-        "Incógnito",
+        &model.clipboard_incognito_label,
         &formats.tiny,
         layout.incognito_btn,
         DWRITE_TEXT_ALIGNMENT_CENTER,
@@ -155,25 +188,37 @@ pub(super) fn paint_tab_clipboard_boxless(
             }
         }
 
-        let badge_r = RectF::new(rr.row_rect.x + 4.0, rr.row_rect.center_y() - 8.0, 28.0, 16.0);
-        let (badge_col, badge_txt) = match item.kind {
-            ClipboardItemKind::Image => (ColorRgba::from_hex(0xEC4899, 0.28 * alpha), "IMG"),
-            ClipboardItemKind::Text => (ColorRgba::from_hex(0x38BDF8, 0.24 * alpha), "TXT"),
+        let thumb_bmp = if item.kind == ClipboardItemKind::Image {
+            clip_thumbs.iter().find(|(id, _)| *id == item.id).map(|(_, b)| b)
+        } else {
+            None
         };
-        unsafe {
-            dc.FillRoundedRectangle(&rounded_rect(badge_r, 5.0), set_color(brush, badge_col));
-        }
-        draw_text(
-            dc,
-            scratch,
-            brush,
-            prim_col,
-            false,
-            badge_txt,
-            &formats.tiny,
-            badge_r,
-            DWRITE_TEXT_ALIGNMENT_CENTER,
-        )?;
+        let badge_r = if let Some(bmp) = thumb_bmp {
+            let tr = RectF::new(rr.row_rect.x + 4.0, rr.row_rect.center_y() - 13.0, 26.0, 26.0);
+            let _ = paint_rounded_bitmap(dc, bmp, tr, 5.0, alpha);
+            tr
+        } else {
+            let br = RectF::new(rr.row_rect.x + 4.0, rr.row_rect.center_y() - 8.0, 28.0, 16.0);
+            let (badge_col, badge_txt) = match item.kind {
+                ClipboardItemKind::Image => (ColorRgba::from_hex(0xEC4899, 0.28 * alpha), "IMG"),
+                ClipboardItemKind::Text => (ColorRgba::from_hex(0x38BDF8, 0.24 * alpha), "TXT"),
+            };
+            unsafe {
+                dc.FillRoundedRectangle(&rounded_rect(br, 5.0), set_color(brush, badge_col));
+            }
+            draw_text(
+                dc,
+                scratch,
+                brush,
+                prim_col,
+                false,
+                badge_txt,
+                &formats.tiny,
+                br,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+            )?;
+            br
+        };
 
         let text_x = badge_r.right() + 9.0;
         let text_w = (rr.pin_btn.x - 8.0 - text_x).max(40.0);

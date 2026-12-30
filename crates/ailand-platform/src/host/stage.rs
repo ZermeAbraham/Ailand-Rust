@@ -1,0 +1,219 @@
+//! Stage sizing, state transitions, toast notifications, async result dispatch, and DPI changes.
+
+use ailand_core::{
+    compute_stage_bounds_for_mode, stage_size_for_mode, ColorRgba, HubTab, IslandState, StageMode,
+    ToastKind,
+};
+use windows::Win32::UI::WindowsAndMessaging::{SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOZORDER};
+
+use crate::monitor::primary_monitor_metrics;
+
+use super::{AppState, AsyncToast};
+
+impl AppState {
+    pub(super) fn force_stage_geometry(&mut self, mode: StageMode) {
+        self.stage_mode = mode;
+        let (x, y, phys_w, phys_h) =
+            compute_stage_bounds_for_mode(mode, self.screen, self.scale, self.x_offset_dip);
+        let (dip_w, dip_h) = stage_size_for_mode(mode);
+        self.model.sync_stage_size(dip_w, dip_h);
+        let flags = if matches!(
+            mode,
+            StageMode::TightPeek | StageMode::QuickAskStage | StageMode::GameBarStage
+        ) {
+            SWP_NOACTIVATE
+        } else {
+            SWP_NOACTIVATE | SWP_NOZORDER
+        };
+        unsafe {
+            let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), x, y, phys_w, phys_h, flags);
+        }
+        let _ = self.render.resize(phys_w as u32, phys_h as u32, self.dpi);
+    }
+
+    pub(super) fn ensure_stage_mode(&mut self, target: StageMode) {
+        if self.stage_mode == target {
+            return;
+        }
+        self.force_stage_geometry(target);
+    }
+
+    pub(super) fn idle_return_state(&self) -> IslandState {
+        if self.model.manual_peek || self.model.smart_peek_active {
+            IslandState::Peek
+        } else {
+            IslandState::Compact
+        }
+    }
+
+    /// Releases modal hotkeys/styles (`HOTKEY_QUICK_ASK_ESC`, `WS_EX_NOACTIVATE`), timers, and
+    /// tab caches whenever leaving `GameBar`, `QuickAsk`, or `Expanded` (even via toast/drop paths).
+    pub(super) fn leave_active_modal_state(&mut self, next: IslandState) {
+        if self.model.state == IslandState::GameBar && next != IslandState::GameBar {
+            self.on_exiting_gamebar();
+        }
+        if self.model.state == IslandState::QuickAsk && next != IslandState::QuickAsk {
+            self.on_exiting_quick_ask();
+        }
+        if self.model.state == IslandState::Expanded && next != IslandState::Expanded {
+            self.render.clear_clip_thumbs();
+            if self.model.clipboard_search_active {
+                self.set_clipboard_search_focus(false);
+            }
+        }
+    }
+
+    pub(super) fn transition_to(&mut self, next: IslandState) {
+        if self.model.in_game_hidden && !matches!(next, IslandState::GameBar | IslandState::QuickAsk) {
+            return;
+        }
+        self.leave_active_modal_state(next);
+        self.cancel_hover_timers();
+        match next {
+            IslandState::GameBar => self.ensure_stage_mode(StageMode::GameBarStage),
+            IslandState::QuickAsk => self.ensure_stage_mode(StageMode::QuickAskStage),
+            IslandState::Expanded
+            | IslandState::Onboarding
+            | IslandState::Toast
+            | IslandState::AppLaunch => {
+                self.ensure_stage_mode(StageMode::FullStage);
+            }
+            IslandState::Compact => {
+                if self.stage_mode == StageMode::TightPeek {
+                    let target = if self.model.media.has_media {
+                        StageMode::TightCompactMedia
+                    } else {
+                        StageMode::TightCompact
+                    };
+                    self.ensure_stage_mode(target);
+                }
+            }
+            IslandState::Peek => {}
+        }
+        self.model.transition_to(next);
+        if next == IslandState::Expanded {
+            self.model.peek_hover_wake = false;
+            self.activate_tab(self.model.active_tab);
+        }
+        if next == IslandState::Peek {
+            self.model.peek_hover_wake = false;
+        }
+        self.refresh_telemetry();
+        self.render_now(true);
+        self.sync_anim_timer();
+        self.sync_media_timer();
+    }
+
+    pub(super) fn sync_clipboard_thumbs(&mut self) {
+        if self.model.state != IslandState::Expanded
+            || self.model.active_tab != HubTab::Clipboard
+            || self.demo_mode
+        {
+            self.render.clear_clip_thumbs();
+            return;
+        }
+        let mut decoded = Vec::new();
+        let start = self.model.clipboard_scroll;
+        for item in self.model.clipboard_items.iter().skip(start).take(ailand_core::CLIPBOARD_VISIBLE_ROWS) {
+            if item.kind == ailand_core::ClipboardItemKind::Image && !item.image_path.is_empty() {
+                if let Some((art, _)) = ailand_gaming::decode_game_cover_wic(&item.image_path, item.id as u64) {
+                    decoded.push((item.id, art));
+                }
+            }
+        }
+        self.render.sync_clip_thumbs(&decoded);
+    }
+
+    pub(super) fn trigger_toast(&mut self, title: &str, subtitle: &str, dur_sec: f32) {
+        self.trigger_toast_kind(title, subtitle, dur_sec, ToastKind::Info, None, None);
+    }
+
+    pub(super) fn trigger_toast_kind(
+        &mut self,
+        title: &str,
+        subtitle: &str,
+        dur_sec: f32,
+        kind: ToastKind,
+        accent: Option<ColorRgba>,
+        action_path: Option<String>,
+    ) {
+        if self.model.in_game_hidden {
+            return;
+        }
+        self.cancel_hover_timers();
+        self.ensure_stage_mode(StageMode::FullStage);
+        self.model
+            .trigger_toast_kind(title, subtitle, dur_sec, kind, accent, action_path);
+        self.render_now(true);
+        self.sync_anim_timer();
+    }
+
+    pub(super) fn on_async_toast(&mut self) {
+        let items: Vec<AsyncToast> = self.async_rx.try_iter().collect();
+        for item in items {
+            match item {
+                AsyncToast::Show { title, body, tv_state } => {
+                    if let Some(tv_on) = tv_state {
+                        self.tv_mode_active = tv_on;
+                        self.model.gamebar.tv_mode_active = tv_on;
+                        self.model.gamebar.status_text = body.clone();
+                    }
+                    if self.settings_win.is_some() {
+                        self.push_settings_update(body.clone());
+                    }
+                    if self.model.state == IslandState::GameBar {
+                        self.render_now(false);
+                    } else {
+                        self.trigger_toast(&title, &body, 2.8);
+                    }
+                }
+                AsyncToast::ShelfZipReady { path, ok, msg } => {
+                    if ok {
+                        self.shelf.add_files(&[path], true);
+                        self.sync_shelf_items();
+                        self.model.active_tab = HubTab::Shelf;
+                        self.trigger_toast("ZIP creado", &msg, 3.0);
+                    } else {
+                        self.trigger_toast("Error ZIP", &msg, 3.0);
+                    }
+                }
+                AsyncToast::GameCoversReady(covers) => {
+                    if self.model.state == IslandState::GameBar {
+                        let mut changed = false;
+                        for (appid, art, acc) in covers {
+                            if let Some(g) = self.model.gamebar.games.iter_mut().find(|x| x.appid == appid) {
+                                g.cover = Some(art);
+                                g.accent = acc;
+                                changed = true;
+                            }
+                        }
+                        if changed {
+                            self.render_now(false);
+                        }
+                    }
+                }
+                AsyncToast::WeatherCityResolved(city_opt) => {
+                    if let Some(city) = city_opt {
+                        let label = format!("{}, {}", city.name, city.region)
+                            .trim_end_matches([',', ' '])
+                            .to_string();
+                        self.apply_resolved_weather_city(city, label);
+                    } else {
+                        self.push_settings_update("Ciudad no encontrada en Open-Meteo".into());
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn on_dpi_changed(&mut self, new_dpi: f32) {
+        self.dpi = new_dpi.max(48.0);
+        self.scale = (self.dpi / 96.0).max(0.5);
+        if let Some(ref handle) = self.dnd_handle {
+            handle.set_dpi(self.scale);
+        }
+        self.screen = primary_monitor_metrics().screen;
+        self.force_stage_geometry(self.stage_mode);
+        self.render_now(true);
+    }
+}

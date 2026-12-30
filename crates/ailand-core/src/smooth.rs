@@ -1,0 +1,263 @@
+//! Pure Rust parsers for Smooth `config.toml` (read-only), `ailand-guard` IPC state JSON,
+//! and Windows `wpndatabase.db` toast XML payloads (zero OS dependencies).
+
+use crate::json::parse_json;
+use crate::theme::ColorRgba;
+
+/// Read-only snapshot extracted from `%LOCALAPPDATA%\Smooth\config.toml`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SmoothConfigSnapshot {
+    pub accent: Option<ColorRgba>,
+    pub bar_edge: String,
+}
+
+fn parse_hex_rgb(raw: &str) -> Option<ColorRgba> {
+    let hex = raw.trim().trim_start_matches('#');
+    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let v = u32::from_str_radix(hex, 16).ok()?;
+    Some(ColorRgba::from_hex(v, 1.0))
+}
+
+fn unquote_toml_str(val: &str) -> &str {
+    let t = val.trim();
+    if let Some(s) = t.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        s
+    } else if let Some(s) = t.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
+        s
+    } else {
+        t
+    }
+}
+
+/// Parses `[look] accent` and `[bar] edge` from Smooth's `config.toml` without external crates.
+pub fn parse_smooth_config_toml(raw: &str) -> SmoothConfigSnapshot {
+    let mut snap = SmoothConfigSnapshot::default();
+    let mut section = "";
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some(sec) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            section = sec.trim();
+            continue;
+        }
+        let Some((k, v_raw)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        // Strip inline comments only outside quotes (simple path for accent/edge values).
+        let val_part = if v_raw.trim_start().starts_with('"') || v_raw.trim_start().starts_with('\'') {
+            v_raw.trim()
+        } else {
+            v_raw.split('#').next().unwrap_or("").trim()
+        };
+        let val = unquote_toml_str(val_part);
+        match (section, key) {
+            ("look", "accent") => snap.accent = parse_hex_rgb(val),
+            ("bar", "edge") => snap.bar_edge = val.to_ascii_lowercase(),
+            _ => {}
+        }
+    }
+    snap
+}
+
+/// Event types emitted by the standalone `ailand-guard.exe` companion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuardEventKind {
+    GameLaunch,
+    GameExit,
+    SmoothState,
+    GuardHeartbeat,
+}
+
+/// Parsed payload from `%LOCALAPPDATA%\AilandGuard\state.json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuardStatePayload {
+    pub seq: u64,
+    pub event: GuardEventKind,
+    pub exe: String,
+    pub smooth_running: bool,
+    pub smooth_closed_by_guard: bool,
+    pub in_game: bool,
+}
+
+/// Parses `state.json` written atomically by `ailand-guard`.
+pub fn parse_guard_state_json(raw: &str) -> Option<GuardStatePayload> {
+    let v = parse_json(raw)?;
+    let seq = v.get("seq").and_then(|x| x.as_i64()).unwrap_or(0).max(0) as u64;
+    let ev_str = v
+        .get("event")
+        .and_then(|x| x.as_str())
+        .unwrap_or("heartbeat")
+        .trim()
+        .to_ascii_lowercase();
+    let event = match ev_str.as_str() {
+        "game_launch" | "launch" | "on_launch_hook" => GuardEventKind::GameLaunch,
+        "game_exit" | "exit" | "on_exit_hook" => GuardEventKind::GameExit,
+        "smooth_state" | "smooth" => GuardEventKind::SmoothState,
+        _ => GuardEventKind::GuardHeartbeat,
+    };
+    let exe = v
+        .get("exe")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string();
+    let smooth_running = v
+        .get("smooth_running")
+        .and_then(|x| x.as_bool())
+        .unwrap_or(false);
+    let smooth_closed_by_guard = v
+        .get("smooth_closed_by_guard")
+        .and_then(|x| x.as_bool())
+        .unwrap_or(false);
+    let in_game = v.get("in_game").and_then(|x| x.as_bool()).unwrap_or(false);
+    Some(GuardStatePayload {
+        seq,
+        event,
+        exe,
+        smooth_running,
+        smooth_closed_by_guard,
+        in_game,
+    })
+}
+
+fn decode_xml_entities(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp + 1..];
+        if let Some(semi) = after.find(';') {
+            let ent = &after[..semi];
+            let decoded = match ent {
+                "amp" => Some('&'),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                _ if ent.starts_with("#x") || ent.starts_with("#X") => {
+                    u32::from_str_radix(&ent[2..], 16).ok().and_then(char::from_u32)
+                }
+                _ if ent.starts_with('#') => ent[1..].parse::<u32>().ok().and_then(char::from_u32),
+                _ => None,
+            };
+            if let Some(ch) = decoded {
+                out.push(ch);
+                rest = &after[semi + 1..];
+                continue;
+            }
+        }
+        out.push('&');
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+fn substitute_template_values(text: &str, data_values: &[(String, String)]) -> String {
+    if data_values.is_empty() || !text.contains('{') {
+        return text.to_string();
+    }
+    let mut s = text.to_string();
+    for (k, v) in data_values {
+        let token = format!("{{{k}}}");
+        if s.contains(&token) {
+            s = s.replace(&token, v);
+        }
+    }
+    s
+}
+
+/// Extracts `(title, body)` from a Windows `wpndatabase.db` toast XML payload,
+/// unescaping XML entities and substituting `{key}` placeholders from `NotificationData`.
+pub fn extract_wpn_toast_texts(xml: &str, data_values: &[(String, String)]) -> (String, String) {
+    let mut lines: Vec<String> = Vec::new();
+    let mut cursor = xml;
+    while let Some(start) = cursor.find("<text") {
+        let tag_tail = &cursor[start + 5..];
+        // Ensure `<text>` or `<text ...>`, not `<textbox>` or similar.
+        if !tag_tail
+            .as_bytes()
+            .first()
+            .is_some_and(|b| matches!(*b, b'>' | b' ' | b'\t' | b'\r' | b'\n' | b'/'))
+        {
+            cursor = tag_tail;
+            continue;
+        }
+        let Some(gt) = tag_tail.find('>') else {
+            break;
+        };
+        if gt > 0 && tag_tail.as_bytes()[gt - 1] == b'/' {
+            cursor = &tag_tail[gt + 1..];
+            continue;
+        }
+        let content_start = &tag_tail[gt + 1..];
+        let Some(end) = content_start.find("</text>") else {
+            break;
+        };
+        let raw_inner = &content_start[..end];
+        let unescaped = decode_xml_entities(raw_inner);
+        let resolved = substitute_template_values(&unescaped, data_values);
+        let trimmed = resolved.trim();
+        if !trimmed.is_empty() && lines.last().map(String::as_str) != Some(trimmed) {
+            lines.push(trimmed.to_string());
+        }
+        cursor = &content_start[end + 7..];
+    }
+    if lines.is_empty() {
+        return (String::new(), String::new());
+    }
+    let title = lines.remove(0);
+    let body = lines.join(" · ");
+    (title, body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_smooth_config_accent_and_edge() {
+        let raw = r##"
+[general]
+language = "auto"
+
+[look]
+theme = "auto"
+accent = "#fb7185"
+
+[bar]
+edge = "bottom"
+"##;
+        let snap = parse_smooth_config_toml(raw);
+        assert_eq!(snap.bar_edge, "bottom");
+        let c = snap.accent.expect("accent color");
+        assert_eq!((c.r * 255.0).round() as u8, 0xfb);
+        assert_eq!((c.g * 255.0).round() as u8, 0x71);
+        assert_eq!((c.b * 255.0).round() as u8, 0x85);
+    }
+
+    #[test]
+    fn parses_guard_state_json_variants() {
+        let raw = r#"{"seq":42,"event":"game_launch","exe":"cs2.exe","smooth_running":false,"smooth_closed_by_guard":true,"in_game":true}"#;
+        let st = parse_guard_state_json(raw).expect("valid guard json");
+        assert_eq!(st.seq, 42);
+        assert_eq!(st.event, GuardEventKind::GameLaunch);
+        assert_eq!(st.exe, "cs2.exe");
+        assert!(!st.smooth_running);
+        assert!(st.smooth_closed_by_guard);
+        assert!(st.in_game);
+    }
+
+    #[test]
+    fn extracts_wpn_toast_texts_with_entities_and_bindings() {
+        let xml = r#"<toast><visual><binding template="ToastGeneric"><text id="1">Banco &amp; Co</text><text id="2">Tu código es {otp} &lt;privado&gt;</text></binding></visual></toast>"#;
+        let vals = vec![("otp".to_string(), "482910".to_string())];
+        let (title, body) = extract_wpn_toast_texts(xml, &vals);
+        assert_eq!(title, "Banco & Co");
+        assert_eq!(body, "Tu código es 482910 <privado>");
+    }
+}

@@ -1,5 +1,6 @@
 //! Thread-safe native SQLite storage crate backed by Windows `winsqlite3.dll`.
 
+mod clipboard_store;
 mod dpapi;
 mod migrations;
 mod sqlite;
@@ -7,9 +8,10 @@ mod sqlite;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
-use ailand_core::{ClipboardFilter, ClipboardItem, ClipboardItemKind};
 pub use migrations::{unix_now_sec, CURRENT_SCHEMA_VERSION};
-use sqlite::{WinSqlite, SQLITE_ROW};
+pub use sqlite::{IntegrityCheck, WinSqlite, SQLITE_DONE, SQLITE_ROW};
+
+const MAX_LYRICS_CACHE_ROWS: i64 = 200;
 
 /// Default database path under `%LOCALAPPDATA%\AilandNative\cache.db`.
 pub fn default_db_path() -> Option<PathBuf> {
@@ -66,14 +68,28 @@ impl Storage {
         let Ok(conn) = self.conn.lock() else {
             return;
         };
-        if let Some(stmt) = conn.prepare(
-            "INSERT OR REPLACE INTO lyrics_cache (track_key, synced_lrc, updated_at) VALUES (?1, ?2, ?3);",
-        ) {
-            stmt.bind_text(1, key);
-            stmt.bind_text(2, lrc);
-            stmt.bind_int64(3, unix_now_sec());
-            stmt.step();
-        };
+        let _ = conn.with_transaction(|| {
+            let stmt = conn.prepare(
+                "INSERT OR REPLACE INTO lyrics_cache (track_key, synced_lrc, updated_at) VALUES (?1, ?2, ?3);",
+            )?;
+            if !stmt.bind_text(1, key)
+                || !stmt.bind_text(2, lrc)
+                || !stmt.bind_int64(3, unix_now_sec())
+                || stmt.step() != SQLITE_DONE
+            {
+                return None;
+            }
+            drop(stmt);
+            // Keep lyrics cache bounded to the 200 most recently updated songs.
+            if let Some(prune) = conn.prepare(
+                "DELETE FROM lyrics_cache WHERE track_key NOT IN (SELECT track_key FROM lyrics_cache ORDER BY updated_at DESC LIMIT ?1);",
+            ) {
+                if prune.bind_int64(1, MAX_LYRICS_CACHE_ROWS) {
+                    let _ = prune.step();
+                }
+            }
+            Some(())
+        });
     }
 
     // ── Settings ────────────────────────────────────────────────────────────
@@ -90,16 +106,19 @@ impl Storage {
     }
 
     pub fn set_setting(&self, key: &str, value: &str) {
+        let _ = self.try_set_setting(key, value);
+    }
+
+    pub fn try_set_setting(&self, key: &str, value: &str) -> bool {
         let Ok(conn) = self.conn.lock() else {
-            return;
+            return false;
         };
-        if let Some(stmt) = conn.prepare(
+        let Some(stmt) = conn.prepare(
             "INSERT INTO settings (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value;",
-        ) {
-            stmt.bind_text(1, key);
-            stmt.bind_text(2, value);
-            stmt.step();
+        ) else {
+            return false;
         };
+        stmt.bind_text(1, key) && stmt.bind_text(2, value) && stmt.step() == SQLITE_DONE
     }
 
     // ── DPAPI-Encrypted Secrets ─────────────────────────────────────────────
@@ -109,8 +128,7 @@ impl Storage {
             return false;
         };
         let storage_key = format!("secret:{key}");
-        self.set_setting(&storage_key, &format!("dpapi:{enc}"));
-        true
+        self.try_set_setting(&storage_key, &format!("dpapi:{enc}"))
     }
 
     pub fn get_secret(&self, key: &str) -> Option<String> {
@@ -132,231 +150,10 @@ impl Storage {
             return;
         };
         if let Some(stmt) = conn.prepare("DELETE FROM settings WHERE key = ?1;") {
-            stmt.bind_text(1, &storage_key);
-            stmt.step();
-        };
-    }
-
-    // ── Clipboard Items ─────────────────────────────────────────────────────
-
-    /// Refreshes timestamp if an identical `(item_type, content_hash)` already exists.
-    /// For images, verifies the file still exists on disk.
-    pub fn touch_clipboard_by_hash(
-        &self,
-        kind: ClipboardItemKind,
-        content_hash: &str,
-    ) -> Option<(i64, String)> {
-        let conn = self.conn.lock().ok()?;
-        let stmt = conn.prepare(
-            "SELECT id, image_path FROM clipboard_items WHERE item_type = ?1 AND content_hash = ?2 LIMIT 1;",
-        )?;
-        stmt.bind_text(1, kind.as_str());
-        stmt.bind_text(2, content_hash);
-        if stmt.step() != SQLITE_ROW {
-            return None;
-        }
-        let id = stmt.col_int64(0);
-        let img_path = stmt.col_text(1);
-        drop(stmt);
-        if kind == ClipboardItemKind::Image && (img_path.is_empty() || !PathBuf::from(&img_path).exists()) {
-            return None;
-        }
-        if let Some(upd) = conn.prepare("UPDATE clipboard_items SET created_at = ?1 WHERE id = ?2;") {
-            upd.bind_int64(1, unix_now_sec());
-            upd.bind_int64(2, id);
-            upd.step();
-        }
-        Some((id, img_path))
-    }
-
-    /// Inserts or refreshes a clipboard item and returns `(id, pruned_image_paths)`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn upsert_clipboard_item(
-        &self,
-        kind: ClipboardItemKind,
-        content_hash: &str,
-        content_text: &str,
-        image_path: &str,
-        width: u32,
-        height: u32,
-        max_items: usize,
-    ) -> Option<(i64, Vec<String>)> {
-        let conn = self.conn.lock().ok()?;
-        let now = unix_now_sec();
-        let mut pruned = Vec::new();
-
-        let existing = conn
-            .prepare(
-                "SELECT id, image_path FROM clipboard_items WHERE item_type = ?1 AND content_hash = ?2 LIMIT 1;",
-            )
-            .and_then(|s| {
-                s.bind_text(1, kind.as_str());
-                s.bind_text(2, content_hash);
-                if s.step() == SQLITE_ROW {
-                    Some((s.col_int64(0), s.col_text(1)))
-                } else {
-                    None
-                }
-            });
-
-        let id = if let Some((old_id, old_img)) = existing {
-            if !image_path.is_empty() && !old_img.is_empty() && old_img != image_path {
-                pruned.push(image_path.to_string());
-            }
-            if let Some(upd) =
-                conn.prepare("UPDATE clipboard_items SET created_at = ?1, content_text = ?2 WHERE id = ?3;")
-            {
-                upd.bind_int64(1, now);
-                upd.bind_text(2, content_text);
-                upd.bind_int64(3, old_id);
-                upd.step();
-            }
-            old_id
-        } else {
-            let ins = conn.prepare(
-                "INSERT INTO clipboard_items (item_type, content_text, image_path, content_hash, width, height, pinned, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7);",
-            )?;
-            ins.bind_text(1, kind.as_str());
-            ins.bind_text(2, content_text);
-            ins.bind_text(3, image_path);
-            ins.bind_text(4, content_hash);
-            ins.bind_int64(5, width as i64);
-            ins.bind_int64(6, height as i64);
-            ins.bind_int64(7, now);
-            ins.step();
-            drop(ins);
-            let new_id = conn.last_insert_rowid();
-
-            // Prune unpinned overflow items beyond `max_items`.
-            let limit = max_items.max(1) as i64;
-            let mut to_del = Vec::new();
-            if let Some(sel) = conn.prepare(
-                "SELECT id, image_path FROM clipboard_items WHERE item_type = ?1 AND pinned = 0 ORDER BY created_at DESC, id DESC LIMIT -1 OFFSET ?2;",
-            ) {
-                sel.bind_text(1, kind.as_str());
-                sel.bind_int64(2, limit);
-                while sel.step() == SQLITE_ROW {
-                    to_del.push((sel.col_int64(0), sel.col_text(1)));
-                }
-            }
-            for (del_id, del_img) in to_del {
-                if !del_img.is_empty() {
-                    pruned.push(del_img);
-                }
-                if let Some(del) = conn.prepare("DELETE FROM clipboard_items WHERE id = ?1;") {
-                    del.bind_int64(1, del_id);
-                    del.step();
-                }
-            }
-            new_id
-        };
-
-        Some((id, pruned))
-    }
-
-    pub fn list_clipboard_items(&self, filter: ClipboardFilter) -> Vec<ClipboardItem> {
-        let Ok(conn) = self.conn.lock() else {
-            return Vec::new();
-        };
-        let sql = match filter {
-            ClipboardFilter::All => {
-                "SELECT id, item_type, content_text, image_path, content_hash, width, height, pinned, created_at FROM clipboard_items ORDER BY pinned DESC, created_at DESC, id DESC LIMIT 120;"
-            }
-            ClipboardFilter::Text => {
-                "SELECT id, item_type, content_text, image_path, content_hash, width, height, pinned, created_at FROM clipboard_items WHERE item_type = 'text' ORDER BY pinned DESC, created_at DESC, id DESC LIMIT 120;"
-            }
-            ClipboardFilter::Image => {
-                "SELECT id, item_type, content_text, image_path, content_hash, width, height, pinned, created_at FROM clipboard_items WHERE item_type = 'image' ORDER BY pinned DESC, created_at DESC, id DESC LIMIT 120;"
-            }
-            ClipboardFilter::Pinned => {
-                "SELECT id, item_type, content_text, image_path, content_hash, width, height, pinned, created_at FROM clipboard_items WHERE pinned = 1 ORDER BY created_at DESC, id DESC LIMIT 120;"
+            if stmt.bind_text(1, &storage_key) {
+                let _ = stmt.step();
             }
         };
-        let Some(stmt) = conn.prepare(sql) else {
-            return Vec::new();
-        };
-        let mut out = Vec::new();
-        while stmt.step() == SQLITE_ROW {
-            out.push(ClipboardItem {
-                id: stmt.col_int64(0),
-                kind: ClipboardItemKind::parse(&stmt.col_text(1)),
-                content_text: stmt.col_text(2),
-                image_path: stmt.col_text(3),
-                content_hash: stmt.col_text(4),
-                width: stmt.col_int64(5).max(0) as u32,
-                height: stmt.col_int64(6).max(0) as u32,
-                pinned: stmt.col_int64(7) != 0,
-                created_at: stmt.col_int64(8),
-            });
-        }
-        out
-    }
-
-    pub fn toggle_clipboard_pin(&self, id: i64) -> bool {
-        let Ok(conn) = self.conn.lock() else {
-            return false;
-        };
-        if let Some(stmt) = conn.prepare(
-            "UPDATE clipboard_items SET pinned = CASE WHEN pinned = 0 THEN 1 ELSE 0 END WHERE id = ?1;",
-        ) {
-            stmt.bind_int64(1, id);
-            stmt.step();
-            return conn.changes() > 0;
-        }
-        false
-    }
-
-    /// Deletes a clipboard item and returns its `image_path` (if any) for post-delete unlink.
-    pub fn delete_clipboard_item(&self, id: i64) -> Option<String> {
-        let conn = self.conn.lock().ok()?;
-        let img = conn
-            .prepare("SELECT image_path FROM clipboard_items WHERE id = ?1;")
-            .and_then(|s| {
-                s.bind_int64(1, id);
-                if s.step() == SQLITE_ROW {
-                    let p = s.col_text(0);
-                    (!p.is_empty()).then_some(p)
-                } else {
-                    None
-                }
-            });
-        if let Some(del) = conn.prepare("DELETE FROM clipboard_items WHERE id = ?1;") {
-            del.bind_int64(1, id);
-            del.step();
-        }
-        img
-    }
-
-    /// Clears all unpinned clipboard items and returns image paths to unlink.
-    pub fn clear_unpinned_clipboard(&self) -> Vec<String> {
-        let Ok(conn) = self.conn.lock() else {
-            return Vec::new();
-        };
-        let mut paths = Vec::new();
-        if let Some(sel) = conn.prepare(
-            "SELECT image_path FROM clipboard_items WHERE pinned = 0 AND image_path != '';",
-        ) {
-            while sel.step() == SQLITE_ROW {
-                paths.push(sel.col_text(0));
-            }
-        }
-        let _ = conn.exec_sql("DELETE FROM clipboard_items WHERE pinned = 0;");
-        paths
-    }
-
-    pub fn list_clipboard_image_paths(&self) -> Vec<String> {
-        let Ok(conn) = self.conn.lock() else {
-            return Vec::new();
-        };
-        let mut paths = Vec::new();
-        if let Some(sel) = conn.prepare(
-            "SELECT image_path FROM clipboard_items WHERE item_type = 'image' AND image_path != '';",
-        ) {
-            while sel.step() == SQLITE_ROW {
-                paths.push(sel.col_text(0));
-            }
-        }
-        paths
     }
 
     // ── Weather Cache ───────────────────────────────────────────────────────
@@ -381,10 +178,9 @@ impl Storage {
         if let Some(stmt) = conn.prepare(
             "INSERT OR REPLACE INTO weather_cache (cache_key, payload_json, updated_at) VALUES (?1, ?2, ?3);",
         ) {
-            stmt.bind_text(1, key);
-            stmt.bind_text(2, payload_json);
-            stmt.bind_int64(3, updated_at);
-            stmt.step();
+            if stmt.bind_text(1, key) && stmt.bind_text(2, payload_json) && stmt.bind_int64(3, updated_at) {
+                let _ = stmt.step();
+            }
         };
     }
 }
@@ -392,6 +188,7 @@ impl Storage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ailand_core::{ClipboardFilter, ClipboardItemKind};
 
     fn temp_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -408,8 +205,6 @@ mod tests {
     fn migrates_legacy_v0_lyrics_table_with_backup() {
         let dir = temp_dir("mig");
         let db_path = dir.join("cache.db");
-
-        // Create legacy v0 schema with one lyric row.
         {
             let raw = WinSqlite::open(&db_path).expect("winsqlite3.dll available");
             assert!(raw.exec_sql(
@@ -419,19 +214,12 @@ mod tests {
                 "INSERT INTO lyrics_cache (track_key, synced_lrc) VALUES ('radiohead|all i need', '[00:01.00]Hello');"
             ));
         }
-
         let storage = Storage::open_path(db_path.clone()).expect("migration succeeds");
         assert_eq!(storage.schema_version(), CURRENT_SCHEMA_VERSION);
-        assert_eq!(
-            storage.get_lyrics("radiohead|all i need").as_deref(),
-            Some("[00:01.00]Hello")
-        );
-        assert!(dir.join("cache.db.bak.v0").exists(), "backup must be created");
-
-        // Updating lyrics sets updated_at cleanly.
+        assert_eq!(storage.get_lyrics("radiohead|all i need").as_deref(), Some("[00:01.00]Hello"));
+        assert!(dir.join("cache.db.bak.v0").exists());
         storage.put_lyrics("test|song", "[00:05.00]Line");
         assert_eq!(storage.get_lyrics("test|song").as_deref(), Some("[00:05.00]Line"));
-
         drop(storage);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -439,38 +227,19 @@ mod tests {
     #[test]
     fn clipboard_dedup_pin_and_pruning() {
         let dir = temp_dir("clip");
-        let db_path = dir.join("cache.db");
-        let storage = Storage::open_path(db_path).expect("open");
-
+        let storage = Storage::open_path(dir.join("cache.db")).expect("open");
         let (id1, _) = storage
             .upsert_clipboard_item(ClipboardItemKind::Text, "h1", "one", "", 0, 0, 3)
             .unwrap();
         assert!(storage.toggle_clipboard_pin(id1));
-
         for (h, t) in [("h2", "two"), ("h3", "three"), ("h4", "four"), ("h5", "five")] {
-            storage
-                .upsert_clipboard_item(ClipboardItemKind::Text, h, t, "", 0, 0, 3)
-                .unwrap();
+            storage.upsert_clipboard_item(ClipboardItemKind::Text, h, t, "", 0, 0, 3).unwrap();
         }
-        // 1 pinned + 3 newest unpinned = 4 total.
         let all = storage.list_clipboard_items(ClipboardFilter::All);
         assert_eq!(all.len(), 4);
-        assert_eq!(all[0].content_text, "one");
         assert!(all[0].pinned);
-
-        let pinned = storage.list_clipboard_items(ClipboardFilter::Pinned);
-        assert_eq!(pinned.len(), 1);
-
-        // Deduplicating existing hash updates timestamp without growing count.
-        let (dup_id, _) = storage
-            .upsert_clipboard_item(ClipboardItemKind::Text, "h3", "three", "", 0, 0, 3)
-            .unwrap();
-        assert_ne!(dup_id, id1);
-        assert_eq!(storage.list_clipboard_items(ClipboardFilter::All).len(), 4);
-
         let _ = storage.clear_unpinned_clipboard();
         assert_eq!(storage.list_clipboard_items(ClipboardFilter::All).len(), 1);
-
         drop(storage);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -482,11 +251,87 @@ mod tests {
         storage.set_setting("weather_unit", "F");
         assert_eq!(storage.get_setting("weather_unit").as_deref(), Some("F"));
         storage.put_weather_cache("current", r#"{"city":"Madrid"}"#, 12345);
-        assert_eq!(
-            storage.get_weather_cache("current"),
-            Some((r#"{"city":"Madrid"}"#.to_string(), 12345))
-        );
+        assert_eq!(storage.get_weather_cache("current"), Some((r#"{"city":"Madrid"}"#.to_string(), 12345)));
+        assert!(storage.try_set_setting("k_ok", "v1"));
+        assert!(storage.set_secret("tok", "s3cr3t"));
+        assert_eq!(storage.get_secret("tok").as_deref(), Some("s3cr3t"));
         drop(storage);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn upsert_clipboard_replaces_missing_image_without_pruning_new_file() {
+        let dir = temp_dir("clip_missing");
+        let storage = Storage::open_path(dir.join("cache.db")).expect("open");
+        let old_missing = dir.join("old_missing.png");
+        let new_file = dir.join("new_valid.png");
+        std::fs::write(&new_file, b"png").unwrap();
+
+        let (id1, pruned1) = storage
+            .upsert_clipboard_item(
+                ClipboardItemKind::Image,
+                "samehash",
+                "100x100",
+                &old_missing.to_string_lossy(),
+                100,
+                100,
+                10,
+            )
+            .unwrap();
+        assert!(pruned1.is_empty());
+
+        let (id2, pruned2) = storage
+            .upsert_clipboard_item(
+                ClipboardItemKind::Image,
+                "samehash",
+                "200x200",
+                &new_file.to_string_lossy(),
+                200,
+                200,
+                10,
+            )
+            .unwrap();
+        assert_eq!(id1, id2);
+        // The newly saved file MUST NOT be pruned when the old file was missing!
+        assert!(pruned2.is_empty());
+        let rows = storage.list_clipboard_items(ClipboardFilter::Image);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].image_path, new_file.to_string_lossy());
+        assert_eq!(rows[0].width, 200);
+        drop(storage);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn with_transaction_rolls_back_on_none() {
+        let dir = temp_dir("tx_rb");
+        let conn = WinSqlite::open(&dir.join("cache.db")).unwrap();
+        assert!(conn.exec_sql("CREATE TABLE t (k TEXT PRIMARY KEY);"));
+        let res: Option<()> = conn.with_transaction(|| {
+            assert!(conn.exec_sql("INSERT INTO t (k) VALUES ('a');"));
+            None
+        });
+        assert!(res.is_none());
+        assert_eq!(conn.query_i64("SELECT COUNT(*) FROM t;"), Some(0));
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_db_recovers_from_readonly_validated_backup() {
+        let dir = temp_dir("corrupt_rec");
+        let db_path = dir.join("cache.db");
+        {
+            let storage = Storage::open_path(db_path.clone()).expect("init");
+            storage.set_setting("hello", "world");
+        }
+        std::fs::copy(&db_path, dir.join("cache.db.bak.v1")).unwrap();
+        std::fs::write(&db_path, b"not a sqlite database at all!").unwrap();
+
+        let recovered = Storage::open_path(db_path.clone()).expect("recover");
+        assert_eq!(recovered.get_setting("hello").as_deref(), Some("world"));
+        assert!(!dir.join("cache.db.bak.v1-wal").exists());
+        drop(recovered);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

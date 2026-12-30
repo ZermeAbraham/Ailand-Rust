@@ -1,5 +1,5 @@
 //! Productivity controllers: Clipboard (`WM_CLIPBOARDUPDATE`), OLE Drag & Drop Shelf,
-//! lazy Open-Meteo Weather, and tab activation/actions.
+//! and tab activation/actions. Weather logic lives in `weather_ctl.rs`.
 
 use std::path::Path;
 use std::sync::mpsc;
@@ -19,7 +19,7 @@ use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 use crate::dnd::{register_drop_target, revoke_drop_target, DropEvent};
 use crate::telemetry::local_time_hhmm;
 
-use super::{AppState, AsyncToast, WM_APP_ASYNC_TOAST, WM_APP_DND, WM_APP_WEATHER};
+use super::{AppState, AsyncToast, WM_APP_ASYNC_TOAST, WM_APP_DND};
 
 impl AppState {
     pub(super) fn enable_productivity_hooks(&mut self) {
@@ -27,50 +27,41 @@ impl AppState {
     }
 
     pub(super) fn sync_productivity_hooks(&mut self) {
-        let want_clip = self.model.settings.mod_clipboard && !self.demo_mode;
+        let want_clip = self.model.effective_mod_clipboard() && !self.demo_mode;
         if want_clip && !self.clip_listener_added {
-            unsafe {
-                self.clip_listener_added = AddClipboardFormatListener(self.hwnd).is_ok();
-            }
+            unsafe { self.clip_listener_added = AddClipboardFormatListener(self.hwnd).is_ok(); }
         } else if !want_clip && self.clip_listener_added {
-            unsafe {
-                let _ = RemoveClipboardFormatListener(self.hwnd);
-            }
+            unsafe { let _ = RemoveClipboardFormatListener(self.hwnd); }
             self.clip_listener_added = false;
         }
 
         let want_shelf = self.model.settings.mod_shelf && !self.demo_mode;
         if want_shelf && !self.drop_target_added {
             let (tx, rx) = mpsc::channel();
-            if register_drop_target(
-                self.hwnd,
-                WM_APP_DND,
-                self.scale,
-                tx,
-                Arc::clone(&self.outgoing_drag),
-            )
-            .is_ok()
-            {
+            if let Ok(handle) = register_drop_target(
+                self.hwnd, WM_APP_DND, self.scale, tx, Arc::clone(&self.outgoing_drag),
+            ) {
                 self.dnd_rx = Some(rx);
+                self.dnd_handle = Some(handle);
                 self.drop_target_added = true;
             }
         } else if !want_shelf && self.drop_target_added {
             revoke_drop_target(self.hwnd);
             self.dnd_rx = None;
+            self.dnd_handle = None;
             self.drop_target_added = false;
         }
     }
 
     pub(super) fn disable_productivity_hooks(&mut self) {
         if self.clip_listener_added {
-            unsafe {
-                let _ = RemoveClipboardFormatListener(self.hwnd);
-            }
+            unsafe { let _ = RemoveClipboardFormatListener(self.hwnd); }
             self.clip_listener_added = false;
         }
         if self.drop_target_added {
             revoke_drop_target(self.hwnd);
             self.dnd_rx = None;
+            self.dnd_handle = None;
             self.drop_target_added = false;
         }
     }
@@ -80,11 +71,16 @@ impl AppState {
             return;
         }
         if let Some(db) = self.ensure_storage() {
-            let items = self.clipboard.list_items(&db, self.model.clipboard_filter);
+            let mut items = self.clipboard.list_items(&db, self.model.clipboard_filter);
+            let q = self.model.clipboard_search.trim().to_ascii_lowercase();
+            if !q.is_empty() {
+                items.retain(|it| it.content_text.to_ascii_lowercase().contains(&q));
+            }
             let max_scroll = items.len().saturating_sub(CLIPBOARD_VISIBLE_ROWS);
             self.model.clipboard_scroll = self.model.clipboard_scroll.min(max_scroll);
             self.model.clipboard_items = items;
         }
+        self.sync_clipboard_thumbs();
     }
 
     pub(super) fn sync_shelf_items(&mut self) {
@@ -95,10 +91,18 @@ impl AppState {
     }
 
     pub(super) fn activate_tab(&mut self, tab: HubTab) {
+        let prev = self.model.active_tab;
         self.model.active_tab = tab;
         self.model.hovered_action = None;
+        if prev == HubTab::Clipboard && tab != HubTab::Clipboard {
+            self.render.clear_clip_thumbs();
+            if self.model.clipboard_search_active {
+                self.set_clipboard_search_focus(false);
+            }
+        }
         match tab {
             HubTab::Clipboard => {
+                self.check_incognito_expiry();
                 self.reload_clipboard_list();
             }
             HubTab::Shelf => {
@@ -106,65 +110,38 @@ impl AppState {
                     self.sync_shelf_items();
                 }
             }
-            HubTab::Weather => {
-                if !self.demo_mode {
-                    if let Some(db) = self.ensure_storage() {
-                        let (cached, unit) = self.weather.load_from_storage(&db);
-                        self.model.weather_unit = unit;
-                        if self.model.weather.is_none() {
-                            self.model.weather = cached;
-                        }
-                        let (clock, _) = local_time_hhmm();
-                        let started = self.weather.refresh_if_needed(
-                            Some(db),
-                            clock,
-                            self.hwnd.0 as isize,
-                            WM_APP_WEATHER,
-                            false,
-                        );
-                        if started {
-                            self.model.weather_loading = true;
-                        }
-                    }
-                }
-            }
+            HubTab::Weather => self.activate_weather_tab(),
+            HubTab::Discord => self.sync_discord_tab_visibility(),
             HubTab::Home => {}
         }
     }
 
     pub(super) fn on_clipboard_update_msg(&mut self) {
-        if !self.clipboard.is_incognito()
-            && self.model.settings.mod_clipboard
-            && !self.demo_mode
-        {
+        self.check_incognito_expiry();
+        if !self.clipboard.is_incognito() && self.model.effective_mod_clipboard() && !self.demo_mode {
             self.arm_clipboard_debounce();
         }
     }
 
     pub(super) fn on_clipboard_captured(&mut self) {
-        if self.demo_mode || !self.model.settings.mod_clipboard || self.clipboard.is_incognito() {
+        if self.demo_mode || !self.model.effective_mod_clipboard() || self.clipboard.is_incognito() {
             return;
         }
+        let max_texts = self.model.settings.clipboard_max_texts;
+        let max_images = self.model.settings.clipboard_max_images;
         if let Some(db) = self.ensure_storage() {
-            if let Some(item) = self.clipboard.capture_from_os_clipboard(self.hwnd, &db) {
+            if let Some(item) = self
+                .clipboard
+                .capture_from_os_clipboard(self.hwnd, &db, max_texts, max_images)
+            {
                 self.model.recent_clip = Some(item);
                 if self.model.state == IslandState::Expanded && !self.model.in_game_hidden {
                     if self.model.active_tab == HubTab::Clipboard {
                         self.reload_clipboard_list();
                     }
-                    let _ = self.render.render(&self.model, false);
+                    self.render_now(false);
                 }
             }
-        }
-    }
-
-    pub(super) fn on_weather_update(&mut self) {
-        let (snap, loading, err) = self.weather.state();
-        self.model.weather = snap;
-        self.model.weather_loading = loading;
-        self.model.weather_error = err;
-        if self.model.state == IslandState::Expanded && !self.model.in_game_hidden {
-            let _ = self.render.render(&self.model, false);
         }
     }
 
@@ -199,8 +176,7 @@ impl AppState {
                 }
                 DropEvent::DropFiles(paths, x, y) => {
                     self.cancel_drag_open_timer();
-                    let added = self.shelf.add_files(&paths, false);
-                    if added > 0 {
+                    if self.shelf.add_files(&paths, false) > 0 {
                         self.finish_drop(x, y);
                     } else {
                         self.model.drag_active = false;
@@ -232,7 +208,7 @@ impl AppState {
         }
         if dirty {
             self.sync_anim_timer();
-            let _ = self.render.render(&self.model, false);
+            self.render_now(false);
         }
     }
 
@@ -242,6 +218,7 @@ impl AppState {
         self.model.active_tab = HubTab::Shelf;
         self.model.trigger_drop_burst(Some((x, y)));
         if self.model.state != IslandState::Expanded {
+            self.leave_active_modal_state(IslandState::Expanded);
             self.ensure_stage_mode(StageMode::FullStage);
             self.model.transition_to(IslandState::Expanded);
         }
@@ -252,11 +229,7 @@ impl AppState {
         let added = match item.kind {
             ClipboardItemKind::Image => {
                 let p = Path::new(&item.image_path);
-                if p.exists() {
-                    self.shelf.add_files(&[p.to_path_buf()], true) > 0
-                } else {
-                    false
-                }
+                if p.exists() { self.shelf.add_files(&[p.to_path_buf()], true) > 0 } else { false }
             }
             ClipboardItemKind::Text => self.shelf.add_text_snippet(&item.content_text).is_some(),
         };
@@ -286,18 +259,14 @@ impl AppState {
                     let _ = self.send_clip_item_to_shelf(&item);
                 }
             }
-            ExpandedAction::HomeDismissRecentClip => {
-                self.model.recent_clip = None;
-            }
+            ExpandedAction::HomeDismissRecentClip => self.model.recent_clip = None,
             ExpandedAction::ClipSetFilter(filter) => {
                 self.model.clipboard_filter = filter;
                 self.model.clipboard_scroll = 0;
                 self.reload_clipboard_list();
             }
-            ExpandedAction::ClipToggleIncognito => {
-                let incog = self.clipboard.toggle_incognito();
-                self.model.clipboard_incognito = incog;
-            }
+            ExpandedAction::ClipToggleSearch => self.toggle_clipboard_search(),
+            ExpandedAction::ClipToggleIncognito => self.cycle_clipboard_incognito(),
             ExpandedAction::ClipClearUnpinned => {
                 if self.demo_mode {
                     self.model.clipboard_items.retain(|i| i.pinned);
@@ -345,65 +314,20 @@ impl AppState {
                 }
             }
             ExpandedAction::ShelfDragAll => {
-                if self.shelf.items.is_empty() {
-                    self.trigger_toast("Estante", "No hay elementos para arrastrar", 1.8);
+                let msg = if self.shelf.items.is_empty() {
+                    "No hay elementos para arrastrar"
                 } else {
-                    self.trigger_toast(
-                        "Arrastrar todo",
-                        "Mantén pulsado «Todo» y arrástralo hacia una carpeta o app",
-                        2.2,
-                    );
-                }
+                    "Mantén pulsado «Todo» y arrástralo hacia una carpeta o app"
+                };
+                self.trigger_toast("Estante", msg, 2.0);
             }
-            ExpandedAction::ShelfCompressZip => {
-                let paths = self.shelf.existing_paths();
-                if paths.is_empty() {
-                    self.trigger_toast("Estante", "Añade archivos primero para crear un ZIP", 2.0);
-                } else if let Some(out_zip) = self.shelf.next_zip_output_path(&local_time_hhmm().0) {
-                    self.zip_cancel.store(false, std::sync::atomic::Ordering::Relaxed);
-                    let cancel = Arc::clone(&self.zip_cancel);
-                    let tx = self.async_tx.clone();
-                    let hwnd_raw = self.hwnd.0 as isize;
-                    self.trigger_toast("Estante", "Comprimiendo (máx 256 MB / 1500 archivos)…", 2.0);
-                    let _ = std::thread::Builder::new()
-                        .name("ailand-shelf-zip".into())
-                        .stack_size(256 * 1024)
-                        .spawn(move || {
-                            let res = compress_paths_to_zip(&paths, &out_zip, &cancel);
-                            let msg = match res {
-                                Ok(n) => AsyncToast::ShelfZipReady {
-                                    path: out_zip,
-                                    ok: true,
-                                    msg: format!("ZIP creado con {n} elemento(s)"),
-                                },
-                                Err(e) => AsyncToast::ShelfZipReady {
-                                    path: out_zip,
-                                    ok: false,
-                                    msg: e,
-                                },
-                            };
-                            let _ = tx.send(msg);
-                            unsafe {
-                                let _ = PostMessageW(
-                                    Some(HWND(hwnd_raw as *mut _)),
-                                    WM_APP_ASYNC_TOAST,
-                                    WPARAM(0),
-                                    LPARAM(0),
-                                );
-                            }
-                        });
-                }
-            }
+            ExpandedAction::ShelfCompressZip => self.spawn_shelf_zip(),
             ExpandedAction::ShelfPaste => {
                 if let Some(data) = ClipboardService::read_clipboard_for_shelf(self.hwnd) {
                     let added = match data {
                         ShelfPasteData::Files(paths) => self.shelf.add_files(&paths, false) > 0,
-                        ShelfPasteData::ImagePng(png) => {
-                            self.shelf.add_png_image(&png, "Pegado").is_some()
-                        }
-                        ShelfPasteData::Text(text) => {
-                            self.shelf.add_text_snippet(&text).is_some()
-                        }
+                        ShelfPasteData::ImagePng(png) => self.shelf.add_png_image(&png, "Pegado").is_some(),
+                        ShelfPasteData::Text(text) => self.shelf.add_text_snippet(&text).is_some(),
                     };
                     if added {
                         self.demo_mode = false;
@@ -429,32 +353,40 @@ impl AppState {
                     self.sync_shelf_items();
                 }
             }
+            ExpandedAction::ShelfExtractZip(vis_idx) => self.spawn_shelf_unzip(vis_idx),
             ExpandedAction::ShelfTile(_) => {}
-            ExpandedAction::WeatherToggleUnit => {
-                let next = self.model.weather_unit.toggle();
-                self.model.weather_unit = next;
-                if !self.demo_mode {
-                    if let Some(db) = self.ensure_storage() {
-                        self.weather.save_unit(&db, next);
-                    }
-                }
-            }
-            ExpandedAction::WeatherRefresh => {
-                self.demo_mode = false;
-                let db = self.ensure_storage();
-                let (clock, _) = local_time_hhmm();
-                if self.weather.refresh_if_needed(
-                    db,
-                    clock,
-                    self.hwnd.0 as isize,
-                    WM_APP_WEATHER,
-                    true,
-                ) {
-                    self.model.weather_loading = true;
-                }
-            }
-            _ => return false,
+            other => return self.handle_weather_action(other),
         }
         true
+    }
+
+    fn spawn_shelf_zip(&mut self) {
+        let paths = self.shelf.existing_paths();
+        if paths.is_empty() {
+            self.trigger_toast("Estante", "Añade archivos primero para crear un ZIP", 2.0);
+            return;
+        }
+        if let Some(out_zip) = self.shelf.next_zip_output_path(&local_time_hhmm().0) {
+            self.zip_cancel.store(false, std::sync::atomic::Ordering::Relaxed);
+            let cancel = Arc::clone(&self.zip_cancel);
+            let tx = self.async_tx.clone();
+            let hwnd_raw = self.hwnd.0 as isize;
+            self.trigger_toast("Estante", "Comprimiendo (máx 1 GB / 5000 archivos)…", 2.0);
+            let _ = std::thread::Builder::new()
+                .name("ailand-shelf-zip".into())
+                .stack_size(256 * 1024)
+                .spawn(move || {
+                    let msg = match compress_paths_to_zip(&paths, &out_zip, &cancel) {
+                        Ok(n) => AsyncToast::ShelfZipReady { path: out_zip, ok: true, msg: format!("ZIP creado con {n} elemento(s)") },
+                        Err(e) => AsyncToast::ShelfZipReady { path: out_zip, ok: false, msg: e },
+                    };
+                    let _ = tx.send(msg);
+                    unsafe {
+                        let _ = PostMessageW(
+                            Some(HWND(hwnd_raw as *mut _)), WM_APP_ASYNC_TOAST, WPARAM(0), LPARAM(0),
+                        );
+                    }
+                });
+        }
     }
 }

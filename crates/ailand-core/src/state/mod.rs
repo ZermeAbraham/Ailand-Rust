@@ -102,6 +102,7 @@ pub struct QuickAskModel {
     pub local_hits: Vec<QuickAskHit>,
     pub selected_hit: usize,
     pub ai_text: String,
+    pub ai_scroll: f32,
     pub ai_loading: bool,
     pub ai_error: String,
     pub status: String,
@@ -123,6 +124,7 @@ impl QuickAskModel {
         self.selected_hit = 0;
         self.ai_text.clear();
         self.ai_text.shrink_to_fit();
+        self.ai_scroll = 0.0;
         self.ai_loading = false;
         self.ai_error.clear();
         self.ai_error.shrink_to_fit();

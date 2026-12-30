@@ -54,10 +54,10 @@ pub const SPRING_HOVER: SpringParams = SpringParams {
     damping: 32.0,
 };
 
-/// Smooth, critically-damped width glide when switching between lyric verses.
+/// Smooth, critically-damped organic width glide when switching between lyric verses.
 pub const SPRING_LYRIC_GLIDE: SpringParams = SpringParams {
-    stiffness: 260.0,
-    damping: 29.0,
+    stiffness: 185.0,
+    damping: 27.2,
 };
 
 /// Scalar damped spring.
@@ -78,21 +78,32 @@ impl Spring1D {
     }
 
     pub fn snap(&mut self, value: f32) {
+        if !value.is_finite() {
+            return;
+        }
         self.value = value;
         self.target = value;
         self.velocity = 0.0;
     }
 
     pub fn set_target(&mut self, target: f32) {
+        if !target.is_finite() {
+            return;
+        }
         self.target = target;
     }
 
     /// Advances the spring using semi-implicit Euler integration with sub-stepping.
     pub fn step(&mut self, dt_sec: f32, params: SpringParams) {
-        let clamped_dt = dt_sec.clamp(0.0, MAX_DT_SEC);
-        if clamped_dt <= 0.0 {
+        if !dt_sec.is_finite() || dt_sec <= 0.0 {
             return;
         }
+        if !self.value.is_finite() || !self.velocity.is_finite() {
+            self.value = if self.target.is_finite() { self.target } else { 0.0 };
+            self.velocity = 0.0;
+            return;
+        }
+        let clamped_dt = dt_sec.min(MAX_DT_SEC);
         // Two sub-steps keep high-stiffness springs rock-solid at any refresh rate.
         let sub_steps = 2;
         let h = clamped_dt / sub_steps as f32;
@@ -199,5 +210,27 @@ impl SpringRect {
             && self.w.is_settled(0.20, 0.40)
             && self.h.is_settled(0.20, 0.40)
             && self.radius.is_settled(0.15, 0.35)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spring_ignores_nan_and_inf_and_recovers() {
+        let mut s = Spring1D::new(10.0);
+        s.set_target(f32::NAN);
+        s.set_target(f32::INFINITY);
+        assert_eq!(s.target, 10.0);
+        s.snap(f32::NAN);
+        assert_eq!(s.value, 10.0);
+        s.step(f32::NAN, SPRING_EXPAND);
+        s.step(f32::INFINITY, SPRING_EXPAND);
+        assert!(s.value.is_finite() && s.velocity.is_finite());
+        s.value = f32::NAN;
+        s.step(1.0 / 60.0, SPRING_EXPAND);
+        assert_eq!(s.value, 10.0);
+        assert_eq!(s.velocity, 0.0);
     }
 }

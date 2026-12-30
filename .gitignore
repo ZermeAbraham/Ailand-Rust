@@ -1,4 +1,7 @@
 target/
 *.pdb
 *.log
+*.res
+*.bak
+*.tmp
 .DS_Store

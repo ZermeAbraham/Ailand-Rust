@@ -129,7 +129,7 @@ fn clean_invisible(src: &str) -> String {
 
 pub fn is_allowed_otp_source(app_hint: &str) -> bool {
     let low = app_hint.trim().to_ascii_lowercase();
-    if low.is_empty() { return true; }
+    if low.is_empty() { return false; }
     OTP_ALLOWED_APPS.iter().any(|k| low.contains(k))
 }
 
@@ -177,14 +177,40 @@ fn strip_google_g_code(text: &str) -> Option<String> {
     None
 }
 
+/// Lowercases ASCII and Latin-1/Spanish uppercase accented letters while preserving
+/// exact 1:1 UTF-8 byte offsets (every accented pair is 2 bytes -> 2 bytes).
+fn lowercase_preserving_utf8_len(src: &str) -> String {
+    let mut out = String::with_capacity(src.len());
+    for c in src.chars() {
+        let mapped = match c {
+            'A'..='Z' => (c as u8 + 32) as char,
+            'Á' => 'á',
+            'É' => 'é',
+            'Í' => 'í',
+            'Ó' => 'ó',
+            'Ú' => 'ú',
+            'Ü' => 'ü',
+            'Ñ' => 'ñ',
+            'À' => 'à',
+            'È' => 'è',
+            'Ì' => 'ì',
+            'Ò' => 'ò',
+            'Ù' => 'ù',
+            other => other,
+        };
+        out.push(mapped);
+    }
+    out
+}
+
 fn is_currency_or_bad_neighbor(before: &str, after: &str) -> bool {
     let bt = before.trim_end();
     if bt.ends_with(['$', '€', '£', '¥']) { return true; }
-    let at = after.trim_start().to_ascii_lowercase();
+    let at = lowercase_preserving_utf8_len(after.trim_start());
     if ["mxn", "usd", "eur", "gbp", "pesos", "dólares", "dolares", "euros"].iter().any(|c| at.starts_with(c)) {
         return true;
     }
-    let bl = bt.to_ascii_lowercase();
+    let bl = lowercase_preserving_utf8_len(bt);
     for bad in [
         "pedido", "orden", "order", "factura", "invoice", "folio", "total", "monto", "importe",
         "terminación", "terminacion", "ending in", "zip", "c.p.", "cp", "postal", "promo", "descuento",
@@ -228,7 +254,8 @@ pub fn diagnose_otp_extraction(app_hint: &str, raw_text: &str, allow_any_app: bo
         return (None, "App fuera de la lista permitida");
     }
     let text = clean_invisible(raw_text);
-    let low = text.to_lowercase();
+    // Preserve exact 1:1 UTF-8 byte offsets while lowercasing Spanish accented uppercase letters.
+    let low = lowercase_preserving_utf8_len(&text);
     let is_receipt = OTP_BLOCK_CONTEXT.iter().any(|b| low.contains(b));
     let strong_spans = find_anchor_spans(&low, OTP_STRONG_ANCHORS);
     if is_receipt && strong_spans.is_empty() {
@@ -354,5 +381,19 @@ mod tests {
         assert_eq!(extract_otp_code("imap_email", "Ref 2026: tu código de verificación es 741925 © 2026 Portal"), Some("741925".into()));
         assert_eq!(extract_otp_code("imap_email", "Compra aprobada. Tu código de verificación OTP es 882104"), Some("882104".into()));
         assert_eq!(extract_otp_code("imap_email", "Tu código es HTTP404"), None);
+        assert!(!is_allowed_otp_source(""));
+        assert_eq!(extract_otp_code("", "Tu código es 482910"), None);
+    }
+
+    #[test]
+    fn handles_all_caps_spanish_otp_and_currency_reject() {
+        assert_eq!(
+            diagnose_otp_extraction("messages", "TU CÓDIGO DE VERIFICACIÓN ES 482910", false).0,
+            Some("482910".into())
+        );
+        assert_eq!(
+            diagnose_otp_extraction("outlook", "TU CARGO DE 123456 DÓLARES", false).0,
+            None
+        );
     }
 }

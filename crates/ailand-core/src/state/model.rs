@@ -1,6 +1,7 @@
 //! `IslandModel` struct definition, construction, resource release, and media/aura helpers.
 
 use crate::app_launch::AppLaunchData;
+use crate::discord::DiscordModel;
 use crate::gaming::GameBarModel;
 use crate::layout::{
     compute_target_pill_with_compact_w, stage_size_for_mode, ExpandedAction, HubTab, StageMode,
@@ -34,6 +35,7 @@ pub struct IslandModel {
     pub media: MediaSnapshot,
     pub compact_media_w_dip: f32,
     pub last_compact_text: String,
+    pub lyric_fade: f32,
     pub aura_phase: f32,
     pub aura_bass: f32,
     pub aura_mid: f32,
@@ -51,7 +53,12 @@ pub struct IslandModel {
     pub clipboard_items: Vec<ClipboardItem>,
     pub clipboard_filter: ClipboardFilter,
     pub clipboard_incognito: bool,
+    pub clipboard_incognito_label: String,
+    pub clipboard_search: String,
+    pub clipboard_search_active: bool,
     pub clipboard_scroll: usize,
+    pub lyric_offset_ms: i32,
+    pub lyrics_expanded: bool,
     pub shelf_items: Vec<ShelfItem>,
     pub shelf_scroll: usize,
     pub weather: Option<WeatherSnapshot>,
@@ -66,9 +73,12 @@ pub struct IslandModel {
     pub recent_clip: Option<ClipboardItem>,
     pub oled_shift_dip: (f32, f32),
     pub in_game_hidden: bool,
-    // Integrated Quick Ask & Game Bar + Smart Edge Peek
+    pub smooth_lite_active: bool,
+    pub smooth_accent_override: Option<ColorRgba>,
+    // Integrated Quick Ask, Game Bar, Discord & Smart Edge Peek
     pub quick_ask: QuickAskModel,
     pub gamebar: GameBarModel,
+    pub discord: DiscordModel,
     pub onboarding_step: u8,
     pub smart_peek_active: bool,
     pub manual_peek: bool,
@@ -108,6 +118,7 @@ impl IslandModel {
             media: MediaSnapshot::default(),
             compact_media_w_dip: COMPACT_MEDIA_W,
             last_compact_text: String::new(),
+            lyric_fade: 1.0,
             aura_phase: 0.0,
             aura_bass: 0.0,
             aura_mid: 0.0,
@@ -124,7 +135,12 @@ impl IslandModel {
             clipboard_items: Vec::new(),
             clipboard_filter: ClipboardFilter::All,
             clipboard_incognito: false,
+            clipboard_incognito_label: String::from("Incógnito"),
+            clipboard_search: String::new(),
+            clipboard_search_active: false,
             clipboard_scroll: 0,
+            lyric_offset_ms: 0,
+            lyrics_expanded: false,
             shelf_items: Vec::new(),
             shelf_scroll: 0,
             weather: None,
@@ -139,8 +155,11 @@ impl IslandModel {
             recent_clip: None,
             oled_shift_dip: (0.0, 0.0),
             in_game_hidden: false,
+            smooth_lite_active: false,
+            smooth_accent_override: None,
             quick_ask: QuickAskModel::new(),
             gamebar: GameBarModel::new(),
+            discord: DiscordModel::new(),
             onboarding_step: 0,
             smart_peek_active: false,
             manual_peek: false,
@@ -163,6 +182,10 @@ impl IslandModel {
     /// Frees Quick Ask query, search hits, and AI response buffers immediately on close.
     pub fn release_quick_ask_resources(&mut self) {
         self.quick_ask.reset();
+    }
+
+    pub fn release_discord_view_cache(&mut self) {
+        self.discord.release_cache();
     }
 
     pub fn visible_clipboard_count(&self) -> usize {
@@ -203,13 +226,49 @@ impl IslandModel {
         }
     }
 
+    /// Falls back to neutral `LiquidGlass` when `AlbumAura` is selected with no active media.
+    pub fn effective_theme_id(&self) -> ThemeId {
+        if self.theme == ThemeId::AlbumAura && !self.media.has_media {
+            ThemeId::LiquidGlass
+        } else {
+            self.theme
+        }
+    }
+
+    pub fn effective_mod_clipboard(&self) -> bool {
+        self.settings.mod_clipboard && !self.smooth_lite_active
+    }
+
+    pub fn effective_mod_weather(&self) -> bool {
+        self.settings.mod_weather && !self.smooth_lite_active
+    }
+
+    pub fn effective_mod_notifications(&self) -> bool {
+        self.settings.mod_notifications && !self.smooth_lite_active
+    }
+
+    /// Returns a copy of settings with only Smooth-Lite shadowed modules masked off
+    /// (preserves `mod_shelf`, `mod_gaming`, `mod_discord`, and `mod_otp` untouched).
+    pub fn effective_settings(&self) -> AppSettings {
+        let mut s = self.settings.clone();
+        if self.smooth_lite_active {
+            s.mod_clipboard = false;
+            s.mod_weather = false;
+            s.mod_notifications = false;
+        }
+        s
+    }
+
     pub fn effective_accent(&self) -> ColorRgba {
         if self.media.has_media {
             if let Some(aura) = self.media.aura_color {
                 return aura;
             }
         }
-        theme_spec(self.theme).accent
+        if let Some(smooth_acc) = self.smooth_accent_override {
+            return smooth_acc;
+        }
+        theme_spec(self.effective_theme_id()).accent
     }
 
     /// Single-line compact media label (lyric ONLY when playing with synced lyrics).
@@ -217,12 +276,40 @@ impl IslandModel {
         if !self.media.has_media {
             return None;
         }
-        let pos_ms = self.effective_position_ms();
+        let pos_ms = self.lyric_position_ms();
         Some(resolve_compact_lyric_text(
             &self.media,
             pos_ms,
             self.settings.show_lyrics,
         ))
+    }
+
+    pub fn lyric_position_ms(&self) -> u64 {
+        let base = self.effective_position_ms() as i64;
+        (base + self.lyric_offset_ms as i64).max(0) as u64
+    }
+
+    /// Returns `(prev_line, current_line, next_line)` for the inline expanded lyrics view.
+    pub fn surrounding_lyric_lines(&self) -> (Option<String>, Option<String>, Option<String>) {
+        if self.media.lyrics.is_empty() {
+            return (None, None, None);
+        }
+        let pos = self.lyric_position_ms();
+        let mut idx: Option<usize> = None;
+        for (i, line) in self.media.lyrics.iter().enumerate() {
+            if line.time_ms <= pos {
+                idx = Some(i);
+            } else {
+                break;
+            }
+        }
+        let Some(cur) = idx else {
+            return (None, None, self.media.lyrics.first().map(|l| l.text.clone()));
+        };
+        let prev = cur.checked_sub(1).and_then(|i| self.media.lyrics.get(i)).map(|l| l.text.clone());
+        let curr = self.media.lyrics.get(cur).map(|l| l.text.clone());
+        let next = self.media.lyrics.get(cur + 1).map(|l| l.text.clone());
+        (prev, curr, next)
     }
 
     /// Smoothly updates the compact media pill width to fit the current lyric verse.
@@ -261,16 +348,16 @@ impl IslandModel {
         } else {
             (0.0, 0.0, 0.0)
         };
-        let smooth = |cur: &mut f32, raw: f32| {
-            let alpha = if raw > *cur { 0.38 } else { 0.14 };
+        let smooth = |cur: &mut f32, raw: f32, atk: f32, dec: f32| {
+            let alpha = if raw > *cur { atk } else { dec };
             *cur += (raw - *cur) * alpha;
         };
-        smooth(&mut self.aura_bass, raw_b);
-        smooth(&mut self.aura_mid, raw_m);
-        smooth(&mut self.aura_high, raw_h);
+        smooth(&mut self.aura_bass, raw_b, 0.56, 0.14);
+        smooth(&mut self.aura_mid, raw_m, 0.40, 0.11);
+        smooth(&mut self.aura_high, raw_h, 0.34, 0.13);
         if self.media.has_media && self.media.is_playing {
             self.aura_phase = (self.aura_phase
-                + dt * (0.95 + self.aura_bass * 1.45 + self.aura_mid * 0.75))
+                + dt * (0.42 + self.aura_bass * 1.15 + self.aura_mid * 0.65))
                 % std::f32::consts::TAU;
         }
     }

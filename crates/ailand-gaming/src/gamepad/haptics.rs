@@ -1,8 +1,9 @@
 //! Single-worker monotonic haptic engine (preemptable pulses, zero thread storms).
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+use std::sync::mpsc::{self, RecvTimeoutError, Sender, SyncSender};
 use std::sync::Arc;
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 use super::sony_hid::write_sony_rumble;
@@ -48,6 +49,7 @@ enum WorkerMsg {
         xinput_set_addr: Option<usize>,
         xinput_slots: Vec<u32>,
         sony_targets: Vec<(isize, bool, bool, usize)>,
+        ack: Option<SyncSender<()>>,
     },
     Shutdown,
 }
@@ -79,12 +81,24 @@ fn apply_rumble(
 pub(super) struct HapticEngine {
     seq: Arc<AtomicU64>,
     tx: Option<Sender<WorkerMsg>>,
+    worker: Option<JoinHandle<()>>,
 }
 
 impl HapticEngine {
+    /// Lazy constructor: spawns ZERO threads until the first `trigger()` call.
     pub(super) fn new() -> Self {
-        let seq = Arc::new(AtomicU64::new(0));
-        let seq_w = Arc::clone(&seq);
+        Self {
+            seq: Arc::new(AtomicU64::new(0)),
+            tx: None,
+            worker: None,
+        }
+    }
+
+    fn ensure_worker(&mut self) -> Option<&Sender<WorkerMsg>> {
+        if self.tx.is_some() {
+            return self.tx.as_ref();
+        }
+        let seq_w = Arc::clone(&self.seq);
         let (tx, rx) = mpsc::channel::<WorkerMsg>();
 
         let spawned = std::thread::Builder::new()
@@ -126,6 +140,20 @@ impl HapticEngine {
                     if let Some(m) = msg {
                         match m {
                             WorkerMsg::Play(cmd) => {
+                                // Zero previous command's motors if switching targets so rumble never sticks.
+                                if let Some(ref prev) = current {
+                                    if prev.sony_targets != cmd.sony_targets
+                                        || prev.xinput_slots != cmd.xinput_slots
+                                    {
+                                        apply_rumble(
+                                            prev.xinput_set_addr,
+                                            &prev.xinput_slots,
+                                            &prev.sony_targets,
+                                            0.0,
+                                            0.0,
+                                        );
+                                    }
+                                }
                                 current = Some(cmd);
                                 step_idx = 0;
                             }
@@ -133,10 +161,26 @@ impl HapticEngine {
                                 xinput_set_addr,
                                 xinput_slots,
                                 sony_targets,
+                                ack,
                             } => {
+                                // Always zero the active command's targets before clearing `current`.
+                                if let Some(ref prev) = current {
+                                    apply_rumble(
+                                        prev.xinput_set_addr,
+                                        &prev.xinput_slots,
+                                        &prev.sony_targets,
+                                        0.0,
+                                        0.0,
+                                    );
+                                }
                                 current = None;
                                 step_idx = 0;
-                                apply_rumble(xinput_set_addr, &xinput_slots, &sony_targets, 0.0, 0.0);
+                                if !xinput_slots.is_empty() || !sony_targets.is_empty() {
+                                    apply_rumble(xinput_set_addr, &xinput_slots, &sony_targets, 0.0, 0.0);
+                                }
+                                if let Some(done) = ack {
+                                    let _ = done.send(());
+                                }
                             }
                             WorkerMsg::Shutdown => {
                                 if let Some(ref c) = current {
@@ -149,14 +193,15 @@ impl HapticEngine {
                 }
             });
 
-        Self {
-            seq,
-            tx: spawned.ok().map(|_| tx),
+        if let Ok(handle) = spawned {
+            self.worker = Some(handle);
+            self.tx = Some(tx);
         }
+        self.tx.as_ref()
     }
 
     pub(super) fn trigger(
-        &self,
+        &mut self,
         pattern: HapticPattern,
         xinput_set_addr: Option<usize>,
         xinput_slots: Vec<u32>,
@@ -166,7 +211,7 @@ impl HapticEngine {
             return;
         }
         let next = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
-        if let Some(ref tx) = self.tx {
+        if let Some(tx) = self.ensure_worker() {
             let _ = tx.send(WorkerMsg::Play(HapticCommand {
                 seq: next,
                 pattern,
@@ -189,16 +234,41 @@ impl HapticEngine {
                 xinput_set_addr,
                 xinput_slots,
                 sony_targets,
+                ack: None,
             });
         }
+    }
+
+    /// Synchronously clears any in-flight command & waits for the worker to release handles.
+    /// Returns `true` when the worker acknowledged the barrier cleanly.
+    pub(super) fn stop_and_barrier(&self) -> bool {
+        self.seq.fetch_add(1, Ordering::Relaxed);
+        if let Some(ref tx) = self.tx {
+            let (ack_tx, ack_rx) = mpsc::sync_channel(0);
+            if tx
+                .send(WorkerMsg::StopAll {
+                    xinput_set_addr: None,
+                    xinput_slots: Vec::new(),
+                    sony_targets: Vec::new(),
+                    ack: Some(ack_tx),
+                })
+                .is_ok()
+            {
+                return ack_rx.recv_timeout(Duration::from_millis(1500)).is_ok();
+            }
+        }
+        true
     }
 }
 
 impl Drop for HapticEngine {
     fn drop(&mut self) {
         self.seq.fetch_add(1, Ordering::Relaxed);
-        if let Some(ref tx) = self.tx {
+        if let Some(tx) = self.tx.take() {
             let _ = tx.send(WorkerMsg::Shutdown);
+        }
+        if let Some(h) = self.worker.take() {
+            let _ = h.join();
         }
     }
 }

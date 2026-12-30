@@ -4,12 +4,8 @@ use std::ffi::c_void;
 use std::ptr;
 
 use windows::core::{GUID, HSTRING, PCWSTR};
-use windows::Win32::Foundation::S_OK;
 use windows::Win32::System::Com::StructuredStorage::{PropVariantClear, PROPVARIANT};
-use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
-    COINIT_APARTMENTTHREADED, STGM_READ,
-};
+use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_ALL, STGM_READ};
 
 const DEVICE_STATE_ACTIVE: u32 = 1;
 const E_RENDER: u32 = 0;
@@ -109,9 +105,8 @@ pub fn strip_endpoint_index_prefix(name: &str) -> String {
 /// Lists active audio render endpoints as `(id, friendly_name, is_default)`.
 pub fn list_audio_devices() -> Vec<(String, String, bool)> {
     let mut out = Vec::new();
+    let _com = crate::com_guard::ComGuard::init_sta();
     unsafe {
-        let com_hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        let need_uninit = com_hr == S_OK;
         let enum_obj: *mut c_void = match CoCreateInstance::<_, windows::core::IUnknown>(
             &CLSID_MM_DEVICE_ENUMERATOR,
             None,
@@ -170,9 +165,6 @@ pub fn list_audio_devices() -> Vec<(String, String, bool)> {
             }
             release_com(enum_obj);
         }
-        if need_uninit {
-            CoUninitialize();
-        }
     }
     out
 }
@@ -226,10 +218,9 @@ pub fn set_default_audio_device(device_id: &str, fallback_name: &str) -> (bool, 
     };
 
     let wid = HSTRING::from(&target_id);
+    let _com = crate::com_guard::ComGuard::init_sta();
     unsafe {
-        let com_hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        let need_uninit = com_hr == S_OK;
-        let policy: *mut c_void = match CoCreateInstance::<_, windows::core::IUnknown>(
+        let (policy, set_ep_slot): (*mut c_void, usize) = match CoCreateInstance::<_, windows::core::IUnknown>(
             &CLSID_POLICY_CONFIG_CLIENT,
             None,
             CLSCTX_ALL,
@@ -238,38 +229,42 @@ pub fn set_default_audio_device(device_id: &str, fallback_name: &str) -> (bool, 
                 let mut raw: *mut c_void = ptr::null_mut();
                 let qi: extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> i32 =
                     std::mem::transmute(vtbl_entry(windows::core::Interface::as_raw(&unk), 0));
-                let mut hr = qi(
+                let hr = qi(
                     windows::core::Interface::as_raw(&unk),
                     &IID_IPOLICY_CONFIG,
                     &mut raw,
                 );
-                if hr != 0 || raw.is_null() {
-                    hr = qi(
+                if hr == 0 && !raw.is_null() {
+                    // IPolicyConfig::SetDefaultEndpoint is vtable index 13.
+                    (raw, 13)
+                } else {
+                    raw = ptr::null_mut();
+                    let hr_v = qi(
                         windows::core::Interface::as_raw(&unk),
                         &IID_IPOLICY_CONFIG_VISTA,
                         &mut raw,
                     );
-                }
-                if hr == 0 {
-                    raw
-                } else {
-                    ptr::null_mut()
+                    if hr_v == 0 && !raw.is_null() {
+                        // IPolicyConfigVista omits ResetDeviceFormat, so SetDefaultEndpoint is index 12
+                        // (index 13 is SetEndpointVisibility!).
+                        (raw, 12)
+                    } else {
+                        (ptr::null_mut(), 13)
+                    }
                 }
             }
-            Err(_) => ptr::null_mut(),
+            Err(_) => (ptr::null_mut(), 13),
         };
         let res = if !policy.is_null() {
-            // IPolicyConfig::SetDefaultEndpoint is vtable index 13.
             let set_ep: extern "system" fn(*mut c_void, PCWSTR, u32) -> i32 =
-                std::mem::transmute(vtbl_entry(policy, 13));
+                std::mem::transmute(vtbl_entry(policy, set_ep_slot));
             let mut fail_hr = 0i32;
             let mut fail_role = 0u32;
             for role in [0u32, 1u32, 2u32] {
                 let hr = set_ep(policy, PCWSTR(wid.as_ptr()), role);
-                if hr != 0 {
+                if hr != 0 && fail_hr == 0 {
                     fail_hr = hr;
                     fail_role = role;
-                    break;
                 }
             }
             release_com(policy);
@@ -284,9 +279,6 @@ pub fn set_default_audio_device(device_id: &str, fallback_name: &str) -> (bool, 
         } else {
             (false, "IPolicyConfig no disponible".into())
         };
-        if need_uninit {
-            CoUninitialize();
-        }
         res
     }
 }

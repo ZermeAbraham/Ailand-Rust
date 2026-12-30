@@ -11,8 +11,8 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-pub const MAX_ZIP_FILES: usize = 1_500;
-pub const MAX_ZIP_TOTAL_BYTES: u64 = 256 * 1024 * 1024; // 256 MiB
+pub const MAX_ZIP_FILES: usize = 5_000;
+pub const MAX_ZIP_TOTAL_BYTES: u64 = 1024 * 1024 * 1024; // 1 GiB
 const STREAM_BUF_BYTES: usize = 64 * 1024;
 
 /// Returns true for filesystem roots like `C:\`, `H:\`, or `\\server\share\`.
@@ -60,6 +60,13 @@ fn collect_entries(
     };
     if meta.file_type().is_symlink() {
         return Ok(());
+    }
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Ok(());
+        }
     }
     if meta.is_file() {
         if out.len() >= MAX_ZIP_FILES {
@@ -109,7 +116,11 @@ pub fn compress_paths_to_zip(
     out_zip: &Path,
     cancel: &AtomicBool,
 ) -> Result<usize, String> {
-    let valid: Vec<&Path> = paths.iter().map(PathBuf::as_path).filter(|p| p.exists()).collect();
+    let valid: Vec<&Path> = paths
+        .iter()
+        .map(PathBuf::as_path)
+        .filter(|p| fs::symlink_metadata(p).is_ok())
+        .collect();
     if valid.is_empty() {
         return Err("No hay archivos válidos para comprimir".into());
     }
@@ -124,7 +135,7 @@ pub fn compress_paths_to_zip(
     }
 
     // Fast path: Windows 11 native bsdtar produces real DEFLATE ZIPs (only after passing limits).
-    if !cancel.load(Ordering::Relaxed) && try_native_tar_zip(&valid, out_zip) {
+    if !cancel.load(Ordering::Relaxed) && try_native_tar_zip(&valid, out_zip, cancel) {
         if cancel.load(Ordering::Relaxed) {
             let _ = fs::remove_file(out_zip);
             return Err("Compresión cancelada".into());
@@ -142,22 +153,53 @@ pub fn compress_paths_to_zip(
     res
 }
 
-fn try_native_tar_zip(paths: &[&Path], out_zip: &Path) -> bool {
-    let mut cmd = Command::new("tar.exe");
+fn try_native_tar_zip(paths: &[&Path], out_zip: &Path, cancel: &AtomicBool) -> bool {
+    let mut cmd = Command::new(crate::zip_inspect::system32_tar_path());
     cmd.arg("-a").arg("-c").arg("-f").arg(out_zip);
     for p in paths {
         let (Some(parent), Some(name)) = (p.parent(), p.file_name()) else {
             return false;
         };
+        // Reject leading `-` (option injection) and `@` (bsdtar archive-include directive).
+        let name_s = name.to_string_lossy();
+        if name_s.starts_with('-') || name_s.starts_with('@') {
+            return false;
+        }
+        // Bail out to streaming Rust writer if any directory contains symlinks.
+        if let Ok(meta) = fs::symlink_metadata(p) {
+            if meta.file_type().is_symlink() {
+                return false;
+            }
+        }
         if parent.as_os_str().is_empty() {
-            cmd.arg(name);
+            cmd.arg("--").arg(name);
         } else {
-            cmd.arg("-C").arg(parent).arg(name);
+            cmd.arg("-C").arg(parent).arg("--").arg(name);
         }
     }
     cmd.creation_flags(CREATE_NO_WINDOW);
-    cmd.status()
-        .is_ok_and(|st| st.success() && out_zip.metadata().is_ok_and(|m| m.len() >= 22))
+    let Ok(mut child) = cmd.spawn() else {
+        return false;
+    };
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = fs::remove_file(out_zip);
+            return false;
+        }
+        match child.try_wait() {
+            Ok(Some(st)) => {
+                return st.success() && out_zip.metadata().is_ok_and(|m| m.len() >= 22);
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(25)),
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
 }
 
 fn crc32_update(mut crc: u32, data: &[u8]) -> u32 {
@@ -207,6 +249,7 @@ fn write_store_zip_streaming(
     let mut file = File::create(out_zip).map_err(|e| e.to_string())?;
     let mut central = Vec::new();
     let mut offset = 0u32;
+    let mut total_written = 0u64;
     let mut buf = vec![0u8; STREAM_BUF_BYTES];
 
     for (arc_name, disk_path) in entries {
@@ -214,7 +257,8 @@ fn write_store_zip_streaming(
             return Err("Compresión cancelada".into());
         }
         let name_b = arc_name.as_bytes();
-        let name_len = name_b.len() as u16;
+        let name_len = u16::try_from(name_b.len())
+            .map_err(|_| "Nombre de archivo demasiado largo para ZIP".to_string())?;
         let local_header_pos = offset as u64;
 
         // Placeholder local file header (CRC & sizes patched after streaming)
@@ -246,10 +290,20 @@ fn write_store_zip_streaming(
             crc_acc = crc32_update(crc_acc, &buf[..n]);
             file.write_all(&buf[..n]).map_err(|e| e.to_string())?;
             written = written.saturating_add(n as u64);
+            total_written = total_written.saturating_add(n as u64);
+            if total_written > MAX_ZIP_TOTAL_BYTES {
+                return Err(format!(
+                    "El tamaño total excede el límite de {} MB",
+                    MAX_ZIP_TOTAL_BYTES / (1024 * 1024)
+                ));
+            }
         }
         let crc = !crc_acc;
-        let size = written as u32;
+        let size = u32::try_from(written)
+            .map_err(|_| "Archivo excede el límite ZIP32 (4 GB)".to_string())?;
         let data_end_pos = file.stream_position().map_err(|e| e.to_string())?;
+        let next_offset = u32::try_from(data_end_pos)
+            .map_err(|_| "El archivo ZIP excede el límite ZIP32 (4 GB)".to_string())?;
 
         // Patch CRC, compressed size, uncompressed size at offset +14
         file.seek(SeekFrom::Start(local_header_pos + 14)).map_err(|e| e.to_string())?;
@@ -277,16 +331,18 @@ fn write_store_zip_streaming(
         central.extend_from_slice(&offset.to_le_bytes());
         central.extend_from_slice(name_b);
 
-        offset = data_end_pos as u32;
+        offset = next_offset;
     }
 
-    let cd_size = central.len() as u32;
+    let cd_size = u32::try_from(central.len())
+        .map_err(|_| "Índice central ZIP demasiado grande".to_string())?;
     let cd_off = offset;
     file.write_all(&central).map_err(|e| e.to_string())?;
     file.write_all(&0x0605_4B50u32.to_le_bytes()).map_err(|e| e.to_string())?;
     file.write_all(&0u16.to_le_bytes()).map_err(|e| e.to_string())?;
     file.write_all(&0u16.to_le_bytes()).map_err(|e| e.to_string())?;
-    let count = entries.len() as u16;
+    let count = u16::try_from(entries.len())
+        .map_err(|_| "Demasiados archivos para ZIP32".to_string())?;
     file.write_all(&count.to_le_bytes()).map_err(|e| e.to_string())?;
     file.write_all(&count.to_le_bytes()).map_err(|e| e.to_string())?;
     file.write_all(&cd_size.to_le_bytes()).map_err(|e| e.to_string())?;

@@ -9,6 +9,8 @@ pub mod local_search;
 pub mod shelf;
 pub mod updater;
 pub mod weather;
+pub mod zip_extract;
+mod zip_inspect;
 pub mod zip_writer;
 
 pub use clipboard::{
@@ -19,11 +21,12 @@ pub use gemini::{probe_gemini_once, spawn_gemini_sse, GeminiStreamEvent};
 pub use imap::{
     probe_imap_diagnostics, test_imap_connection, ImapConfig, ImapEvent, ImapOtpWatcher,
 };
-pub use local_search::{search_local_shortcuts, LocalSearchHit};
+pub use local_search::{search_local_shortcuts, spawn_prefetch_local_index, LocalSearchHit};
 pub use shelf::ShelfService;
 pub use updater::{
     check_github_release, download_and_verify_update, is_allowed_update_url, is_newer_version,
     stage_self_replace_update, UpdateInfo, APP_VERSION,
 };
-pub use weather::WeatherService;
+pub use weather::{search_city_geocoding, WeatherService};
+pub use zip_extract::{extract_zip_safely, is_safe_archive_entry, validate_zip_listing, MAX_UNZIP_ENTRIES};
 pub use zip_writer::{compress_paths_to_zip, is_drive_root, MAX_ZIP_FILES, MAX_ZIP_TOTAL_BYTES};

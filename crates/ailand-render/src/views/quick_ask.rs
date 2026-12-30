@@ -186,7 +186,7 @@ pub(super) fn paint_quick_ask(
                 set_color(brush, ColorRgba::new(1.0, 1.0, 1.0, 0.05 * a)),
             );
         }
-        let inner = RectF::new(body_r.x + 14.0, body_r.y + 10.0, body_r.w - 28.0, body_r.h - 20.0);
+        let inner = RectF::new(body_r.x + 14.0, body_r.y + 10.0, body_r.w - 34.0, body_r.h - 20.0);
         let (msg, col) = if !qa.ai_error.is_empty() {
             (qa.ai_error.as_str(), ColorRgba::from_hex(0xF87171, 0.96 * a))
         } else if qa.ai_text.is_empty() {
@@ -194,21 +194,42 @@ pub(super) fn paint_quick_ask(
         } else {
             (qa.ai_text.as_str(), prim)
         };
+        let scroll = qa.ai_scroll.max(0.0);
+        // Clip text cleanly to `inner` without PushLayer by pushing an axis-aligned clip rect.
+        let clip_r = to_d2d_rect(inner);
+        let text_r = RectF::new(inner.x, inner.y - scroll, inner.w, inner.h + scroll + 600.0);
         scratch.clear();
         scratch.extend(msg.encode_utf16());
         unsafe {
+            dc.PushAxisAlignedClip(&clip_r, windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_ALIASED);
             let _ = f.label.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
             let _ = f.label.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
             let _ = f.label.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
             dc.DrawText(
                 scratch,
                 &f.label,
-                &to_d2d_rect(inner),
+                &to_d2d_rect(text_r),
                 set_color(brush, col),
                 D2D1_DRAW_TEXT_OPTIONS_CLIP,
                 DWRITE_MEASURING_MODE_NATURAL,
             );
             let _ = f.label.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            dc.PopAxisAlignedClip();
+        }
+        // Subtle scrollbar thumb when scrolled or text is long
+        let approx_lines = msg.chars().count() as f32 / 64.0 + msg.lines().count() as f32 * 0.5;
+        let est_h = (approx_lines * 16.5).max(inner.h);
+        if est_h > inner.h + 4.0 || scroll > 0.5 {
+            let max_scroll = (est_h - inner.h).max(1.0);
+            let thumb_h = ((inner.h / est_h) * inner.h).clamp(18.0, inner.h);
+            let frac = (scroll / max_scroll).clamp(0.0, 1.0);
+            let thumb_y = body_r.y + 8.0 + (inner.h - thumb_h) * frac;
+            unsafe {
+                dc.FillRoundedRectangle(
+                    &rounded_rect(RectF::new(body_r.right() - 7.0, thumb_y, 3.0, thumb_h), 1.5),
+                    set_color(brush, ColorRgba::new(1.0, 1.0, 1.0, 0.28 * a)),
+                );
+            }
         }
     } else if !qa.local_hits.is_empty() {
         let max_rows = if qa.calc.is_some() { 4 } else { 5 };

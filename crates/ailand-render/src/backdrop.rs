@@ -39,11 +39,11 @@ impl IGraphicsEffectSource_Impl for GaussianBlurEffect_Impl {}
 
 impl IGraphicsEffect_Impl for GaussianBlurEffect_Impl {
     fn Name(&self) -> Result<HSTRING> {
-        Ok(self.name.lock().unwrap().clone())
+        Ok(self.name.lock().unwrap_or_else(|e| e.into_inner()).clone())
     }
 
     fn SetName(&self, name: &HSTRING) -> Result<()> {
-        *self.name.lock().unwrap() = name.clone();
+        *self.name.lock().unwrap_or_else(|e| e.into_inner()) = name.clone();
         Ok(())
     }
 }
@@ -134,11 +134,11 @@ impl IGraphicsEffectSource_Impl for SaturationEffect_Impl {}
 
 impl IGraphicsEffect_Impl for SaturationEffect_Impl {
     fn Name(&self) -> Result<HSTRING> {
-        Ok(self.name.lock().unwrap().clone())
+        Ok(self.name.lock().unwrap_or_else(|e| e.into_inner()).clone())
     }
 
     fn SetName(&self, name: &HSTRING) -> Result<()> {
-        *self.name.lock().unwrap() = name.clone();
+        *self.name.lock().unwrap_or_else(|e| e.into_inner()) = name.clone();
         Ok(())
     }
 }

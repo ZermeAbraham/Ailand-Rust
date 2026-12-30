@@ -26,7 +26,7 @@ const CURRENCY_USD_RATES: &[(&str, &str, f64)] = &[
 ];
 
 fn resolve_currency(tok: &str) -> Option<(&'static str, f64)> {
-    let low = tok.trim().to_ascii_lowercase();
+    let low = tok.trim().to_lowercase();
     let key = match low.as_str() {
         "$" | "dolar" | "dolares" | "dólar" | "dólares" => "usd",
         "peso" | "pesos" => "mxn",
@@ -103,12 +103,49 @@ fn fmt_num(v: f64) -> String {
     }
 }
 
+fn parse_localized_number(raw: &str) -> Option<f64> {
+    let s = raw.trim().replace(' ', "");
+    if s.is_empty() {
+        return None;
+    }
+    let has_comma = s.contains(',');
+    let has_dot = s.contains('.');
+    let normalized = if has_comma && has_dot {
+        // Whoever appears last is the decimal separator.
+        if s.rfind(',').unwrap() > s.rfind('.').unwrap() {
+            s.replace('.', "").replace(',', ".")
+        } else {
+            s.replace(',', "")
+        }
+    } else if has_comma {
+        // Strip optional sign before checking 1..=3 leading digits so "-100,000" parses as -100000.
+        let unsigned = s
+            .strip_prefix('-')
+            .or_else(|| s.strip_prefix('+'))
+            .unwrap_or(&s);
+        let is_thousands = unsigned.split(',').enumerate().all(|(i, part)| {
+            if i == 0 {
+                !part.is_empty() && part.len() <= 3 && part.bytes().all(|b| b.is_ascii_digit())
+            } else {
+                part.len() == 3 && part.bytes().all(|b| b.is_ascii_digit())
+            }
+        });
+        if is_thousands { s.replace(',', "") } else { s.replace(',', ".") }
+    } else {
+        s
+    };
+    normalized.parse().ok()
+}
+
 fn parse_percent_of(q: &str) -> Option<QuickCalcResult> {
     let low = q.to_ascii_lowercase();
     let (pct_s, rest) = low.split_once("% de ").or_else(|| low.split_once("% of "))?;
-    let pct: f64 = pct_s.trim().replace(',', ".").parse().ok()?;
-    let base: f64 = rest.trim().replace(',', ".").parse().ok()?;
+    let pct: f64 = parse_localized_number(pct_s)?;
+    let base: f64 = parse_localized_number(rest)?;
     let out = base * (pct / 100.0);
+    if !out.is_finite() {
+        return None;
+    }
     let formatted = fmt_num(out);
     Some(QuickCalcResult {
         headline: formatted.clone(),
@@ -129,7 +166,7 @@ fn parse_conversion(q: &str) -> Option<QuickCalcResult> {
         }
         _ => return None,
     };
-    let val: f64 = val_s.replace(',', ".").parse().ok()?;
+    let val: f64 = parse_localized_number(val_s)?;
 
     // Temperature
     if let (Some(u1), Some(u2)) = (resolve_temp(from_tok), resolve_temp(to_tok)) {
@@ -143,6 +180,9 @@ fn parse_conversion(q: &str) -> Option<QuickCalcResult> {
             "°F" => c * 9.0 / 5.0 + 32.0,
             _ => c + 273.15,
         };
+        if !out.is_finite() {
+            return None;
+        }
         let s = fmt_num(out);
         return Some(QuickCalcResult {
             headline: format!("{s} {u2}"),
@@ -157,6 +197,9 @@ fn parse_conversion(q: &str) -> Option<QuickCalcResult> {
     {
         if g1 == g2 {
             let out = val * f1 / f2;
+            if !out.is_finite() {
+                return None;
+            }
             let s = fmt_num(out);
             return Some(QuickCalcResult {
                 headline: format!("{s} {l2}"),
@@ -171,6 +214,9 @@ fn parse_conversion(q: &str) -> Option<QuickCalcResult> {
         (resolve_currency(from_tok), resolve_currency(to_tok))
     {
         let out = (val / r1) * r2;
+        if !out.is_finite() {
+            return None;
+        }
         let s = if c2 == "BTC" {
             format!("{out:.6}")
         } else {
@@ -185,12 +231,25 @@ fn parse_conversion(q: &str) -> Option<QuickCalcResult> {
     None
 }
 
+const MAX_PARSE_DEPTH: usize = 48;
+
 struct Parser<'a> {
     s: &'a [u8],
     i: usize,
+    depth: usize,
 }
 
 impl<'a> Parser<'a> {
+    fn enter(&mut self) -> Option<()> {
+        if self.depth >= MAX_PARSE_DEPTH {
+            return None;
+        }
+        self.depth += 1;
+        Some(())
+    }
+    fn leave(&mut self) {
+        self.depth = self.depth.saturating_sub(1);
+    }
     fn skip_ws(&mut self) {
         while self.i < self.s.len() && self.s[self.i].is_ascii_whitespace() {
             self.i += 1;
@@ -214,14 +273,14 @@ impl<'a> Parser<'a> {
         Some(v)
     }
     fn parse_term(&mut self) -> Option<f64> {
-        let mut v = self.parse_power()?;
+        let mut v = self.parse_unary()?;
         while let Some(op) = self.peek() {
             if op == b'*' || op == b'/' {
                 self.i += 1;
-                let r = self.parse_power()?;
+                let r = self.parse_unary()?;
                 v = if op == b'*' {
                     v * r
-                } else if r.abs() < f64::EPSILON {
+                } else if r == 0.0 {
                     return None;
                 } else {
                     v / r
@@ -233,28 +292,43 @@ impl<'a> Parser<'a> {
         Some(v)
     }
     fn parse_power(&mut self) -> Option<f64> {
-        let base = self.parse_unary()?;
-        if self.peek() == Some(b'^') {
-            self.i += 1;
-            let exp = self.parse_power()?;
-            return Some(base.powf(exp));
-        }
-        Some(base)
+        self.enter()?;
+        let res = (|| {
+            let base = self.parse_primary()?;
+            if self.peek() == Some(b'^') {
+                self.i += 1;
+                let exp = self.parse_unary()?;
+                return Some(base.powf(exp));
+            }
+            Some(base)
+        })();
+        self.leave();
+        res
     }
     fn parse_unary(&mut self) -> Option<f64> {
-        match self.peek()? {
-            b'+' => {
+        self.enter()?;
+        let res = match self.peek() {
+            Some(b'+') => {
                 self.i += 1;
                 self.parse_unary()
             }
-            b'-' => {
+            Some(b'-') => {
                 self.i += 1;
                 Some(-self.parse_unary()?)
             }
-            _ => self.parse_primary(),
-        }
+            Some(_) => self.parse_power(),
+            None => None,
+        };
+        self.leave();
+        res
     }
     fn parse_primary(&mut self) -> Option<f64> {
+        self.enter()?;
+        let res = self.parse_primary_inner();
+        self.leave();
+        res
+    }
+    fn parse_primary_inner(&mut self) -> Option<f64> {
         let ch = self.peek()?;
         if ch == b'(' {
             self.i += 1;
@@ -295,10 +369,8 @@ impl<'a> Parser<'a> {
         if self.i == start {
             return None;
         }
-        let num_s = std::str::from_utf8(&self.s[start..self.i])
-            .ok()?
-            .replace(',', ".");
-        num_s.parse().ok()
+        let num_s = std::str::from_utf8(&self.s[start..self.i]).ok()?;
+        parse_localized_number(num_s)
     }
 }
 
@@ -312,6 +384,7 @@ fn parse_math(q: &str) -> Option<QuickCalcResult> {
     let mut p = Parser {
         s: clean.as_bytes(),
         i: 0,
+        depth: 0,
     };
     let val = p.parse_expr()?;
     if p.peek().is_some() || !val.is_finite() {
@@ -337,17 +410,5 @@ pub fn evaluate_quick_query(raw: &str) -> Option<QuickCalcResult> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn evaluates_math_percentages_units_and_currency() {
-        assert_eq!(evaluate_quick_query("(2+3)*4^2").unwrap().copy_value, "80");
-        assert_eq!(evaluate_quick_query("sqrt(81)").unwrap().copy_value, "9");
-        assert_eq!(evaluate_quick_query("15% de 200").unwrap().copy_value, "30");
-        assert_eq!(evaluate_quick_query("100 c a f").unwrap().headline, "212 °F");
-        assert_eq!(evaluate_quick_query("5 km en m").unwrap().headline, "5000 m");
-        assert!(evaluate_quick_query("100 usd a mxn").unwrap().headline.contains("MXN"));
-        assert!(evaluate_quick_query("hola mundo").is_none());
-    }
-}
+#[path = "converter_tests.rs"]
+mod tests;

@@ -21,6 +21,7 @@ dependencies = [
  "ailand-core",
  "ailand-storage",
  "windows",
+ "windows-collections",
  "windows-core",
 ]
 

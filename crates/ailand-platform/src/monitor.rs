@@ -86,3 +86,34 @@ pub fn enumerate_monitors() -> Vec<MonitorMetrics> {
     list.sort_by_key(|m| (m.screen.left, m.screen.top));
     list
 }
+
+/// Returns `(resolved_index, metrics)` for a saved `monitor_index` (`-1` = primary).
+pub fn monitor_for_index(idx: i32) -> (usize, MonitorMetrics) {
+    let list = enumerate_monitors();
+    if idx >= 0 {
+        if let Some(&m) = list.get(idx as usize) {
+            return (idx as usize, m);
+        }
+    }
+    let primary = primary_monitor_metrics();
+    let p_idx = list
+        .iter()
+        .position(|m| m.screen == primary.screen)
+        .unwrap_or(0);
+    (p_idx, list[p_idx])
+}
+
+/// Returns `(monitor_index, metrics)` for the monitor containing screen point `(x, y)`.
+pub fn monitor_at_point(x: i32, y: i32) -> (usize, MonitorMetrics) {
+    let list = enumerate_monitors();
+    for (i, &m) in list.iter().enumerate() {
+        let s = m.screen;
+        if x >= s.left && x < s.left + s.width && y >= s.top && y < s.top + s.height {
+            return (i, m);
+        }
+    }
+    let hmon = unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST) };
+    let met = metrics_from_hmonitor(hmon);
+    let idx = list.iter().position(|m| m.screen == met.screen).unwrap_or(0);
+    (idx, met)
+}

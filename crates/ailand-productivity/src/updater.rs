@@ -1,17 +1,14 @@
-//! Native zero-dependency GitHub Releases auto-updater (`winhttp.dll` + SHA-256).
+//! Hardened zero-dependency GitHub Releases auto-updater (shared RAII WinHTTP +
+//! repo-pinned URL/redirect validation + mandatory SHA-256 + Base64-safe PowerShell self-replace).
 
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::ptr;
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use ailand_core::{parse_json, sha256_hex};
-use windows::core::{HSTRING, PCWSTR};
-use windows::Win32::Networking::WinHttp::{
-    WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpReadData,
-    WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetTimeouts,
-    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE,
-};
+use ailand_core::{base64, parse_json, sha256_hex};
+
+use crate::http::winhttp_get_bytes_validated;
 
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 const GITHUB_API_HOST: &str = "api.github.com";
@@ -22,9 +19,7 @@ const GITHUB_REPO: &str = match option_env!("AILAND_GITHUB_REPO") {
 const MAX_JSON_BYTES: usize = 512 * 1024;
 const MAX_UPDATE_BYTES: usize = 80 * 1024 * 1024;
 
-const ALLOWED_UPDATE_HOSTS: &[&str] = &[
-    "github.com",
-    "api.github.com",
+const ALLOWED_CDN_HOSTS: &[&str] = &[
     "objects.githubusercontent.com",
     "release-assets.githubusercontent.com",
     "github-releases.githubusercontent.com",
@@ -40,114 +35,132 @@ pub struct UpdateInfo {
     pub is_newer: bool,
 }
 
-fn parse_semver_tuple(tag: &str) -> (u32, u32, u32) {
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SemVer {
+    major: u32,
+    minor: u32,
+    patch: u32,
+    pre: String,
+}
+
+fn parse_semver(tag: &str) -> SemVer {
     let clean = tag.trim().trim_start_matches(['v', 'V']);
-    let core = clean.split('-').next().unwrap_or(clean);
+    let no_build = clean.split('+').next().unwrap_or(clean);
+    let (core, pre) = match no_build.split_once('-') {
+        Some((c, p)) => (c, p.to_ascii_lowercase()),
+        None => (no_build, String::new()),
+    };
     let mut parts = core.split('.');
     let major = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
     let minor = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
     let patch = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
-    (major, minor, patch)
+    SemVer { major, minor, patch, pre }
 }
 
 pub fn is_newer_version(current: &str, latest: &str) -> bool {
-    parse_semver_tuple(latest) > parse_semver_tuple(current)
-}
-
-pub fn is_allowed_update_url(url: &str) -> bool {
-    let Some(rest) = url.strip_prefix("https://") else {
-        return false;
-    };
-    let host = rest
-        .split(['/', '?', ':'])
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    ALLOWED_UPDATE_HOSTS.iter().any(|h| *h == host)
-}
-
-fn winhttp_get_bytes(host_str: &str, path_str: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
-    let agent = HSTRING::from("AilandNative/0.1 (Windows)");
-    let host = HSTRING::from(host_str);
-    let verb = HSTRING::from("GET");
-    let path = HSTRING::from(path_str);
-    let headers = HSTRING::from("Accept: application/vnd.github+json\r\n");
-
-    unsafe {
-        let session = WinHttpOpen(
-            PCWSTR(agent.as_ptr()),
-            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-            PCWSTR::null(),
-            PCWSTR::null(),
-            0,
-        );
-        if session.is_null() {
-            return Err("No se pudo iniciar WinHTTP".into());
-        }
-        let _ = WinHttpSetTimeouts(session, 5000, 5000, 6000, 15000);
-        let connect = WinHttpConnect(session, PCWSTR(host.as_ptr()), 443, 0);
-        if connect.is_null() {
-            let _ = WinHttpCloseHandle(session);
-            return Err("No se pudo conectar con GitHub".into());
-        }
-        let request = WinHttpOpenRequest(
-            connect,
-            PCWSTR(verb.as_ptr()),
-            PCWSTR(path.as_ptr()),
-            PCWSTR::null(),
-            PCWSTR::null(),
-            ptr::null(),
-            WINHTTP_FLAG_SECURE,
-        );
-        if request.is_null() {
-            let _ = WinHttpCloseHandle(connect);
-            let _ = WinHttpCloseHandle(session);
-            return Err("No se pudo crear solicitud de actualización".into());
-        }
-        let ok = WinHttpSendRequest(request, Some(&headers), None, 0, 0, 0).is_ok()
-            && WinHttpReceiveResponse(request, ptr::null_mut()).is_ok();
-        let mut out = Vec::new();
-        if ok {
-            let mut buf = [0u8; 16384];
-            loop {
-                if out.len() >= max_bytes {
-                    break;
-                }
-                let mut read = 0u32;
-                let res = WinHttpReadData(
-                    request,
-                    buf.as_mut_ptr().cast(),
-                    buf.len() as u32,
-                    &mut read,
-                );
-                if res.is_err() || read == 0 {
-                    break;
-                }
-                let take = (read as usize).min(max_bytes - out.len());
-                out.extend_from_slice(&buf[..take]);
-            }
-        }
-        let _ = WinHttpCloseHandle(request);
-        let _ = WinHttpCloseHandle(connect);
-        let _ = WinHttpCloseHandle(session);
-        if ok && !out.is_empty() {
-            Ok(out)
-        } else {
-            Err("Sin respuesta válida de GitHub".into())
-        }
+    let cur = parse_semver(current);
+    let lat = parse_semver(latest);
+    if (lat.major, lat.minor, lat.patch) != (cur.major, cur.minor, cur.patch) {
+        return (lat.major, lat.minor, lat.patch) > (cur.major, cur.minor, cur.patch);
+    }
+    // SemVer 2.0: a release (empty pre) is strictly newer than any prerelease of the same version.
+    match (cur.pre.is_empty(), lat.pre.is_empty()) {
+        (false, true) => true,
+        (true, false) => false,
+        (true, true) => false,
+        (false, false) => lat.pre > cur.pre,
     }
 }
 
-fn split_https_url(url: &str) -> Option<(&str, &str)> {
-    let rest = url.strip_prefix("https://")?;
-    let idx = rest.find('/')?;
-    Some((&rest[..idx], &rest[idx..]))
+fn has_suspicious_url_chars(url: &str) -> bool {
+    if url.bytes().any(|b| b <= 0x20 || b == 0x7F || b == b'\\' || b == b'@') {
+        return true;
+    }
+    let low = url.to_ascii_lowercase();
+    low.contains("..") || low.contains("%2e") || low.contains("%2f") || low.contains("%5c")
+}
+
+/// Validates initial HTTPS update URLs: strictly pinned to `GITHUB_REPO` (never bare CDN hosts).
+pub fn is_allowed_update_url(url: &str) -> bool {
+    if has_suspicious_url_chars(url) {
+        return false;
+    }
+    let Some(rest) = url.strip_prefix("https://") else {
+        return false;
+    };
+    let (host_raw, path_raw) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => return false,
+    };
+    let host = host_raw.to_ascii_lowercase();
+    let repo_low = GITHUB_REPO.to_ascii_lowercase();
+    let path_low = path_raw.to_ascii_lowercase();
+
+    if host == "github.com" {
+        return path_low.starts_with(&format!("/{repo_low}/"));
+    }
+    if host == "api.github.com" {
+        return path_low.starts_with(&format!("/repos/{repo_low}/"));
+    }
+    false
+}
+
+/// Validates redirect hops originating from a repo-pinned initial URL (adds GitHub release CDNs).
+pub fn is_allowed_redirect_url(url: &str) -> bool {
+    if is_allowed_update_url(url) {
+        return true;
+    }
+    if has_suspicious_url_chars(url) {
+        return false;
+    }
+    let Some(rest) = url.strip_prefix("https://") else {
+        return false;
+    };
+    let Some(idx) = rest.find('/') else {
+        return false;
+    };
+    let host = rest[..idx].to_ascii_lowercase();
+    ALLOWED_CDN_HOSTS.iter().any(|h| *h == host)
+}
+
+fn match_expected_sha256(raw_sha: &[u8], asset_name: &str) -> Result<String, String> {
+    let text = String::from_utf8_lossy(raw_sha);
+    let asset_low = asset_name.to_ascii_lowercase();
+    let mut fallback: Option<String> = None;
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(hash_raw) = parts.next() else {
+            continue;
+        };
+        let hash = hash_raw.to_ascii_lowercase();
+        if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        if let Some(fname) = parts.next() {
+            let clean = fname.trim_start_matches('*').rsplit(['/', '\\']).next().unwrap_or(fname);
+            if !asset_low.is_empty() && clean.to_ascii_lowercase() == asset_low {
+                return Ok(hash);
+            }
+        } else if fallback.is_none() {
+            fallback = Some(hash);
+        }
+    }
+    fallback.ok_or_else(|| "Archivo SHA-256 inválido o no coincide con el ejecutable".into())
 }
 
 /// Checks GitHub Releases for a newer version of Ailand (called strictly on demand).
 pub fn check_github_release() -> Result<UpdateInfo, String> {
-    let path = format!("/repos/{GITHUB_REPO}/releases/latest");
-    let raw = winhttp_get_bytes(GITHUB_API_HOST, &path, MAX_JSON_BYTES)?;
+    let url = format!("https://{GITHUB_API_HOST}/repos/{GITHUB_REPO}/releases/latest");
+    if !is_allowed_update_url(&url) {
+        return Err("URL de release no permitida".into());
+    }
+    let raw = winhttp_get_bytes_validated(
+        &url,
+        Some("Accept: application/vnd.github+json\r\n"),
+        6_000,
+        MAX_JSON_BYTES,
+        is_allowed_redirect_url,
+    )?;
     let text = std::str::from_utf8(&raw).map_err(|_| "Respuesta JSON inválida")?;
     let v = parse_json(text).ok_or_else(|| "No se pudo parsear release de GitHub".to_string())?;
     let latest_version = v
@@ -166,7 +179,8 @@ pub fn check_github_release() -> Result<UpdateInfo, String> {
         .take(240)
         .collect();
     let mut download_url = String::new();
-    let mut sha256_url = None;
+    let mut download_name = String::new();
+    let mut sha_assets: Vec<(String, String)> = Vec::new();
     if let Some(assets) = v.get("assets").and_then(|x| x.as_array()) {
         for a in assets {
             let name = a
@@ -174,20 +188,28 @@ pub fn check_github_release() -> Result<UpdateInfo, String> {
                 .and_then(|x| x.as_str())
                 .unwrap_or("")
                 .to_ascii_lowercase();
-            let url = a
+            let a_url = a
                 .get("browser_download_url")
                 .and_then(|x| x.as_str())
                 .unwrap_or("");
-            if !is_allowed_update_url(url) {
+            if !is_allowed_update_url(a_url) {
                 continue;
             }
             if name.ends_with(".sha256") {
-                sha256_url = Some(url.to_string());
-            } else if name.ends_with(".zip") || name.ends_with(".exe") {
-                download_url = url.to_string();
+                sha_assets.push((name, a_url.to_string()));
+            } else if name.ends_with(".exe") || (download_url.is_empty() && name.ends_with(".zip")) {
+                download_url = a_url.to_string();
+                download_name = name;
             }
         }
     }
+    let exact_sha_name = format!("{download_name}.sha256");
+    let sha256_url = sha_assets
+        .iter()
+        .find(|(n, _)| !download_name.is_empty() && n == &exact_sha_name)
+        .or_else(|| sha_assets.first())
+        .map(|(_, u)| u.clone());
+
     let is_newer = is_newer_version(APP_VERSION, &latest_version);
     Ok(UpdateInfo {
         current_version: APP_VERSION.to_string(),
@@ -199,63 +221,127 @@ pub fn check_github_release() -> Result<UpdateInfo, String> {
     })
 }
 
-/// Downloads an update package from an allowlisted HTTPS URL and verifies its SHA-256 digest.
+/// Downloads an update package from a repo-pinned HTTPS URL and MANDATORILY verifies SHA-256
+/// and version monotonicity (rejects downgrades).
 pub fn download_and_verify_update(info: &UpdateInfo, dest_dir: &Path) -> Result<PathBuf, String> {
     if !is_allowed_update_url(&info.download_url) {
         return Err("URL de actualización no permitida".into());
     }
-    let (host, path) = split_https_url(&info.download_url).ok_or("URL HTTPS inválida")?;
-    let bytes = winhttp_get_bytes(host, path, MAX_UPDATE_BYTES)?;
-    let actual_hex = sha256_hex(&bytes);
+    if !is_newer_version(APP_VERSION, &info.latest_version) {
+        return Err("La versión destino no es más reciente que la instalada".into());
+    }
+    let sha_url = info
+        .sha256_url
+        .as_deref()
+        .filter(|u| !u.is_empty())
+        .ok_or_else(|| "El release no incluye archivo .sha256 obligatorio".to_string())?;
+    if !is_allowed_update_url(sha_url) {
+        return Err("URL de hash SHA-256 no permitida".into());
+    }
 
-    if let Some(ref sha_url) = info.sha256_url {
-        if is_allowed_update_url(sha_url) {
-            if let Some((sh, sp)) = split_https_url(sha_url) {
-                if let Ok(raw_sha) = winhttp_get_bytes(sh, sp, 64 * 1024) {
-                    let expected = String::from_utf8_lossy(&raw_sha)
-                        .split_whitespace()
-                        .next()
-                        .unwrap_or("")
-                        .to_ascii_lowercase();
-                    if expected.len() == 64 && expected != actual_hex {
-                        return Err("Verificación SHA-256 fallida".into());
-                    }
-                }
-            }
-        }
+    let fname = info
+        .download_url
+        .rsplit('/')
+        .next()
+        .and_then(|n| n.split('?').next())
+        .filter(|n| !n.is_empty() && !n.contains(".."))
+        .unwrap_or("ailand_update.bin");
+
+    let raw_sha =
+        winhttp_get_bytes_validated(sha_url, None, 6_000, 64 * 1024, is_allowed_redirect_url)?;
+    let expected = match_expected_sha256(&raw_sha, fname)?;
+
+    let bytes = winhttp_get_bytes_validated(
+        &info.download_url,
+        None,
+        8_000,
+        MAX_UPDATE_BYTES,
+        is_allowed_redirect_url,
+    )?;
+    let actual_hex = sha256_hex(&bytes);
+    if actual_hex != expected {
+        return Err("Verificación SHA-256 fallida (archivo alterado o corrupto)".into());
     }
 
     fs::create_dir_all(dest_dir).map_err(|e| e.to_string())?;
-    let fname = path.rsplit('/').next().unwrap_or("ailand_update.bin");
     let out_path = dest_dir.join(fname);
     let mut f = File::create(&out_path).map_err(|e| e.to_string())?;
     f.write_all(&bytes).map_err(|e| e.to_string())?;
     Ok(out_path)
 }
 
-/// Generates a safe helper script in `%TEMP%` that waits for this process to exit,
-/// backs up the current executable to `.bak`, swaps in `downloaded_exe`, and relaunches.
+fn ps_b64_utf8_expr(path: &Path) -> String {
+    let b64 = base64::encode(path.to_string_lossy().as_bytes());
+    format!("[System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('{b64}'))")
+}
+
+fn update_script_dir() -> PathBuf {
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        let dir = PathBuf::from(local).join("AilandNative").join("update");
+        if fs::create_dir_all(&dir).is_ok() {
+            return dir;
+        }
+    }
+    std::env::temp_dir()
+}
+
+/// Generates a uniquely-named updater script using Base64-decoded UTF-8 paths (immune to
+/// ASCII and Unicode smart-quote injection), re-verifies SHA-256 before swapping, retries
+/// `Move-Item`, and cleans up `.exe.bak` on success.
 pub fn stage_self_replace_update(downloaded_exe: &Path) -> Result<PathBuf, String> {
+    let ext = downloaded_exe
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("");
+    if !ext.eq_ignore_ascii_case("exe") {
+        return Err("Solo se permite auto-reemplazo directo desde un binario .exe verificado".into());
+    }
+    let exe_bytes = fs::read(downloaded_exe).map_err(|e| e.to_string())?;
+    let expected_sha = sha256_hex(&exe_bytes);
+    drop(exe_bytes);
+
     let current_exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let pid = std::process::id();
-    let script_path = std::env::temp_dir().join("ailand_apply_update.cmd");
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dir = update_script_dir();
+    let script_path = dir.join(format!("ailand_apply_{pid}_{nanos}.ps1"));
+
+    let cur_expr = ps_b64_utf8_expr(&current_exe);
+    let bak_expr = ps_b64_utf8_expr(&current_exe.with_extension("exe.bak"));
+    let new_expr = ps_b64_utf8_expr(downloaded_exe);
     let script = format!(
-        "@echo off\r\n\
-         :waitloop\r\n\
-         tasklist /FI \"PID eq {pid}\" 2>NUL | find /I \"{pid}\" >NUL\r\n\
-         if not errorlevel 1 (\r\n\
-           timeout /t 1 /nobreak >NUL\r\n\
-           goto waitloop\r\n\
-         )\r\n\
-         copy /Y \"{cur}\" \"{cur}.bak\" >NUL\r\n\
-         move /Y \"{new}\" \"{cur}\" >NUL\r\n\
-         start \"\" \"{cur}\"\r\n\
-         del \"%~f0\" >NUL 2>&1\r\n",
-        pid = pid,
-        cur = current_exe.display(),
-        new = downloaded_exe.display(),
+        "$ErrorActionPreference = 'Stop'\r\n\
+         try {{ Wait-Process -Id {pid} -Timeout 30 -ErrorAction SilentlyContinue }} catch {{}}\r\n\
+         $cur = {cur_expr}\r\n\
+         $bak = {bak_expr}\r\n\
+         $new = {new_expr}\r\n\
+         $actual = (Get-FileHash -LiteralPath $new -Algorithm SHA256).Hash.ToLowerInvariant()\r\n\
+         if ($actual -ne '{expected_sha}') {{ Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue; exit 2 }}\r\n\
+         Copy-Item -LiteralPath $cur -Destination $bak -Force\r\n\
+         try {{\r\n\
+           $moved = $false\r\n\
+           for ($i = 0; $i -lt 5; $i++) {{\r\n\
+             try {{ Move-Item -LiteralPath $new -Destination $cur -Force; $moved = $true; break }} catch {{ Start-Sleep -Milliseconds 300 }}\r\n\
+           }}\r\n\
+           if (-not $moved) {{ throw 'No se pudo reemplazar el ejecutable' }}\r\n\
+           Start-Process -FilePath $cur\r\n\
+           Remove-Item -LiteralPath $bak -Force -ErrorAction SilentlyContinue\r\n\
+         }} catch {{\r\n\
+           if (Test-Path -LiteralPath $bak) {{ Copy-Item -LiteralPath $bak -Destination $cur -Force }}\r\n\
+           Start-Process -FilePath $cur\r\n\
+         }} finally {{\r\n\
+           Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue\r\n\
+         }}\r\n"
     );
-    fs::write(&script_path, script).map_err(|e| e.to_string())?;
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&script_path)
+        .map_err(|e| e.to_string())?;
+    f.write_all(script.as_bytes()).map_err(|e| e.to_string())?;
     Ok(script_path)
 }
 
@@ -264,14 +350,65 @@ mod tests {
     use super::*;
 
     #[test]
-    fn validates_semver_and_allowlisted_urls() {
+    fn validates_semver_repo_pinned_urls_and_mandatory_sha256() {
         assert!(is_newer_version("0.1.0", "v0.2.0"));
         assert!(is_newer_version("v0.1.0", "1.0.0"));
+        assert!(is_newer_version("5.0.0-beta.1", "5.0.0"));
+        assert!(is_newer_version("5.0.0", "5.0.1+build.12"));
+        assert!(!is_newer_version("5.0.0", "5.0.0-beta.1"));
         assert!(!is_newer_version("4.9.1", "v4.9.1"));
         assert!(!is_newer_version("5.0.0", "v4.9.9"));
 
-        assert!(is_allowed_update_url("https://github.com/owner/repo/releases/download/v5/a.zip"));
-        assert!(!is_allowed_update_url("http://github.com/a.zip"));
-        assert!(!is_allowed_update_url("https://evil.example/a.zip"));
+        let pinned = format!("https://github.com/{GITHUB_REPO}/releases/download/v5/a.exe");
+        assert!(is_allowed_update_url(&pinned));
+        assert!(!is_allowed_update_url(&format!(
+            "https://github.com/{GITHUB_REPO}/../../attacker/evil/releases/download/v5/a.exe"
+        )));
+        assert!(!is_allowed_update_url("https://objects.githubusercontent.com/attacker/a.exe"));
+        assert!(is_allowed_redirect_url("https://objects.githubusercontent.com/github-production-release-asset-123/a.exe"));
+        assert!(!is_allowed_redirect_url("https://objects.githubusercontent.com/foo/../bar"));
+        assert!(!is_allowed_update_url("https://github.com/other-user/evil/releases/download/v5/a.exe"));
+        assert!(!is_allowed_update_url("http://github.com/a.exe"));
+        assert!(!is_allowed_update_url("https://evil.example/a.exe"));
+
+        // Downgrade must be rejected even with a valid URL & SHA-256 URL.
+        let downgrade = UpdateInfo {
+            current_version: APP_VERSION.into(),
+            latest_version: "1.0.0".into(),
+            download_url: pinned.clone(),
+            sha256_url: Some(format!("{pinned}.sha256")),
+            release_notes: String::new(),
+            is_newer: false,
+        };
+        assert!(download_and_verify_update(&downgrade, Path::new(".")).is_err());
+
+        let missing_sha = UpdateInfo {
+            current_version: "5.0.0".into(),
+            latest_version: "9.9.9".into(),
+            download_url: pinned,
+            sha256_url: None,
+            release_notes: String::new(),
+            is_newer: true,
+        };
+        assert!(download_and_verify_update(&missing_sha, Path::new(".")).is_err());
+        assert!(stage_self_replace_update(Path::new("release.zip")).is_err());
+    }
+
+    #[test]
+    fn stages_script_safely_with_unicode_smart_quote_path() {
+        let dir = std::env::temp_dir().join(format!("ailand_upd_test\u{2019}_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let fake_exe = dir.join("ailand\u{2019}s.exe");
+        fs::write(&fake_exe, b"MZfake").unwrap();
+
+        let script = stage_self_replace_update(&fake_exe).expect("stage script");
+        let content = fs::read_to_string(&script).unwrap();
+        assert!(!content.contains("ailand\u{2019}s.exe"));
+        assert!(content.contains("FromBase64String('"));
+        assert!(content.contains("Get-FileHash -LiteralPath $new -Algorithm SHA256"));
+
+        let _ = fs::remove_file(&script);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

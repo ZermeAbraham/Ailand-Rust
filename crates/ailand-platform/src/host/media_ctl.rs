@@ -37,7 +37,11 @@ impl AppState {
         }
         let measured = self.render.measure_compact_lyric_width(&line);
         let target_w = compute_compact_media_width(measured);
+        let is_first = self.model.last_compact_text.is_empty();
         self.model.last_compact_text = line;
+        if !is_first {
+            self.model.lyric_fade = 0.0;
+        }
         self.model.set_compact_media_width(target_w);
         self.sync_anim_timer();
         true
@@ -47,13 +51,26 @@ impl AppState {
         let Some(svc) = &self.media_service else {
             return;
         };
+        let prev_key = self.model.media.track_key();
         let snap = svc.snapshot();
+        let next_key = snap.track_key();
         let had_media = self.model.media.has_media;
         let has_media = snap.has_media;
         if had_media != has_media && self.model.state == IslandState::Compact && has_media {
             self.ensure_stage_mode(StageMode::TightCompactMedia);
         }
         self.model.apply_media_snapshot(snap);
+        if next_key != prev_key {
+            self.model.lyric_offset_ms = if has_media {
+                self.ensure_storage()
+                    .and_then(|db| db.get_setting(&format!("lyric_offset:{next_key}")))
+                    .and_then(|s| s.trim().parse::<i32>().ok())
+                    .map(|v| v.clamp(-5000, 5000))
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+        }
         self.sync_compact_media_width();
         self.sync_media_visualizer_state();
         self.sync_media_timer();
@@ -61,7 +78,7 @@ impl AppState {
         if !self.model.in_game_hidden {
             self.render.trim_idle();
             self.refresh_telemetry();
-            let _ = self.render.render(&self.model, false);
+            self.render_now(false);
         }
     }
 
@@ -97,7 +114,7 @@ impl AppState {
             || self.model.state == IslandState::Expanded;
 
         if should_render {
-            let _ = self.render.render(&self.model, false);
+            self.render_now(false);
         }
         if self.media_trim_accum_sec >= PERIODIC_TRIM_SEC {
             self.media_trim_accum_sec = 0.0;
@@ -126,9 +143,46 @@ impl AppState {
                 true
             }
             ExpandedAction::MediaFocusApp => {
-                if let Some(svc) = &self.media_service {
-                    svc.send_command(MediaCommand::FocusApp);
+                // Run directly on the UI thread immediately after user click so Windows grants foreground activation.
+                let aumid = &self.model.media.source_app_id;
+                let focused = ailand_media::focus_media_app_window(
+                    aumid,
+                    &self.model.media.title,
+                    &self.model.media.artist,
+                );
+                if !focused {
+                    if let Some(svc) = &self.media_service {
+                        svc.send_command(MediaCommand::FocusApp);
+                    }
                 }
+                true
+            }
+            ExpandedAction::MediaNextSession => {
+                if let Some(svc) = &self.media_service {
+                    svc.send_command(MediaCommand::NextSession);
+                }
+                true
+            }
+            ExpandedAction::MediaToggleLyricsView => {
+                self.model.lyrics_expanded = !self.model.lyrics_expanded;
+                true
+            }
+            ExpandedAction::MediaLyricOffset(delta) => {
+                if delta == 0 {
+                    self.model.lyric_offset_ms = 0;
+                } else {
+                    self.model.lyric_offset_ms =
+                        (self.model.lyric_offset_ms + delta).clamp(-5000, 5000);
+                }
+                if self.model.media.has_media && !self.demo_mode {
+                    let key = format!("lyric_offset:{}", self.model.media.track_key());
+                    let val = self.model.lyric_offset_ms.to_string();
+                    if let Some(db) = self.ensure_storage() {
+                        db.set_setting(&key, &val);
+                    }
+                }
+                self.model.last_compact_text.clear();
+                self.sync_compact_media_width();
                 true
             }
             ExpandedAction::MediaSeek(permille) => {

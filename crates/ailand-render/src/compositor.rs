@@ -24,7 +24,7 @@ thread_local! {
     static THREAD_DISPATCHER: RefCell<Option<DispatcherQueueController>> = const { RefCell::new(None) };
 }
 
-fn ensure_thread_dispatcher() -> Result<()> {
+pub(crate) fn ensure_thread_dispatcher() -> Result<()> {
     THREAD_DISPATCHER.with(|slot| {
         if slot.borrow().is_some() {
             return Ok(());
@@ -44,9 +44,9 @@ pub struct CompositionHost {
     compositor: Compositor,
     _target: DesktopWindowTarget,
     root: ContainerVisual,
-    backdrop_visual: SpriteVisual,
-    backdrop_geometry: CompositionRoundedRectangleGeometry,
-    _backdrop_clip: CompositionGeometricClip,
+    backdrop_visual: Option<SpriteVisual>,
+    backdrop_geometry: Option<CompositionRoundedRectangleGeometry>,
+    _backdrop_clip: Option<CompositionGeometricClip>,
     content_visual: SpriteVisual,
     current_key: (i32, i32),
     backdrop_mode: &'static str,
@@ -58,32 +58,51 @@ fn effect_key(blur_sigma: f32, saturation: f32) -> (i32, i32) {
 }
 
 impl CompositionHost {
-    pub fn new(
+    pub fn new_shared(
+        compositor: &Compositor,
         hwnd: HWND,
         swap_chain: &IDXGISwapChain1,
-        blur_sigma: f32,
-        saturation: f32,
+        backdrop_params: Option<(f32, f32)>,
     ) -> Result<Self> {
         ensure_thread_dispatcher()?;
+        Self::create_inner(compositor, hwnd, swap_chain, backdrop_params)
+    }
 
+    /// Lightweight composition host without `HostBackdropLiquidGlass` (for Screenshot & Pin windows).
+    pub fn new_no_backdrop(hwnd: HWND, swap_chain: &IDXGISwapChain1) -> Result<Self> {
+        ensure_thread_dispatcher()?;
         let compositor = Compositor::new()?;
+        Self::create_inner(&compositor, hwnd, swap_chain, None)
+    }
+
+    fn create_inner(
+        compositor: &Compositor,
+        hwnd: HWND,
+        swap_chain: &IDXGISwapChain1,
+        backdrop_params: Option<(f32, f32)>,
+    ) -> Result<Self> {
+        let compositor = compositor.clone();
         let desktop_interop: ICompositorDesktopInterop = compositor.cast()?;
         let target = unsafe { desktop_interop.CreateDesktopWindowTarget(hwnd, true)? };
 
         let root = compositor.CreateContainerVisual()?;
         target.SetRoot(&root)?;
+        let children = root.Children()?;
 
-        // Backdrop visual with rounded geometric clip driven by the exact spring pill rect.
-        let backdrop_visual = compositor.CreateSpriteVisual()?;
-        let (backdrop_brush, backdrop_mode) =
-            create_backdrop_brush(&compositor, blur_sigma, saturation)?;
-        backdrop_visual.SetBrush(&backdrop_brush)?;
-        let key = effect_key(blur_sigma, saturation);
-        let brush_cache = vec![(key, backdrop_brush, backdrop_mode)];
-
-        let backdrop_geometry = compositor.CreateRoundedRectangleGeometry()?;
-        let backdrop_clip = compositor.CreateGeometricClipWithGeometry(&backdrop_geometry)?;
-        backdrop_visual.SetClip(&backdrop_clip)?;
+        let (backdrop_visual, backdrop_geometry, backdrop_clip, key, backdrop_mode, brush_cache) =
+            if let Some((blur_sigma, saturation)) = backdrop_params {
+                let bv = compositor.CreateSpriteVisual()?;
+                let (brush, mode) = create_backdrop_brush(&compositor, blur_sigma, saturation)?;
+                bv.SetBrush(&brush)?;
+                let k = effect_key(blur_sigma, saturation);
+                let geom = compositor.CreateRoundedRectangleGeometry()?;
+                let clip = compositor.CreateGeometricClipWithGeometry(&geom)?;
+                bv.SetClip(&clip)?;
+                children.InsertAtTop(&bv)?;
+                (Some(bv), Some(geom), Some(clip), k, mode, vec![(k, brush, mode)])
+            } else {
+                (None, None, None, (0, 0), "None", Vec::new())
+            };
 
         // Content visual displaying the premultiplied Direct2D flip-sequential swapchain.
         let content_visual = compositor.CreateSpriteVisual()?;
@@ -91,9 +110,6 @@ impl CompositionHost {
         let surface = unsafe { interop.CreateCompositionSurfaceForSwapChain(swap_chain)? };
         let surface_brush = compositor.CreateSurfaceBrushWithSurface(&surface)?;
         content_visual.SetBrush(&surface_brush)?;
-
-        let children = root.Children()?;
-        children.InsertAtTop(&backdrop_visual)?;
         children.InsertAtTop(&content_visual)?;
 
         Ok(Self {
@@ -120,27 +136,39 @@ impl CompositionHost {
             Y: phys_h.max(1.0),
         };
         self.root.SetSize(size)?;
-        self.backdrop_visual.SetSize(size)?;
+        if let Some(ref bv) = self.backdrop_visual {
+            bv.SetSize(size)?;
+        }
         self.content_visual.SetSize(size)?;
         Ok(())
     }
 
     /// Updates the rounded GPU backdrop clip using physical pixels (`rect * dpi_scale`).
     pub fn update_clip(&self, rect_dip: RectF, radius_dip: f32, dpi_scale: f32) -> Result<()> {
+        let Some(ref geom) = self.backdrop_geometry else {
+            return Ok(());
+        };
         let s = dpi_scale.max(0.5);
         // Tight inset aligns the blurred backdrop flush behind our hairline double rim.
         let inset = 0.25;
         let w = (rect_dip.w - inset * 2.0).max(1.0) * s;
         let h = (rect_dip.h - inset * 2.0).max(1.0) * s;
         let r = (radius_dip - inset).clamp(0.0, rect_dip.w.min(rect_dip.h) * 0.5) * s;
-        self.backdrop_geometry.SetOffset(Vector2 {
+        geom.SetOffset(Vector2 {
             X: (rect_dip.x + inset) * s,
             Y: (rect_dip.y + inset) * s,
         })?;
-        self.backdrop_geometry.SetSize(Vector2 { X: w, Y: h })?;
-        self.backdrop_geometry
-            .SetCornerRadius(Vector2 { X: r, Y: r })?;
+        geom.SetSize(Vector2 { X: w, Y: h })?;
+        geom.SetCornerRadius(Vector2 { X: r, Y: r })?;
         Ok(())
+    }
+
+    pub fn close_visuals(&mut self) {
+        if let Some(ref clip) = self._backdrop_clip {
+            let _ = clip.Close();
+        }
+        self._backdrop_clip = None;
+        let _ = self._target.Close();
     }
 
     pub fn set_backdrop_theme(
@@ -149,7 +177,10 @@ impl CompositionHost {
         blur_sigma: f32,
         saturation: f32,
     ) -> Result<()> {
-        self.backdrop_visual.SetIsVisible(visible)?;
+        let Some(ref bv) = self.backdrop_visual else {
+            return Ok(());
+        };
+        bv.SetIsVisible(visible)?;
         if !visible {
             return Ok(());
         }
@@ -158,17 +189,23 @@ impl CompositionHost {
             if let Some((_k, cached_brush, mode)) =
                 self.brush_cache.iter().find(|(k, _, _)| *k == key)
             {
-                self.backdrop_visual.SetBrush(cached_brush)?;
+                bv.SetBrush(cached_brush)?;
                 self.backdrop_mode = mode;
             } else {
                 let (brush, mode) =
                     create_backdrop_brush(&self.compositor, blur_sigma, saturation)?;
-                self.backdrop_visual.SetBrush(&brush)?;
+                bv.SetBrush(&brush)?;
                 self.brush_cache.push((key, brush, mode));
                 self.backdrop_mode = mode;
             }
             self.current_key = key;
         }
         Ok(())
+    }
+}
+
+impl Drop for CompositionHost {
+    fn drop(&mut self) {
+        self.close_visuals();
     }
 }

@@ -13,6 +13,7 @@ windows = { workspace = true, features = [
     "Media_Control",
     "Storage_Streams",
     "Win32_Foundation",
+    "Win32_Graphics_Dwm",
     "Win32_Graphics_Imaging",
     "Win32_Media_Audio",
     "Win32_Networking_WinHttp",
@@ -21,5 +22,6 @@ windows = { workspace = true, features = [
     "Win32_System_LibraryLoader",
     "Win32_System_Threading",
     "Win32_System_Variant",
+    "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }

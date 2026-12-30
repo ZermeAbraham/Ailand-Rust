@@ -16,7 +16,8 @@ use windows::Win32::Graphics::DirectWrite::{
 };
 use windows_numerics::{Matrix3x2, Vector2};
 
-use super::{draw_text, paint_soft_spot, rounded_rect, set_color, to_d2d_color};
+use crate::d2d::BrushCache;
+use super::{draw_text, rounded_rect, set_color, to_d2d_color};
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn paint_tab_shelf_boxless(
@@ -187,6 +188,36 @@ pub(super) fn paint_tab_shelf_boxless(
             DWRITE_TEXT_ALIGNMENT_CENTER,
         )?;
 
+        let is_zip = item.kind == ShelfKind::File
+            && item.name.to_ascii_lowercase().ends_with(".zip");
+        if is_zip {
+            let ext_hov = model.hovered_action == Some(ExpandedAction::ShelfExtractZip(i));
+            unsafe {
+                dc.FillRoundedRectangle(
+                    &rounded_rect(tr.extract_btn, 6.0),
+                    set_color(
+                        brush,
+                        if ext_hov {
+                            accent_col.with_alpha(0.68 * alpha)
+                        } else {
+                            ColorRgba::new(1.0, 1.0, 1.0, 0.14 * alpha)
+                        },
+                    ),
+                );
+            }
+            draw_text(
+                dc,
+                scratch,
+                brush,
+                prim_col,
+                false,
+                "Ext",
+                &formats.tiny,
+                tr.extract_btn,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+            )?;
+        }
+
         let rem_hov = model.hovered_action == Some(ExpandedAction::ShelfRemove(i));
         if rem_hov || hov {
             unsafe {
@@ -262,6 +293,7 @@ fn paint_upload_arrow(
 pub(super) fn paint_drag_overlay(
     dc: &ID2D1DeviceContext,
     brush: &ID2D1SolidColorBrush,
+    brushes: &mut BrushCache,
     scratch: &mut Vec<u16>,
     formats: &crate::d2d::TextFormats,
     pill: RectF,
@@ -276,7 +308,7 @@ pub(super) fn paint_drag_overlay(
         );
     }
     let (sx, sy) = pos_dip.unwrap_or((pill.center_x(), pill.center_y()));
-    paint_soft_spot(
+    brushes.fill_soft_spot(
         dc,
         pill,
         radius,

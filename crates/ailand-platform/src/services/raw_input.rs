@@ -22,42 +22,26 @@ struct DevBroadcastDeviceInterfaceW {
 }
 
 pub fn register_gamepad_raw_input(hwnd: HWND) {
-    let devs = [
-        // Consumer Control (AC Home from wireless/BT controllers)
-        RAWINPUTDEVICE {
-            usUsagePage: 0x0C,
-            usUsage: 0x01,
-            dwFlags: RIDEV_INPUTSINK,
-            hwndTarget: hwnd,
-        },
-        // Gamepad
-        RAWINPUTDEVICE {
-            usUsagePage: 0x01,
-            usUsage: 0x05,
-            dwFlags: RIDEV_INPUTSINK,
-            hwndTarget: hwnd,
-        },
-    ];
+    // Only register Consumer Control (AC Home 0x0223) — NEVER 0x01/0x05 Gamepad
+    // to avoid 250-1000 Hz WM_INPUT storms and false-positive Home triggers in games!
+    let devs = [RAWINPUTDEVICE {
+        usUsagePage: 0x0C,
+        usUsage: 0x01,
+        dwFlags: RIDEV_INPUTSINK,
+        hwndTarget: hwnd,
+    }];
     unsafe {
         let _ = RegisterRawInputDevices(&devs, std::mem::size_of::<RAWINPUTDEVICE>() as u32);
     }
 }
 
 pub fn unregister_gamepad_raw_input() {
-    let devs = [
-        RAWINPUTDEVICE {
-            usUsagePage: 0x0C,
-            usUsage: 0x01,
-            dwFlags: RIDEV_REMOVE,
-            hwndTarget: HWND::default(),
-        },
-        RAWINPUTDEVICE {
-            usUsagePage: 0x01,
-            usUsage: 0x05,
-            dwFlags: RIDEV_REMOVE,
-            hwndTarget: HWND::default(),
-        },
-    ];
+    let devs = [RAWINPUTDEVICE {
+        usUsagePage: 0x0C,
+        usUsage: 0x01,
+        dwFlags: RIDEV_REMOVE,
+        hwndTarget: HWND::default(),
+    }];
     unsafe {
         let _ = RegisterRawInputDevices(&devs, std::mem::size_of::<RAWINPUTDEVICE>() as u32);
     }
@@ -97,10 +81,10 @@ pub fn raw_input_is_consumer_home(lparam: LPARAM) -> bool {
     let header_sz = std::mem::size_of::<RAWINPUTHEADER>() as u32;
     let mut size = 0u32;
     let res = unsafe { GetRawInputData(hraw, RID_INPUT, None, &mut size, header_sz) };
-    if res != 0 || size == 0 || size > 512 {
+    if res != 0 || size == 0 || size > 64 {
         return false;
     }
-    let mut buf = vec![0u8; size as usize];
+    let mut buf = [0u8; 64];
     let copied = unsafe {
         GetRawInputData(
             hraw,
@@ -126,7 +110,7 @@ pub fn raw_input_is_consumer_home(lparam: LPARAM) -> bool {
     for i in 0..dw_count.min(4) {
         let start = hid_offset + i * dw_size_hid;
         let end = start + dw_size_hid;
-        if end <= buf.len() && is_raw_consumer_home_report(&buf[start..end]) {
+        if end <= (copied as usize).min(buf.len()) && is_raw_consumer_home_report(&buf[start..end]) {
             return true;
         }
     }

@@ -14,7 +14,8 @@ use windows::Win32::Graphics::DirectWrite::{
 };
 use windows_numerics::{Matrix3x2, Vector2};
 
-use super::{draw_text, paint_soft_spot, rounded_rect, set_color, to_d2d_color, to_d2d_rect};
+use crate::d2d::BrushCache;
+use super::{draw_text, rounded_rect, set_color, to_d2d_color, to_d2d_rect};
 
 #[allow(clippy::too_many_arguments)]
 fn draw_rotated_icon_bitmap(
@@ -62,6 +63,7 @@ fn draw_rotated_icon_bitmap(
 pub(super) fn paint_app_launch(
     dc: &ID2D1DeviceContext,
     brush: &ID2D1SolidColorBrush,
+    brushes: &mut BrushCache,
     scratch: &mut Vec<u16>,
     formats: &crate::d2d::TextFormats,
     pill: RectF,
@@ -108,7 +110,7 @@ pub(super) fn paint_app_launch(
     } else {
         pill.x + 28.0
     };
-    let _ = paint_soft_spot(
+    let _ = brushes.fill_soft_spot(
         dc,
         pill,
         pill_radius,

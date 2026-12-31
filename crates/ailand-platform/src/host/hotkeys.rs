@@ -103,6 +103,7 @@ impl AppState {
             HotkeyAction::Screenshot => self.open_screenshot_overlay(),
             HotkeyAction::PasteOtp => self.paste_last_otp(),
             HotkeyAction::DiscordVoice => self.trigger_discord_voice_action(),
+            HotkeyAction::Vault => self.invoke_vault_from_hotkey(),
         }
     }
 

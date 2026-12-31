@@ -84,6 +84,9 @@ fn parse_tab(args: &[String]) -> HubTab {
             if v.eq_ignore_ascii_case("weather") || v.eq_ignore_ascii_case("clima") {
                 return HubTab::Weather;
             }
+            if v.eq_ignore_ascii_case("vault") || v.eq_ignore_ascii_case("boveda") {
+                return HubTab::Vault;
+            }
             if v.eq_ignore_ascii_case("home") || v.eq_ignore_ascii_case("inicio") {
                 return HubTab::Home;
             }

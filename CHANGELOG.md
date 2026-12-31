@@ -1,5 +1,13 @@
 # Changelog
 
+## v5.1.0 — Bóveda nativa `ailand-vault` (Bitwarden / Vaultwarden + Windows Hello TPM)
+
+- **Nuevo crate `ailand-vault` (MIT clean-room, 0 crates externos nuevos):** protocolo Bitwarden/Vaultwarden sobre `WinHTTP` (TLS 1.2/1.3), Argon2id (RFC 9106) + BLAKE2b (RFC 7693), Windows CNG (`bcrypt.dll`) para AES-256-CBC/GCM, HMAC, PBKDF2, HKDF-Expand (RFC 5869) y CSPRNG, TOTP (RFC 6238 / Base32 / Steam Guard), edición básica y sobre sellado offline (`vault.sealed`).
+- **Higiene estricta de secretos:** wrappers `SecretBytes` / `SecretString` / `SecretKey32` / `SymmetricKey` sin `Debug`/`Display`, con `wipe()` / `wipe_units()` volátil y comparación `ct_eq()` en tiempo constante. Sin contraseñas en texto plano en disco ni SQLite y sin módulo de correo.
+- **Windows Hello TPM real:** desbloqueo vía `KeyCredentialManager` (firma de reto de 32 bytes para derivar llave AES-256-GCM de sellado, nunca `UserConsentVerifier` booleano), compuerta de clic explícito (`< 3 s`) y fallback limpio a contraseña maestra.
+- **Detección contextual Nivel A bajo demanda (0% polling):** captura única con `GetForegroundWindow` + `.exe` + título y lectura de barra de direcciones en navegadores vía `IUIAutomation` (timeout 250 ms), coincidencias exactas primero, copia excluida de `Win+V` con auto-limpieza a 30 s y auto-escritura `SendInput` Unicode tras verificar foco.
+- **UI minimalista *lazy* (`HubTab::Vault`, `Ctrl+Alt+K`):** 0 `PushLayer`, `0 MB` en reposo y auto-bloqueo tras inactividad/suspensión.
+
 ## v5.0.0 — Reescritura nativa en Rust (Win32 + Direct2D + SChannel)
 
 - **Arquitectura modular:** 8 crates (`core`, `storage`, `media`, `productivity`, `gaming`, `render`, `platform`, `app`) sin `PushLayer`, sin dependencias pesadas (`reqwest`/`tokio`/`rusqlite`/`openssl`/`regex`) y ventanas secundarias de **0 MB** al cerrar.

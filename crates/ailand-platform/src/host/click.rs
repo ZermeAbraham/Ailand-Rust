@@ -246,6 +246,22 @@ impl AppState {
             ExpandedAction::TimerTogglePause => self.toggle_express_timer_pause(),
             ExpandedAction::TimerAddMinute => self.add_express_timer_minute(),
             ExpandedAction::TimerStop => self.cancel_express_timer(),
+            ExpandedAction::VaultFocusField(_)
+            | ExpandedAction::VaultSubmit
+            | ExpandedAction::VaultHelloUnlock
+            | ExpandedAction::VaultToggleSearch
+            | ExpandedAction::VaultSync
+            | ExpandedAction::VaultLock
+            | ExpandedAction::VaultSignOut
+            | ExpandedAction::VaultNewItem
+            | ExpandedAction::VaultEditItem(_)
+            | ExpandedAction::VaultCopyUser(_)
+            | ExpandedAction::VaultCopyPass(_)
+            | ExpandedAction::VaultCopyTotp(_)
+            | ExpandedAction::VaultAutoType(_)
+            | ExpandedAction::VaultGenPassword
+            | ExpandedAction::VaultCancelEdit
+            | ExpandedAction::VaultSaveEdit => self.handle_vault_action(action),
             other => {
                 let prev_state = self.model.state;
                 self.model.handle_expanded_action(other);

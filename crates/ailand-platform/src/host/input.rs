@@ -40,6 +40,24 @@ impl AppState {
         if ailand_core::hit_test_expanded_privacy(pill.rect, modules, &self.model.privacy, px, py) {
             return Some(ExpandedAction::ToggleMicMute);
         }
+        if self.model.active_tab == HubTab::Vault {
+            let hdr = ailand_core::ExpandedHeaderLayout::for_pill_with_modules_and_timer(
+                pill.rect, modules, self.model.express_timer.is_some(),
+            );
+            for &(id, r) in hdr.active_tabs() {
+                if r.contains(px, py) { return Some(ExpandedAction::SelectTab(id)); }
+            }
+            if modules.gaming && rounded_rect_contains(hdr.gamebar_btn, 13.0, px, py) {
+                return Some(ExpandedAction::OpenGameBar);
+            }
+            if rounded_rect_contains(hdr.settings_btn, 13.0, px, py) {
+                return Some(ExpandedAction::OpenSettings);
+            }
+            if let Some(ref vm) = self.model.vault {
+                return ailand_core::hit_test_vault_tab(pill.rect, vm, px, py);
+            }
+            return None;
+        }
         let d = &self.model.discord;
         let discord_show_participants = d.in_call && !d.participants.is_empty();
         let discord_has_channels = matches!(d.status, DiscordStatus::Connected) && !d.channels.is_empty();

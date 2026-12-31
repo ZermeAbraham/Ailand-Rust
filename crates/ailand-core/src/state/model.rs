@@ -82,6 +82,8 @@ pub struct IslandModel {
     pub quick_ask: QuickAskModel,
     pub gamebar: GameBarModel,
     pub discord: DiscordModel,
+    /// Lazy UI projection for `HubTab::Vault` (strictly `None` = 0 bytes when closed; NO secrets).
+    pub vault: Option<Box<crate::vault_ui::VaultViewModel>>,
     pub onboarding_step: u8,
     pub smart_peek_active: bool,
     pub manual_peek: bool,
@@ -173,6 +175,7 @@ impl IslandModel {
             quick_ask: QuickAskModel::new(),
             gamebar: GameBarModel::new(),
             discord: DiscordModel::new(),
+            vault: None,
             onboarding_step: 0,
             smart_peek_active: false,
             manual_peek: false,
@@ -207,6 +210,11 @@ impl IslandModel {
 
     pub fn release_discord_view_cache(&mut self) {
         self.discord.release_cache();
+    }
+
+    /// Drops the lazy Vault UI projection immediately (0 bytes overhead when closed).
+    pub fn release_vault_view(&mut self) {
+        self.vault = None;
     }
 
     pub fn visible_clipboard_count(&self) -> usize {

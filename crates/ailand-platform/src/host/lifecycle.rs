@@ -76,6 +76,8 @@ impl AppState {
             let _ = UnregisterHotKey(Some(hwnd), HOTKEY_QUICK_ASK_ESC);
         }
         self.disable_productivity_hooks();
+        self.on_vault_clip_clear_tick();
+        self.lock_vault(None);
         self.media_service = None;
         self.storage = None;
     }

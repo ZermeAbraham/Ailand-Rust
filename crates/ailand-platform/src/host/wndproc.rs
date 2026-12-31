@@ -24,7 +24,7 @@ use super::{
     AppState, WM_APP_ASYNC_TOAST, WM_APP_BT_BATTERY, WM_APP_CLIP_CAPTURED, WM_APP_DISCORD,
     WM_APP_DND, WM_APP_DOWNLOAD, WM_APP_GAME_STATE, WM_APP_IMAP, WM_APP_LAUNCH, WM_APP_MEDIA,
     WM_APP_NOTIFICATION, WM_APP_OSD, WM_APP_PRIVACY, WM_APP_QUICK_ASK, WM_APP_SCREENSHOT,
-    WM_APP_SETTINGS, WM_APP_SMOOTH_BRIDGE, WM_APP_STEAM_DL, WM_APP_WEATHER,
+    WM_APP_SETTINGS, WM_APP_SMOOTH_BRIDGE, WM_APP_STEAM_DL, WM_APP_VAULT, WM_APP_WEATHER,
 };
 
 const WM_ACTIVATE_MSG: u32 = 0x0006;
@@ -33,6 +33,7 @@ const WM_ENDSESSION_MSG: u32 = 0x0016;
 const WM_INPUT_MSG: u32 = 0x00FF;
 const WM_DISPLAYCHANGE_MSG: u32 = 0x007E;
 const WM_POWERBROADCAST_MSG: u32 = 0x0218;
+const PBT_APMSUSPEND: usize = 0x0004;
 const PBT_APMRESUMESUSPEND: usize = 0x0007;
 const PBT_APMPOWERSTATUSCHANGE: usize = 0x000A;
 const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
@@ -214,6 +215,9 @@ unsafe extern "system" fn wnd_proc(
                 } else if app.model.clipboard_search_active {
                     app.set_clipboard_search_focus(false);
                     app.render_now(false);
+                } else if app.vault_has_text_focus() && !app.vault_state.hello_in_flight {
+                    app.set_vault_text_focus(false);
+                    app.render_now(false);
                 }
                 return LRESULT(0);
             }
@@ -243,6 +247,7 @@ unsafe extern "system" fn wnd_proc(
             WM_APP_PRIVACY => { app.on_privacy_events(); return LRESULT(0); }
             WM_APP_OSD => { app.on_osd_events(); return LRESULT(0); }
             WM_APP_STEAM_DL => { app.on_steam_download_events(); return LRESULT(0); }
+            WM_APP_VAULT => { app.on_vault_events(); return LRESULT(0); }
             WM_INPUT_MSG => { app.on_raw_input(lparam); return LRESULT(0); }
             WM_POWERBROADCAST_MSG => {
                 if wparam.0 == crate::services::PBT_POWERSETTINGCHANGE {
@@ -251,6 +256,8 @@ unsafe extern "system" fn wnd_proc(
                     } else {
                         app.on_brightness_broadcast(lparam.0);
                     }
+                } else if wparam.0 == PBT_APMSUSPEND {
+                    app.lock_vault(Some("Bloqueado al suspender"));
                 } else if wparam.0 == PBT_APMPOWERSTATUSCHANGE {
                     app.on_power_broadcast();
                 } else if wparam.0 == PBT_APMRESUMEAUTOMATIC || wparam.0 == PBT_APMRESUMESUSPEND {
@@ -294,6 +301,10 @@ unsafe extern "system" fn wnd_proc(
                     app.on_clipboard_search_char(wparam.0);
                     return LRESULT(0);
                 }
+                if app.vault_has_text_focus() {
+                    app.on_vault_char(wparam.0);
+                    return LRESULT(0);
+                }
             }
             WM_SYSKEYDOWN_MSG => {
                 if app.model.state == IslandState::QuickAsk && wparam.0 == 0x1B {
@@ -308,6 +319,10 @@ unsafe extern "system" fn wnd_proc(
                 }
                 if app.model.clipboard_search_active {
                     app.on_clipboard_search_key(wparam.0);
+                    return LRESULT(0);
+                }
+                if app.vault_has_text_focus() {
+                    app.on_vault_key_down(wparam.0);
                     return LRESULT(0);
                 }
                 if app.model.state == IslandState::GameBar {

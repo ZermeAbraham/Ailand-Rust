@@ -2,6 +2,7 @@
 members = [
     "crates/ailand-core",
     "crates/ailand-storage",
+    "crates/ailand-vault",
     "crates/ailand-media",
     "crates/ailand-productivity",
     "crates/ailand-gaming",
@@ -13,7 +14,7 @@ resolver = "2"
 
 [workspace.package]
 edition = "2021"
-version = "5.0.0"
+version = "5.1.0"
 license = "MIT"
 
 [workspace.dependencies]
@@ -23,6 +24,7 @@ windows-core = "0.62.2"
 windows-future = "0.3.2"
 ailand-core = { path = "crates/ailand-core" }
 ailand-storage = { path = "crates/ailand-storage" }
+ailand-vault = { path = "crates/ailand-vault" }
 ailand-media = { path = "crates/ailand-media" }
 ailand-productivity = { path = "crates/ailand-productivity" }
 ailand-gaming = { path = "crates/ailand-gaming" }

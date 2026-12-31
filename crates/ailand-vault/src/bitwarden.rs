@@ -1,0 +1,338 @@
+//! Native Bitwarden / Vaultwarden REST protocol client built on `crate::http_client`.
+
+use ailand_core::json::{json_escape, parse_json, JsonValue};
+
+use crate::cipher::KdfConfig;
+use crate::http_client::winhttp_request;
+use crate::secret::SecretString;
+use crate::VaultError;
+
+const MAX_API_BYTES: usize = 8 * 1024 * 1024;
+const MAX_SYNC_BYTES: usize = 24 * 1024 * 1024;
+
+/// Resolved identity and API base endpoints for Bitwarden cloud or self-hosted Vaultwarden.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerEndpoints {
+    pub identity_url: String,
+    pub api_url: String,
+}
+
+impl ServerEndpoints {
+    pub fn from_base_url(raw: &str) -> Result<Self, VaultError> {
+        let mut s = raw.trim().trim_end_matches('/').to_string();
+        if s.is_empty() {
+            s = String::from("https://vault.bitwarden.com");
+        } else if !s.starts_with("https://") && !s.starts_with("http://") {
+            s = format!("https://{s}");
+        }
+        let lower = s.to_ascii_lowercase();
+        let allow_http =
+            lower.starts_with("http://127.0.0.1") || lower.starts_with("http://localhost");
+        if lower.starts_with("http://") && !allow_http {
+            return Err(VaultError::Protocol("Use HTTPS for Bitwarden / Vaultwarden"));
+        }
+        if lower == "https://vault.bitwarden.com" || lower == "https://bitwarden.com" {
+            return Ok(Self {
+                identity_url: String::from("https://identity.bitwarden.com"),
+                api_url: String::from("https://api.bitwarden.com"),
+            });
+        }
+        if lower == "https://vault.bitwarden.eu" || lower == "https://bitwarden.eu" {
+            return Ok(Self {
+                identity_url: String::from("https://identity.bitwarden.eu"),
+                api_url: String::from("https://api.bitwarden.eu"),
+            });
+        }
+        Ok(Self {
+            identity_url: format!("{s}/identity"),
+            api_url: format!("{s}/api"),
+        })
+    }
+}
+
+/// Successful authentication payload from `/identity/connect/token`.
+pub struct LoginResponse {
+    pub access_token: SecretString,
+    pub refresh_token: Option<SecretString>,
+    pub protected_key: String,
+    pub kdf: Option<KdfConfig>,
+}
+
+/// Result of attempting password login.
+pub enum LoginOutcome {
+    Authenticated(LoginResponse),
+    TwoFactorRequired { providers: Vec<u8> },
+}
+
+fn form_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            use std::fmt::Write;
+            let _ = write!(&mut out, "%{b:02X}");
+        }
+    }
+    out
+}
+
+fn parse_kdf_from_json(v: &JsonValue) -> KdfConfig {
+    let kdf_type = v.get("kdf").or_else(|| v.get("Kdf")).and_then(JsonValue::as_i64).unwrap_or(0);
+    let iterations = v
+        .get("kdfIterations")
+        .or_else(|| v.get("KdfIterations"))
+        .and_then(JsonValue::as_i64)
+        .unwrap_or(600_000)
+        .max(1) as u32;
+    if kdf_type == 1 {
+        let memory_mb = v
+            .get("kdfMemory")
+            .or_else(|| v.get("KdfMemory"))
+            .and_then(JsonValue::as_i64)
+            .unwrap_or(64)
+            .clamp(15, 1024) as u32;
+        let parallelism = v
+            .get("kdfParallelism")
+            .or_else(|| v.get("KdfParallelism"))
+            .and_then(JsonValue::as_i64)
+            .unwrap_or(4)
+            .clamp(1, 16) as u32;
+        KdfConfig::Argon2id { iterations, memory_mb, parallelism }
+    } else {
+        KdfConfig::Pbkdf2Sha256 { iterations }
+    }
+}
+
+pub fn prelogin(endpoints: &ServerEndpoints, email: &str) -> Result<KdfConfig, VaultError> {
+    let url = format!("{}/accounts/prelogin", endpoints.identity_url);
+    let body = format!(r#"{{"email":"{}"}}"#, json_escape(email.trim()));
+    let (status, bytes) = winhttp_request(
+        "POST",
+        &url,
+        "Content-Type: application/json\r\nAccept: application/json\r\n",
+        Some(body.as_bytes()),
+        MAX_API_BYTES,
+    )?;
+    if !(200..300).contains(&status) {
+        return Err(VaultError::Auth("Prelogin failed — verify server URL and email"));
+    }
+    let text = bytes.into_secret_string().ok_or(VaultError::Protocol("Invalid UTF-8"))?;
+    let json = parse_json(text.expose()).ok_or(VaultError::Protocol("Invalid prelogin JSON"))?;
+    Ok(parse_kdf_from_json(&json))
+}
+
+pub fn login(
+    endpoints: &ServerEndpoints,
+    email: &str,
+    hashed_password: &SecretString,
+    device_id: &str,
+    two_factor_code: Option<&str>,
+    two_factor_provider: u8,
+) -> Result<LoginOutcome, VaultError> {
+    let url = format!("{}/connect/token", endpoints.identity_url);
+    let mut form = format!(
+        "grant_type=password&username={}&password={}&scope=api%20offline_access&client_id=desktop&deviceType=10&deviceIdentifier={}&deviceName=AilandNative",
+        form_encode(email.trim()),
+        form_encode(hashed_password.expose()),
+        form_encode(device_id),
+    );
+    if let Some(code) = two_factor_code.map(str::trim).filter(|s| !s.is_empty()) {
+        form.push_str(&format!(
+            "&twoFactorToken={}&twoFactorProvider={}&twoFactorRemember=0",
+            form_encode(code),
+            two_factor_provider
+        ));
+    }
+    let mut form_secret = SecretString::new(form);
+    let resp = winhttp_request(
+        "POST",
+        &url,
+        "Content-Type: application/x-www-form-urlencoded\r\nAccept: application/json\r\n",
+        Some(form_secret.as_bytes()),
+        MAX_API_BYTES,
+    );
+    form_secret.clear();
+    let (status, bytes) = resp?;
+    let text = bytes.into_secret_string().ok_or(VaultError::Protocol("Invalid UTF-8"))?;
+    let json = parse_json(text.expose()).ok_or(VaultError::Protocol("Invalid login JSON"))?;
+
+    if !(200..300).contains(&status) {
+        if let Some(arr) = json.get("TwoFactorProviders").and_then(JsonValue::as_array) {
+            let providers: Vec<u8> = arr
+                .iter()
+                .filter_map(|v| {
+                    v.as_str()
+                        .and_then(|s| s.parse::<u8>().ok())
+                        .or_else(|| v.as_i64().and_then(|n| u8::try_from(n).ok()))
+                })
+                .collect();
+            return Ok(LoginOutcome::TwoFactorRequired { providers });
+        }
+        return Err(VaultError::Auth("Invalid email, password, or 2FA code"));
+    }
+
+    let access = json
+        .get("access_token")
+        .and_then(JsonValue::as_str)
+        .ok_or(VaultError::Protocol("Login response missing access_token"))?;
+    let key = json
+        .get("Key")
+        .or_else(|| json.get("key"))
+        .and_then(JsonValue::as_str)
+        .ok_or(VaultError::Protocol("Login response missing protected Key"))?;
+    let refresh = json
+        .get("refresh_token")
+        .and_then(JsonValue::as_str)
+        .map(SecretString::from_str_copy);
+    let kdf = json.get("Kdf").or_else(|| json.get("kdf")).map(|_| parse_kdf_from_json(&json));
+
+    Ok(LoginOutcome::Authenticated(LoginResponse {
+        access_token: SecretString::from_str_copy(access),
+        refresh_token: refresh,
+        protected_key: key.to_string(),
+        kdf,
+    }))
+}
+
+pub fn refresh_access_token(
+    endpoints: &ServerEndpoints,
+    refresh_token: &SecretString,
+) -> Result<(SecretString, Option<SecretString>), VaultError> {
+    let url = format!("{}/connect/token", endpoints.identity_url);
+    let mut form = SecretString::new(format!(
+        "grant_type=refresh_token&client_id=desktop&refresh_token={}",
+        form_encode(refresh_token.expose())
+    ));
+    let resp = winhttp_request(
+        "POST",
+        &url,
+        "Content-Type: application/x-www-form-urlencoded\r\nAccept: application/json\r\n",
+        Some(form.as_bytes()),
+        MAX_API_BYTES,
+    );
+    form.clear();
+    let (status, bytes) = resp?;
+    if !(200..300).contains(&status) {
+        return Err(VaultError::Auth("Session refresh expired"));
+    }
+    let text = bytes.into_secret_string().ok_or(VaultError::Protocol("Invalid UTF-8"))?;
+    let json = parse_json(text.expose()).ok_or(VaultError::Protocol("Invalid refresh JSON"))?;
+    let access = json
+        .get("access_token")
+        .and_then(JsonValue::as_str)
+        .ok_or(VaultError::Protocol("Refresh missing access_token"))?;
+    let new_refresh = json
+        .get("refresh_token")
+        .and_then(JsonValue::as_str)
+        .map(SecretString::from_str_copy);
+    Ok((SecretString::from_str_copy(access), new_refresh))
+}
+
+fn auth_header(token: &SecretString, json_content: bool) -> SecretString {
+    if json_content {
+        SecretString::new(format!(
+            "Authorization: Bearer {}\r\nContent-Type: application/json\r\nAccept: application/json\r\n",
+            token.expose()
+        ))
+    } else {
+        SecretString::new(format!(
+            "Authorization: Bearer {}\r\nAccept: application/json\r\n",
+            token.expose()
+        ))
+    }
+}
+
+/// Downloads the encrypted Bitwarden `/api/sync` JSON payload (never decrypted on disk).
+pub fn sync_raw(
+    endpoints: &ServerEndpoints,
+    access_token: &SecretString,
+) -> Result<String, VaultError> {
+    let url = format!("{}/sync?excludeDomains=true", endpoints.api_url);
+    let mut hdr = auth_header(access_token, false);
+    let resp = winhttp_request("GET", &url, hdr.expose(), None, MAX_SYNC_BYTES);
+    hdr.clear();
+    let (status, bytes) = resp?;
+    if status == 401 {
+        return Err(VaultError::Auth("Access token expired"));
+    }
+    if !(200..300).contains(&status) {
+        return Err(VaultError::Network("Vault sync failed"));
+    }
+    String::from_utf8(bytes.expose().to_vec())
+        .map_err(|_| VaultError::Protocol("Sync JSON not UTF-8"))
+}
+
+pub fn create_cipher(
+    endpoints: &ServerEndpoints,
+    access_token: &SecretString,
+    cipher_json: &SecretString,
+) -> Result<String, VaultError> {
+    let url = format!("{}/ciphers", endpoints.api_url);
+    let mut hdr = auth_header(access_token, true);
+    let resp =
+        winhttp_request("POST", &url, hdr.expose(), Some(cipher_json.as_bytes()), MAX_API_BYTES);
+    hdr.clear();
+    let (status, bytes) = resp?;
+    if !(200..300).contains(&status) {
+        return Err(VaultError::Network("Failed to create vault item"));
+    }
+    String::from_utf8(bytes.expose().to_vec()).map_err(|_| VaultError::Protocol("Invalid UTF-8"))
+}
+
+pub fn update_cipher(
+    endpoints: &ServerEndpoints,
+    access_token: &SecretString,
+    cipher_id: &str,
+    cipher_json: &SecretString,
+) -> Result<(), VaultError> {
+    let url = format!("{}/ciphers/{}", endpoints.api_url, form_encode(cipher_id));
+    let mut hdr = auth_header(access_token, true);
+    let resp =
+        winhttp_request("PUT", &url, hdr.expose(), Some(cipher_json.as_bytes()), MAX_API_BYTES);
+    hdr.clear();
+    let (status, _bytes) = resp?;
+    if !(200..300).contains(&status) {
+        return Err(VaultError::Network("Failed to update vault item"));
+    }
+    Ok(())
+}
+
+pub fn soft_delete_cipher(
+    endpoints: &ServerEndpoints,
+    access_token: &SecretString,
+    cipher_id: &str,
+) -> Result<(), VaultError> {
+    let url = format!("{}/ciphers/{}/delete", endpoints.api_url, form_encode(cipher_id));
+    let mut hdr = auth_header(access_token, false);
+    let resp = winhttp_request("PUT", &url, hdr.expose(), None, MAX_API_BYTES);
+    hdr.clear();
+    let (status, _bytes) = resp?;
+    if !(200..300).contains(&status) {
+        return Err(VaultError::Network("Failed to delete vault item"));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_cloud_eu_and_self_hosted_endpoints() {
+        let us = ServerEndpoints::from_base_url("https://vault.bitwarden.com/").unwrap();
+        assert_eq!(us.identity_url, "https://identity.bitwarden.com");
+        assert_eq!(us.api_url, "https://api.bitwarden.com");
+
+        let eu = ServerEndpoints::from_base_url("vault.bitwarden.eu").unwrap();
+        assert_eq!(eu.identity_url, "https://identity.bitwarden.eu");
+        assert_eq!(eu.api_url, "https://api.bitwarden.eu");
+
+        let vw = ServerEndpoints::from_base_url("https://vw.mydomain.org/").unwrap();
+        assert_eq!(vw.identity_url, "https://vw.mydomain.org/identity");
+        assert_eq!(vw.api_url, "https://vw.mydomain.org/api");
+
+        assert!(ServerEndpoints::from_base_url("http://insecure.example.com").is_err());
+        assert!(ServerEndpoints::from_base_url("http://127.0.0.1:8080").is_ok());
+    }
+}

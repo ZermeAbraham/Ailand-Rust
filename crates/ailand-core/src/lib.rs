@@ -23,6 +23,7 @@ pub mod smart_clip;
 pub mod smooth;
 pub mod state;
 pub mod theme;
+pub mod vault_ui;
 
 pub use app_launch::{
     classify_app_launch, compute_app_launch_frame, AppLaunchData, AppLaunchFrame, AppLaunchKind,
@@ -114,3 +115,4 @@ pub use state::{
     SPRING_FERRO,
 };
 pub use theme::{theme_spec, ColorRgba, ThemeId, ThemeSpec};
+pub use vault_ui::{hit_test_vault_tab, VaultLayout, VaultRowRects, VaultRowView, VaultUiScreen, VaultViewModel, VAULT_VISIBLE_ROWS};

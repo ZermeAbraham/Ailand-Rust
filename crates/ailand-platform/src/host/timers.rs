@@ -30,6 +30,9 @@ const TIMER_IDLE_TRIM: usize = 17;
 const TIMER_PEEK_DWELL: usize = 18;
 const TIMER_LIVE_TICK: usize = 19;
 const TIMER_SHELL_PROGRESS: usize = 20;
+const TIMER_VAULT_AUTOLOCK: usize = 21;
+const TIMER_VAULT_CLIP_CLEAR: usize = 22;
+const TIMER_VAULT_TOTP_TICK: usize = 23;
 
 const LIVE_TICK_INTERVAL_MS: u32 = 1_000;
 const SHELL_PROGRESS_INTERVAL_MS: u32 = 500;
@@ -226,6 +229,41 @@ impl AppState {
         } else if !want && self.live_tick_armed {
             unsafe { let _ = KillTimer(Some(self.hwnd), TIMER_LIVE_TICK); }
             self.live_tick_armed = false;
+        }
+    }
+
+    pub(super) fn set_vault_autolock_timer(&mut self, active: bool) {
+        if active {
+            let mins = self.model.settings.vault_autolock_mins.clamp(1, 60) as u32;
+            unsafe {
+                let _ = SetTimer(Some(self.hwnd), TIMER_VAULT_AUTOLOCK, mins * 60_000, None);
+            }
+            self.vault_autolock_armed = true;
+        } else if self.vault_autolock_armed {
+            unsafe { let _ = KillTimer(Some(self.hwnd), TIMER_VAULT_AUTOLOCK); }
+            self.vault_autolock_armed = false;
+        }
+    }
+
+    pub(super) fn arm_vault_clip_clear_timer(&mut self) {
+        unsafe {
+            let _ = SetTimer(
+                Some(self.hwnd),
+                TIMER_VAULT_CLIP_CLEAR,
+                super::vault_ctl::VAULT_CLIP_CLEAR_MS,
+                None,
+            );
+        }
+        self.vault_clip_clear_armed = true;
+    }
+
+    pub(super) fn set_vault_totp_timer(&mut self, active: bool) {
+        if active && !self.vault_totp_armed {
+            unsafe { let _ = SetTimer(Some(self.hwnd), TIMER_VAULT_TOTP_TICK, 1_000, None); }
+            self.vault_totp_armed = true;
+        } else if !active && self.vault_totp_armed {
+            unsafe { let _ = KillTimer(Some(self.hwnd), TIMER_VAULT_TOTP_TICK); }
+            self.vault_totp_armed = false;
         }
     }
 
@@ -437,6 +475,17 @@ impl AppState {
             TIMER_PEEK_DWELL => self.on_peek_dwell_tick(),
             TIMER_LIVE_TICK => self.on_live_tick(),
             TIMER_SHELL_PROGRESS => self.on_shell_progress_tick(),
+            TIMER_VAULT_AUTOLOCK => {
+                self.vault_autolock_armed = false;
+                let _ = unsafe { KillTimer(Some(self.hwnd), TIMER_VAULT_AUTOLOCK) };
+                self.lock_vault(Some("Auto-bloqueado por inactividad"));
+            }
+            TIMER_VAULT_CLIP_CLEAR => {
+                self.vault_clip_clear_armed = false;
+                let _ = unsafe { KillTimer(Some(self.hwnd), TIMER_VAULT_CLIP_CLEAR) };
+                self.on_vault_clip_clear_tick();
+            }
+            TIMER_VAULT_TOTP_TICK => self.on_vault_totp_tick(),
             TIMER_SHOT_DELAY => {
                 self.shot_delay_armed = false;
                 let _ = unsafe { KillTimer(Some(self.hwnd), TIMER_SHOT_DELAY) };
@@ -482,6 +531,9 @@ impl AppState {
                 if !self.model.hovered
                     && !self.model.drag_active
                     && !self.outgoing_drag.load(Ordering::Relaxed)
+                    && !self.vault_has_text_focus()
+                    && !self.vault_state.is_busy()
+                    && !self.vault_state.hello_in_flight
                     && matches!(self.model.state, IslandState::Expanded | IslandState::Compact)
                 {
                     let back = self.idle_return_state();
@@ -501,6 +553,7 @@ impl AppState {
             TIMER_GAMEBAR_INPUT, TIMER_FG_DEBOUNCE, TIMER_SHOT_DELAY, TIMER_DEVCHANGE,
             TIMER_QUICK_ASK_ESC, TIMER_DISCORD_EXIT_CHECK, TIMER_DISCORD_TOPMOST,
             TIMER_IDLE_TRIM, TIMER_PEEK_DWELL, TIMER_LIVE_TICK, TIMER_SHELL_PROGRESS,
+            TIMER_VAULT_AUTOLOCK, TIMER_VAULT_CLIP_CLEAR, TIMER_VAULT_TOTP_TICK,
         ] {
             let _ = unsafe { KillTimer(Some(self.hwnd), tid) };
         }

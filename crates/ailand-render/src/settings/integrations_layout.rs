@@ -90,6 +90,13 @@ pub(super) fn integ_playnite_btn_rect(vis: usize) -> RectF {
 }
 
 #[inline]
+pub(super) fn integ_vault_autolock_rect(vis: usize) -> RectF {
+    let r = row_rect(vis);
+    let tog = row_toggle_rect(vis);
+    RectF::new(tog.x - 86.0, r.center_y() - 12.0, 78.0, 24.0)
+}
+
+#[inline]
 pub(super) fn integ_weather_city_rect(vis: usize) -> RectF {
     let r = row_rect(vis);
     RectF::new(r.right() - 284.0, r.center_y() - 13.0, 282.0, 26.0)
@@ -202,6 +209,15 @@ pub(super) fn hit_test_integrations(scroll: usize, px: f32, py: f32) -> Option<S
                 .then_some(SettingsAction::FocusTextField(SettingsTextField::WeatherCity)),
             15 => tog_hit.contains(px, py).then_some(SettingsAction::ToggleSmoothAutoLite),
             16 => tog_hit.contains(px, py).then_some(SettingsAction::ToggleBatteryAlerts),
+            17 => {
+                if integ_vault_autolock_rect(vis).contains(px, py) {
+                    Some(SettingsAction::CycleVaultAutolock)
+                } else if tog_hit.contains(px, py) {
+                    Some(SettingsAction::ToggleModVault)
+                } else {
+                    None
+                }
+            }
             _ => None,
         };
     }

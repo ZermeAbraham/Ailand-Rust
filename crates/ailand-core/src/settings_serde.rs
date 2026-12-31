@@ -7,7 +7,7 @@ use crate::settings::AppSettings;
 impl AppSettings {
     pub fn to_json(&self) -> String {
         format!(
-            r#"{{"theme":"{}","show_lyrics":{},"audio_reactive_waves":{},"aura_intensity":{},"hover_to_open":{},"auto_close_on_leave":{},"oled_care":{},"eco_mode":{},"game_mode_hide_island":{},"app_launch_animations":{},"gamepad_haptics":{},"clipboard_max_texts":{},"clipboard_max_images":{},"tv_profile_id":"{}","desktop_profile_id":"{}","playnite_path":"{}","mod_clipboard":{},"mod_shelf":{},"mod_weather":{},"mod_gaming":{},"mod_otp":{},"mod_discord":{},"mod_notifications":{},"otp_windows_notifications":{},"smooth_auto_lite":{},"battery_alerts":{},"smart_browser_peek":{},"otp_allow_any_app":{},"imap_enabled":{},"imap_provider":"{}","imap_host":"{}","imap_port":{},"imap_email":"{}","discord_client_id":"{}","discord_channel_url":"{}","discord_trigger_games":"{}","discord_target_channel_id":"{}","discord_target_channel_name":"{}","discord_target_guild_name":"{}","discord_close_after_call":{},"onboarding_completed":{},"monitor_index":{},"x_offset_dip":{},"hotkeys":{}}}"#,
+            r#"{{"theme":"{}","show_lyrics":{},"audio_reactive_waves":{},"aura_intensity":{},"hover_to_open":{},"auto_close_on_leave":{},"oled_care":{},"eco_mode":{},"game_mode_hide_island":{},"app_launch_animations":{},"gamepad_haptics":{},"clipboard_max_texts":{},"clipboard_max_images":{},"tv_profile_id":"{}","desktop_profile_id":"{}","playnite_path":"{}","mod_clipboard":{},"mod_shelf":{},"mod_weather":{},"mod_gaming":{},"mod_vault":{},"vault_autolock_mins":{},"vault_hello_enabled":{},"mod_otp":{},"mod_discord":{},"mod_notifications":{},"otp_windows_notifications":{},"smooth_auto_lite":{},"battery_alerts":{},"smart_browser_peek":{},"otp_allow_any_app":{},"imap_enabled":{},"imap_provider":"{}","imap_host":"{}","imap_port":{},"imap_email":"{}","discord_client_id":"{}","discord_channel_url":"{}","discord_trigger_games":"{}","discord_target_channel_id":"{}","discord_target_channel_name":"{}","discord_target_guild_name":"{}","discord_close_after_call":{},"onboarding_completed":{},"monitor_index":{},"x_offset_dip":{},"hotkeys":{}}}"#,
             Self::theme_key(self.theme),
             self.show_lyrics,
             self.audio_reactive_waves,
@@ -28,6 +28,9 @@ impl AppSettings {
             self.mod_shelf,
             self.mod_weather,
             self.mod_gaming,
+            self.mod_vault,
+            self.vault_autolock_mins,
+            self.vault_hello_enabled,
             self.mod_otp,
             self.mod_discord,
             self.mod_notifications,
@@ -120,6 +123,15 @@ impl AppSettings {
         }
         if let Some(b) = v.get("mod_gaming").and_then(|x| x.as_bool()) {
             s.mod_gaming = b;
+        }
+        if let Some(b) = v.get("mod_vault").and_then(|x| x.as_bool()) {
+            s.mod_vault = b;
+        }
+        if let Some(n) = v.get("vault_autolock_mins").and_then(|x| x.as_i64()) {
+            s.vault_autolock_mins = n.clamp(1, 60) as u16;
+        }
+        if let Some(b) = v.get("vault_hello_enabled").and_then(|x| x.as_bool()) {
+            s.vault_hello_enabled = b;
         }
         if let Some(b) = v.get("mod_otp").and_then(|x| x.as_bool()) {
             s.mod_otp = b;

@@ -16,16 +16,18 @@ pub enum HubTab {
     Clipboard,
     Shelf,
     Weather,
+    Vault,
     Discord,
     Timer,
 }
 
 impl HubTab {
-    pub const ALL: [HubTab; 6] = [
+    pub const ALL: [HubTab; 7] = [
         HubTab::Home,
         HubTab::Clipboard,
         HubTab::Shelf,
         HubTab::Weather,
+        HubTab::Vault,
         HubTab::Discord,
         HubTab::Timer,
     ];
@@ -36,6 +38,7 @@ impl HubTab {
             HubTab::Clipboard => "Portapapeles",
             HubTab::Shelf => "Estante",
             HubTab::Weather => "Clima",
+            HubTab::Vault => "Vault",
             HubTab::Discord => "Discord",
             HubTab::Timer => "Timer",
         }
@@ -101,6 +104,23 @@ pub enum ExpandedAction {
     DiscordLaunchOrFocus,
     DiscordCloseApp,
     DiscordRefresh,
+    // Vault (lazy Bitwarden / Vaultwarden + Windows Hello TPM)
+    VaultFocusField(u8),
+    VaultSubmit,
+    VaultHelloUnlock,
+    VaultToggleSearch,
+    VaultSync,
+    VaultLock,
+    VaultSignOut,
+    VaultNewItem,
+    VaultEditItem(usize),
+    VaultCopyUser(usize),
+    VaultCopyPass(usize),
+    VaultCopyTotp(usize),
+    VaultAutoType(usize),
+    VaultGenPassword,
+    VaultCancelEdit,
+    VaultSaveEdit,
 }
 
 /// Returns the visible Minimal Hub tabs honoring enabled modules in `ModuleFlags`.
@@ -110,7 +130,7 @@ pub fn visible_hub_tabs(flags: ModuleFlags) -> Vec<HubTab> {
 
 /// Returns visible hub tabs including the dynamic `HubTab::Timer` only while a timer is active.
 pub fn visible_hub_tabs_with_timer(flags: ModuleFlags, show_timer: bool) -> Vec<HubTab> {
-    let mut tabs = Vec::with_capacity(6);
+    let mut tabs = Vec::with_capacity(7);
     tabs.push(HubTab::Home);
     if flags.clipboard {
         tabs.push(HubTab::Clipboard);
@@ -120,6 +140,9 @@ pub fn visible_hub_tabs_with_timer(flags: ModuleFlags, show_timer: bool) -> Vec<
     }
     if flags.weather {
         tabs.push(HubTab::Weather);
+    }
+    if flags.vault {
+        tabs.push(HubTab::Vault);
     }
     if flags.discord {
         tabs.push(HubTab::Discord);
@@ -134,7 +157,7 @@ pub fn visible_hub_tabs_with_timer(flags: ModuleFlags, show_timer: bool) -> Vec<
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ExpandedHeaderLayout {
     pub header_band: RectF,
-    pub tabs: [(HubTab, RectF); 6],
+    pub tabs: [(HubTab, RectF); 7],
     pub tab_count: usize,
     pub privacy_btn: RectF,
     pub gamebar_btn: RectF,
@@ -162,10 +185,17 @@ impl ExpandedHeaderLayout {
         let pad_x = 18.0;
         let y = pill.y + 10.0;
         let h = 26.0;
-        let compact_tabs = show_timer && modules.clipboard && modules.shelf && modules.weather && modules.discord;
-        let gap = if compact_tabs { 7.0 } else { 10.0 };
+        let enabled_count = 1
+            + usize::from(modules.clipboard)
+            + usize::from(modules.shelf)
+            + usize::from(modules.weather)
+            + usize::from(modules.vault)
+            + usize::from(modules.discord)
+            + usize::from(show_timer);
+        let compact_tabs = enabled_count >= 6;
+        let gap = if compact_tabs { 6.0 } else { 8.0 };
         let mut cx = pill.x + pad_x;
-        let mut tabs = [(HubTab::Home, RectF::empty()); 6];
+        let mut tabs = [(HubTab::Home, RectF::empty()); 7];
         let mut count = 0usize;
         for tab in HubTab::ALL {
             let show = match tab {
@@ -173,6 +203,7 @@ impl ExpandedHeaderLayout {
                 HubTab::Clipboard => modules.clipboard,
                 HubTab::Shelf => modules.shelf,
                 HubTab::Weather => modules.weather,
+                HubTab::Vault => modules.vault,
                 HubTab::Discord => modules.discord,
                 HubTab::Timer => show_timer,
             };
@@ -181,21 +212,23 @@ impl ExpandedHeaderLayout {
             }
             let w = if compact_tabs {
                 match tab {
-                    HubTab::Home => 40.0,
-                    HubTab::Clipboard => 80.0,
-                    HubTab::Shelf => 50.0,
-                    HubTab::Weather => 38.0,
-                    HubTab::Discord => 50.0,
-                    HubTab::Timer => 40.0,
+                    HubTab::Home => 38.0,
+                    HubTab::Clipboard => 74.0,
+                    HubTab::Shelf => 46.0,
+                    HubTab::Weather => 34.0,
+                    HubTab::Vault => 34.0,
+                    HubTab::Discord => 46.0,
+                    HubTab::Timer => 36.0,
                 }
             } else {
                 match tab {
-                    HubTab::Home => 46.0,
-                    HubTab::Clipboard => 88.0,
-                    HubTab::Shelf => 56.0,
-                    HubTab::Weather => 44.0,
-                    HubTab::Discord => 56.0,
-                    HubTab::Timer => 44.0,
+                    HubTab::Home => 44.0,
+                    HubTab::Clipboard => 82.0,
+                    HubTab::Shelf => 52.0,
+                    HubTab::Weather => 40.0,
+                    HubTab::Vault => 40.0,
+                    HubTab::Discord => 52.0,
+                    HubTab::Timer => 40.0,
                 }
             };
             tabs[count] = (tab, RectF::new(cx, y, w, h));
@@ -378,7 +411,7 @@ mod tests {
     fn expanded_media_and_lyrics_layouts_have_zero_overlaps() {
         let pill = RectF::new(0.0, 0.0, EXPANDED_W, EXPANDED_H);
         let hdr_all = ExpandedHeaderLayout::for_pill_with_modules_and_timer(pill, ModuleFlags::ALL_ON, true);
-        assert_eq!(hdr_all.active_tabs().len(), 6);
+        assert_eq!(hdr_all.active_tabs().len(), 7);
         for &(_, tab_r) in hdr_all.active_tabs() {
             assert!(!rects_overlap(hdr_all.privacy_btn, tab_r), "privacy_btn overlaps tab {tab_r:?}");
         }

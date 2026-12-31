@@ -32,7 +32,7 @@ use crate::d2d::{AlignedFormat, D2dContext};
 
 pub const DISPLAYS_VISIBLE_PROFILES: usize = 4;
 pub const HOTKEY_VISIBLE_ROWS: usize = 6;
-pub const INTEGRATIONS_TOTAL_ROWS: usize = 17;
+pub const INTEGRATIONS_TOTAL_ROWS: usize = 18;
 pub const INTEGRATIONS_VISIBLE_ROWS: usize = 6;
 
 /// Editable inline text fields inside `SettingsSection::Integrations`.
@@ -104,6 +104,8 @@ pub enum SettingsAction {
     ToggleModShelf,
     ToggleModWeather,
     ToggleModGaming,
+    ToggleModVault,
+    CycleVaultAutolock,
     ToggleModOtp,
     ToggleOtpWindowsNotifications,
     ToggleSmoothAutoLite,

@@ -158,6 +158,20 @@ impl AppState {
                     self.render_now(false);
                 }
             }
+            HubTab::Vault => {
+                if let Some(ref mut vm) = self.model.vault {
+                    if vm.screen == ailand_core::VaultUiScreen::Unlocked {
+                        let max_scroll = vm.rows.len().saturating_sub(ailand_core::VAULT_VISIBLE_ROWS);
+                        vm.scroll = if step_up {
+                            vm.scroll.saturating_sub(1)
+                        } else {
+                            (vm.scroll + 1).min(max_scroll)
+                        };
+                        self.sync_vault_timers();
+                        self.render_now(false);
+                    }
+                }
+            }
             HubTab::Home | HubTab::Weather | HubTab::Timer => {}
         }
     }

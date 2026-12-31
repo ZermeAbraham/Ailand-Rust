@@ -8,6 +8,7 @@ mod sqlite;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
+pub use dpapi::{dpapi_protect_base64, dpapi_unprotect_base64};
 pub use migrations::{unix_now_sec, CURRENT_SCHEMA_VERSION};
 pub use sqlite::{IntegrityCheck, WinSqlite, SQLITE_DONE, SQLITE_ROW};
 

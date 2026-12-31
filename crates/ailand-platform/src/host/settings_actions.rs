@@ -113,6 +113,30 @@ impl AppState {
                     self.stop_gaming_monitors();
                 }
             }
+            SettingsAction::ToggleModVault => {
+                self.model.settings.mod_vault = !self.model.settings.mod_vault;
+                if !self.model.settings.mod_vault {
+                    self.lock_vault(None);
+                    if self.model.active_tab == ailand_core::HubTab::Vault {
+                        self.model.active_tab = ailand_core::HubTab::Home;
+                    }
+                }
+                status = if self.model.settings.mod_vault {
+                    "Bóveda Bitwarden / Vaultwarden activada (0 MB en reposo)".into()
+                } else {
+                    "Bóveda desactivada y memoria limpiada".into()
+                };
+            }
+            SettingsAction::CycleVaultAutolock => {
+                self.model.settings.vault_autolock_mins = match self.model.settings.vault_autolock_mins {
+                    0..=2 => 5,
+                    3..=7 => 15,
+                    8..=20 => 30,
+                    _ => 1,
+                };
+                self.sync_vault_timers();
+                status = format!("Auto-bloqueo Vault: {} min", self.model.settings.vault_autolock_mins);
+            }
             SettingsAction::ToggleModOtp => {
                 self.model.settings.mod_otp = !self.model.settings.mod_otp;
                 self.sync_notification_service();

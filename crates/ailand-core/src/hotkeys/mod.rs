@@ -25,10 +25,11 @@ pub enum HotkeyAction {
     Screenshot,
     PasteOtp,
     DiscordVoice,
+    Vault,
 }
 
 impl HotkeyAction {
-    pub const ALL: [HotkeyAction; 12] = [
+    pub const ALL: [HotkeyAction; 13] = [
         HotkeyAction::GameBar,
         HotkeyAction::TogglePeek,
         HotkeyAction::ToggleHdr,
@@ -41,6 +42,7 @@ impl HotkeyAction {
         HotkeyAction::Screenshot,
         HotkeyAction::PasteOtp,
         HotkeyAction::DiscordVoice,
+        HotkeyAction::Vault,
     ];
 
     pub const fn index(self) -> usize {
@@ -57,6 +59,7 @@ impl HotkeyAction {
             HotkeyAction::Screenshot => 9,
             HotkeyAction::PasteOtp => 10,
             HotkeyAction::DiscordVoice => 11,
+            HotkeyAction::Vault => 12,
         }
     }
 
@@ -80,6 +83,7 @@ impl HotkeyAction {
             HotkeyAction::Screenshot => "screenshot",
             HotkeyAction::PasteOtp => "paste_otp",
             HotkeyAction::DiscordVoice => "discord_voice",
+            HotkeyAction::Vault => "vault",
         }
     }
 
@@ -97,6 +101,7 @@ impl HotkeyAction {
             HotkeyAction::Screenshot => "Captura y Editor OCR",
             HotkeyAction::PasteOtp => "Pegar último OTP",
             HotkeyAction::DiscordVoice => "Discord Voz (Mute / Canal)",
+            HotkeyAction::Vault => "Bóveda (Bitwarden / Vaultwarden)",
         }
     }
 
@@ -115,6 +120,7 @@ impl HotkeyAction {
             HotkeyAction::Screenshot => HotkeyBinding::new(ca, b'P' as u32),
             HotkeyAction::PasteOtp => HotkeyBinding::new(ca, b'O' as u32),
             HotkeyAction::DiscordVoice => HotkeyBinding::new(ca, b'D' as u32),
+            HotkeyAction::Vault => HotkeyBinding::new(ca, b'K' as u32),
         }
     }
 }
@@ -169,12 +175,12 @@ impl HotkeyBinding {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HotkeyConfig {
-    bindings: [HotkeyBinding; 12],
+    bindings: [HotkeyBinding; 13],
 }
 
 impl Default for HotkeyConfig {
     fn default() -> Self {
-        let mut bindings = [HotkeyBinding::empty(); 12];
+        let mut bindings = [HotkeyBinding::empty(); 13];
         for act in HotkeyAction::ALL {
             bindings[act.index()] = act.default_binding();
         }

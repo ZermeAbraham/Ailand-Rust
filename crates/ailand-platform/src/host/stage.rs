@@ -126,6 +126,9 @@ impl AppState {
             if self.model.clipboard_search_active {
                 self.set_clipboard_search_focus(false);
             }
+            if self.model.active_tab == HubTab::Vault {
+                self.on_leave_vault_tab();
+            }
         }
     }
 

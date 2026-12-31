@@ -1,0 +1,15 @@
+[package]
+name = "ailand-vault"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+ailand-core = { workspace = true }
+ailand-storage = { workspace = true }
+windows-core = { workspace = true }
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Networking_WinHttp",
+    "Win32_Security_Cryptography",
+] }

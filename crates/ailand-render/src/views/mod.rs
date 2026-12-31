@@ -20,6 +20,7 @@ mod shelf;
 mod shell;
 mod timer_tab;
 mod toast;
+mod vault;
 mod weather;
 mod weather_icon;
 
@@ -341,7 +342,7 @@ fn paint_expanded(
     vectors: &VectorAssets,
     scratch: &mut Vec<u16>,
     text_buf: &mut String,
-    tab_widths: &mut [Option<f32>; 6],
+    tab_widths: &mut [Option<f32>; 7],
     formats: &TextFormats,
     pill: RectF,
     pill_radius: f32,
@@ -459,6 +460,21 @@ fn paint_expanded(
             model,
             translucent,
             alpha,
+            prim_col,
+            sec_col,
+        ),
+        HubTab::Vault => vault::paint_tab_vault_boxless(
+            dc,
+            brush,
+            scratch,
+            text_buf,
+            formats,
+            pill,
+            model,
+            accent_col,
+            translucent,
+            alpha,
+            hairline,
             prim_col,
             sec_col,
         ),

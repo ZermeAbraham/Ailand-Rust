@@ -108,6 +108,9 @@ impl AppState {
                 svc.send(ailand_gaming::DiscordCmd::SetTabVisible(false));
             }
         }
+        if prev == HubTab::Vault && tab != HubTab::Vault {
+            self.on_leave_vault_tab();
+        }
         match tab {
             HubTab::Clipboard => {
                 self.check_incognito_expiry();
@@ -119,6 +122,7 @@ impl AppState {
                 }
             }
             HubTab::Weather => self.activate_weather_tab(),
+            HubTab::Vault => self.on_enter_vault_tab(prev != HubTab::Vault),
             HubTab::Discord => self.sync_discord_tab_visibility(),
             HubTab::Home | HubTab::Timer => {}
         }

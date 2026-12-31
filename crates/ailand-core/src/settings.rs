@@ -48,6 +48,7 @@ pub struct ModuleFlags {
     pub shelf: bool,
     pub weather: bool,
     pub gaming: bool,
+    pub vault: bool,
     pub discord: bool,
 }
 
@@ -57,6 +58,7 @@ impl ModuleFlags {
         shelf: true,
         weather: true,
         gaming: true,
+        vault: true,
         discord: true,
     };
 
@@ -66,6 +68,7 @@ impl ModuleFlags {
             shelf: s.mod_shelf,
             weather: s.mod_weather,
             gaming: s.mod_gaming,
+            vault: s.mod_vault,
             discord: s.mod_discord,
         }
     }
@@ -76,6 +79,7 @@ impl ModuleFlags {
             shelf: true,
             weather: true,
             gaming: true,
+            vault: true,
             discord: false,
         }
     }
@@ -104,6 +108,9 @@ pub struct AppSettings {
     pub mod_shelf: bool,
     pub mod_weather: bool,
     pub mod_gaming: bool,
+    pub mod_vault: bool,
+    pub vault_autolock_mins: u16,
+    pub vault_hello_enabled: bool,
     pub mod_otp: bool,
     pub mod_discord: bool,
     pub mod_notifications: bool,
@@ -153,6 +160,9 @@ impl Default for AppSettings {
             mod_shelf: true,
             mod_weather: true,
             mod_gaming: true,
+            mod_vault: true,
+            vault_autolock_mins: 5,
+            vault_hello_enabled: true,
             mod_otp: true,
             mod_discord: false,
             mod_notifications: false,

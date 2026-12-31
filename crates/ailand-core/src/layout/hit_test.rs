@@ -292,6 +292,10 @@ pub fn hit_test_expanded_hub_with_extras(
                 return Some(ExpandedAction::TimerStop);
             }
         }
+        HubTab::Vault => {
+            // Vault hit-testing lives in `crate::vault_ui::hit_test_vault_tab`.
+            return None;
+        }
     }
     None
 }
@@ -307,7 +311,7 @@ mod tests {
         let mut modules = ModuleFlags::default_hub();
         assert_eq!(
             visible_hub_tabs(modules),
-            vec![HubTab::Home, HubTab::Clipboard, HubTab::Shelf, HubTab::Weather]
+            vec![HubTab::Home, HubTab::Clipboard, HubTab::Shelf, HubTab::Weather, HubTab::Vault]
         );
         modules.discord = true;
         assert_eq!(
@@ -317,11 +321,13 @@ mod tests {
                 HubTab::Clipboard,
                 HubTab::Shelf,
                 HubTab::Weather,
+                HubTab::Vault,
                 HubTab::Discord,
             ]
         );
         modules.weather = false;
         modules.clipboard = false;
+        modules.vault = false;
         modules.discord = false;
         assert_eq!(visible_hub_tabs(modules), vec![HubTab::Home, HubTab::Shelf]);
 

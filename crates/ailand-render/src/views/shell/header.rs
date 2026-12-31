@@ -15,8 +15,9 @@ fn tab_cache_idx(tab: HubTab) -> usize {
         HubTab::Clipboard => 1,
         HubTab::Shelf => 2,
         HubTab::Weather => 3,
-        HubTab::Discord => 4,
-        HubTab::Timer => 5,
+        HubTab::Vault => 4,
+        HubTab::Discord => 5,
+        HubTab::Timer => 6,
     }
 }
 
@@ -26,7 +27,7 @@ pub(in crate::views) fn paint_expanded_header(
     dwrite: &IDWriteFactory,
     brush: &ID2D1SolidColorBrush,
     scratch: &mut Vec<u16>,
-    tab_widths: &mut [Option<f32>; 6],
+    tab_widths: &mut [Option<f32>; 7],
     formats: &TextFormats,
     pill: RectF,
     model: &IslandModel,

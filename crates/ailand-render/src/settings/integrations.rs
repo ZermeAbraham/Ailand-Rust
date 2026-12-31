@@ -20,7 +20,7 @@ use super::integrations_layout::{
     integ_discord_cred_rects, integ_discord_voice_rects, integ_gemini_rects,
     integ_imap_host_port_rects, integ_imap_mail_rect, integ_imap_pass_rects, integ_imap_prov_rect,
     integ_notif_recheck_rect, integ_otp_test_rect, integ_playnite_btn_rect,
-    integ_weather_city_rect,
+    integ_vault_autolock_rect, integ_weather_city_rect,
 };
 use super::{
     col, d2d_r, draw_btn_bg, draw_scrollbar, draw_sep, draw_toggle, row_rect, row_toggle_rect, rr,
@@ -280,6 +280,14 @@ pub(super) fn paint_integrations_section(
                 text(dc, scratch, brush, prim, "Alertas batería (Mandos + BT)", &f.label, RectF::new(r.x, r.y + 4.0, r.w - 64.0, 20.0), DWRITE_TEXT_ALIGNMENT_LEADING);
                 text(dc, scratch, brush, muted, "Avisa al ≤20% / ≤10% (HID/XInput prioritario sobre BT)", &f.sub, RectF::new(r.x, r.y + 23.0, r.w - 64.0, 18.0), DWRITE_TEXT_ALIGNMENT_LEADING);
                 draw_toggle(dc, brush, tog, st.settings.battery_alerts, accent, hov(SettingsAction::ToggleBatteryAlerts));
+            }
+            17 => {
+                text(dc, scratch, brush, prim, "Bóveda Bitwarden / Vaultwarden", &f.label, RectF::new(r.x, r.y + 4.0, r.w - 156.0, 20.0), DWRITE_TEXT_ALIGNMENT_LEADING);
+                text(dc, scratch, brush, muted, "Windows Hello TPM + detección contextual Nivel A (Ctrl+Alt+K)", &f.sub, RectF::new(r.x, r.y + 23.0, r.w - 156.0, 18.0), DWRITE_TEXT_ALIGNMENT_LEADING);
+                let lock_btn = integ_vault_autolock_rect(vis);
+                draw_btn_bg(dc, brush, lock_btn, 8.0, ColorRgba::new(1.0, 1.0, 1.0, 0.10), hov(SettingsAction::CycleVaultAutolock));
+                text(dc, scratch, brush, prim, &format!("Auto {}m", st.settings.vault_autolock_mins), &f.tiny, lock_btn, DWRITE_TEXT_ALIGNMENT_CENTER);
+                draw_toggle(dc, brush, tog, st.settings.mod_vault, accent, hov(SettingsAction::ToggleModVault));
             }
             _ => {}
         }

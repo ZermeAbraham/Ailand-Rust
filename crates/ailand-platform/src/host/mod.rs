@@ -35,6 +35,7 @@ mod stage;
 mod system_ctl;
 mod timers;
 mod tools_ctl;
+mod vault_ctl;
 mod weather_ctl;
 mod wheel;
 mod wndproc;
@@ -92,6 +93,7 @@ pub(super) const WM_APP_CLIP_CAPTURED: u32 = WM_APP + 18;
 pub(super) const WM_APP_PRIVACY: u32 = WM_APP + 19;
 pub(super) const WM_APP_OSD: u32 = WM_APP + 20;
 pub(super) const WM_APP_STEAM_DL: u32 = WM_APP + 21;
+pub(super) const WM_APP_VAULT: u32 = WM_APP + 22;
 
 pub(super) enum AsyncToast {
     Show {
@@ -262,6 +264,10 @@ pub(super) struct AppState {
     pub(super) shell_hook_registered: bool,
     pub(super) shell_progress_watcher: Option<crate::services::shell_progress::ShellProgressWatcher>,
     pub(super) pending_ram_suggest: Option<(String, u64)>,
+    pub(super) vault_state: vault_ctl::VaultHostState,
+    pub(super) vault_autolock_armed: bool,
+    pub(super) vault_clip_clear_armed: bool,
+    pub(super) vault_totp_armed: bool,
 }
 
 impl AppState {
@@ -445,6 +451,10 @@ impl AppState {
             shell_hook_registered: false,
             shell_progress_watcher: None,
             pending_ram_suggest: None,
+            vault_state: vault_ctl::VaultHostState::default(),
+            vault_autolock_armed: false,
+            vault_clip_clear_armed: false,
+            vault_totp_armed: false,
         };
         app.force_stage_geometry(initial_mode);
         app.refresh_telemetry();

@@ -20,7 +20,7 @@ impl AppState {
 
     pub(super) fn sync_media_visualizer_state(&self) {
         if let Some(svc) = &self.media_service {
-            let want = self.model.settings.audio_reactive_waves && !self.model.in_game_hidden;
+            let want = self.model.effective_audio_waves() && !self.model.in_game_hidden;
             svc.set_visualizer_enabled(want);
         }
     }
@@ -85,6 +85,11 @@ impl AppState {
         self.sync_compact_media_width();
         self.sync_media_visualizer_state();
         self.sync_media_timer();
+        if self.model.media.has_media && self.model.media.is_playing {
+            self.cancel_idle_trim();
+        } else if self.can_compact_idle_now() {
+            self.arm_idle_trim();
+        }
         if self.model.state == IslandState::Peek {
             // Wake anim timer so filament color transitions smoothly (play <-> pause / track change).
             let _ = self.model.ferro.step(
@@ -114,7 +119,7 @@ impl AppState {
         }
         self.model.playback_elapsed_sec += dt.clamp(0.0, 0.75);
 
-        let waves_on = self.model.settings.audio_reactive_waves;
+        let waves_on = self.model.effective_audio_waves();
         let visual_wave_visible = waves_on
             && ((self.model.state == IslandState::Expanded
                 && self.model.active_tab == HubTab::Home

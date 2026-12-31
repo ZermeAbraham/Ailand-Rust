@@ -67,6 +67,7 @@ impl RenderEngine {
         host.resize_surface(width_px as f32, height_px as f32)?;
         host.set_backdrop_theme(
             initial_theme.uses_backdrop_blur(),
+            false,
             spec.blur_sigma,
             spec.blur_saturation,
         )?;
@@ -103,6 +104,7 @@ impl RenderEngine {
         if with_backdrop {
             host.set_backdrop_theme(
                 initial_theme.uses_backdrop_blur(),
+                false,
                 spec.blur_sigma,
                 spec.blur_saturation,
             )?;
@@ -138,6 +140,7 @@ impl RenderEngine {
         if self.with_backdrop {
             new_host.set_backdrop_theme(
                 theme.uses_backdrop_blur(),
+                false,
                 spec.blur_sigma,
                 spec.blur_saturation,
             )?;
@@ -160,6 +163,7 @@ impl RenderEngine {
         if self.with_backdrop {
             new_host.set_backdrop_theme(
                 theme.uses_backdrop_blur(),
+                false,
                 spec.blur_sigma,
                 spec.blur_saturation,
             )?;
@@ -178,8 +182,17 @@ impl RenderEngine {
         self.host.backdrop_mode()
     }
 
+    pub fn clip_animation_mode(&self) -> &'static str {
+        self.host.clip_animation_mode()
+    }
+
+    pub fn composition_spring_launches(&self) -> u64 {
+        self.host.composition_spring_launches()
+    }
+
     pub fn trim_idle(&mut self) {
         self.d2d.trim();
+        self.host.trim_eco_backdrop_cache();
     }
 
     pub fn clear_game_covers(&mut self) {
@@ -223,12 +236,20 @@ impl RenderEngine {
                 ailand_core::FerroPhase::Dropping | ailand_core::FerroPhase::Retracting
             ))
             && model.ferro.pill_op.value < 0.45;
+        let eco_mode = model.is_eco_mode();
+        let show_backdrop = effective_theme_id.uses_backdrop_blur() && !hide_blur_for_filament;
         self.host.set_backdrop_theme(
-            effective_theme_id.uses_backdrop_blur() && !hide_blur_for_filament,
+            show_backdrop,
+            eco_mode,
             spec.blur_sigma,
             spec.blur_saturation,
         )?;
-        self.host.update_clip(pill.rect, pill.radius, self.dpi_scale)?;
+        if show_backdrop && model.should_use_composition_spring_morph() {
+            self.host
+                .animate_clip_spring(model.clip_spring_spec(), self.dpi_scale)?;
+        } else {
+            self.host.update_clip(pill.rect, pill.radius, self.dpi_scale)?;
+        }
         views::paint_frame(&mut self.d2d, model)?;
         self.d2d.present(vsync)
     }
@@ -237,6 +258,7 @@ impl RenderEngine {
         let spec = theme_spec(st.settings.theme);
         self.host.set_backdrop_theme(
             st.settings.theme.uses_backdrop_blur(),
+            st.eco_mode_active,
             spec.blur_sigma,
             spec.blur_saturation,
         )?;
@@ -256,7 +278,7 @@ impl RenderEngine {
         vsync: bool,
     ) -> Result<()> {
         self.d2d.sync_artwork(bg);
-        self.host.set_backdrop_theme(false, 0.0, 1.0)?;
+        self.host.set_backdrop_theme(false, false, 0.0, 1.0)?;
         self.host.update_clip(
             RectF::new(0.0, 0.0, st.width_dip, st.height_dip),
             0.0,
@@ -273,7 +295,7 @@ impl RenderEngine {
         h_dip: f32,
     ) -> Result<()> {
         self.d2d.sync_artwork(img);
-        self.host.set_backdrop_theme(false, 0.0, 1.0)?;
+        self.host.set_backdrop_theme(false, false, 0.0, 1.0)?;
         self.host.update_clip(RectF::new(0.0, 0.0, w_dip, h_dip), 0.0, self.dpi_scale)?;
         screenshot::paint_pin_frame(&mut self.d2d, w_dip, h_dip)?;
         self.d2d.present(false)

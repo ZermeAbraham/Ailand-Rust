@@ -26,7 +26,9 @@ pub use osd::{
     adjust_system_render_volume, parse_brightness_broadcast, toggle_system_render_mute,
     BrightnessNotifyGuard, OsdEvent, OsdMonitor, PBT_POWERSETTINGCHANGE,
 };
-pub use power::{PowerAlert, PowerMonitor};
+pub use power::{
+    parse_power_saver_broadcast, PowerAlert, PowerMonitor, PowerSaverNotifyGuard,
+};
 pub use privacy::{
     query_system_mic_mute, scan_current_privacy_apps, toggle_system_mic_mute, PrivacyMonitor,
 };

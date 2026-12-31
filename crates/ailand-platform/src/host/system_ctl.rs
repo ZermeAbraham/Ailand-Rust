@@ -154,8 +154,45 @@ impl AppState {
         }
     }
 
+    pub(super) fn sync_eco_mode_effects(&mut self) {
+        if self.model.is_eco_mode() {
+            self.model.aura_bass = 0.0;
+            self.model.aura_mid = 0.0;
+            self.model.aura_high = 0.0;
+            self.model.media.audio_bars = [0.0; 5];
+        }
+        self.sync_media_visualizer_state();
+        self.sync_media_timer();
+        if !self.model.in_game_hidden {
+            self.render_now(true);
+            self.refresh_telemetry();
+        }
+        if self.settings_win.is_some() {
+            let msg = if self.model.is_eco_mode() {
+                "Modo Ahorro / Eco activo".into()
+            } else {
+                "Modo Ahorro / Eco desactivado".into()
+            };
+            self.push_settings_update(msg);
+        }
+    }
+
+    pub(super) fn on_power_saver_broadcast(&mut self, enabled: bool) {
+        self.power_monitor.set_battery_saver(enabled);
+        if self.model.system_battery_saver != enabled {
+            self.model.system_battery_saver = enabled;
+            self.sync_eco_mode_effects();
+        }
+    }
+
     pub(super) fn on_power_broadcast(&mut self) {
-        let Some(alert) = self.power_monitor.on_power_broadcast() else {
+        let alert = self.power_monitor.on_power_broadcast();
+        let saver = self.power_monitor.is_battery_saver_active();
+        if self.model.system_battery_saver != saver {
+            self.model.system_battery_saver = saver;
+            self.sync_eco_mode_effects();
+        }
+        let Some(alert) = alert else {
             return;
         };
         let (title, sub, col) = match alert {

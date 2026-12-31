@@ -36,8 +36,9 @@ pub(super) fn paint_shell_chrome(
     if sa <= 0.004 {
         return Ok(());
     }
-    // 1. Discreet quadratic contact shadow outside glass blur (5 steps for WARP budget)
-    if theme.shadow_alpha > 0.01 {
+    // 1. Discreet quadratic contact shadow outside glass blur (skipped in Eco Mode)
+    let eco = model.is_eco_mode();
+    if !eco && theme.shadow_alpha > 0.01 {
         const STEPS: usize = 5;
         for i in 0..STEPS {
             let t = i as f32 / (STEPS - 1) as f32;
@@ -67,11 +68,16 @@ pub(super) fn paint_shell_chrome(
         }
     }
 
-    // 2. Neutral smoked translucent tint + cached sheen
+    // 2. Neutral smoked translucent tint (solid lightweight fill in Eco Mode) + cached sheen
+    let tint_alpha = if eco && model.effective_theme_id().uses_backdrop_blur() {
+        0.94 * sa
+    } else {
+        theme.glass_tint.a * sa
+    };
     unsafe {
         dc.FillRoundedRectangle(
             &rounded_rect(pill, r),
-            set_color(brush, theme.glass_tint.with_alpha(theme.glass_tint.a * sa)),
+            set_color(brush, theme.glass_tint.with_alpha(tint_alpha)),
         );
     }
     aura::paint_glass_sheen(dc, brushes, pill, r, theme.sheen_top, theme.sheen_bottom, sa)?;
@@ -90,7 +96,7 @@ pub(super) fn paint_shell_chrome(
     }
 
     // 5. Hairline double rim
-    let reactive_int = if model.media.is_playing && model.settings.audio_reactive_waves {
+    let reactive_int = if model.media.is_playing && model.effective_audio_waves() {
         (model.settings.aura_intensity as f32 / 100.0).clamp(0.0, 1.0)
     } else {
         0.0

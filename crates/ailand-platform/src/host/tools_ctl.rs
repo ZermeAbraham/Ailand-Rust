@@ -82,11 +82,26 @@ impl AppState {
                         unsafe { let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE); }
                     }
                     self.maybe_drop_screenshot_channel();
-                    self.trim_idle_resources();
+                    if !self.anim_timer_active {
+                        let empty_ws = !(self.model.media.has_media && self.model.media.is_playing);
+                        self.trim_idle_resources_with_ws(empty_ws);
+                    } else {
+                        crate::memory::compact_heaps();
+                        self.pending_post_lazy_trim = true;
+                    }
                 }
                 ScreenshotEvent::PinClosed(id) => {
                     self.pin_windows.retain(|p| p.id() != id);
                     self.maybe_drop_screenshot_channel();
+                    if self.pin_windows.is_empty() && self.screenshot_win.is_none() {
+                        if !self.anim_timer_active {
+                            let empty_ws = !(self.model.media.has_media && self.model.media.is_playing);
+                            self.trim_idle_resources_with_ws(empty_ws);
+                        } else {
+                            crate::memory::compact_heaps();
+                            self.pending_post_lazy_trim = true;
+                        }
+                    }
                 }
                 ScreenshotEvent::ColorPicked { hex, rgb } => {
                     let _ = write_clipboard_text_plain(self.hwnd, &hex);

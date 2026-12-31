@@ -2,6 +2,7 @@
 
 mod dnd;
 mod host;
+mod memory;
 mod monitor;
 mod screenshot;
 mod services;

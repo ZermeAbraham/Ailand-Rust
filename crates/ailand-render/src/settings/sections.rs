@@ -17,8 +17,8 @@ use super::{
     appearance_theme_rect, col, display_profile_rects, displays_header_rects, draw_btn_bg,
     draw_scrollbar, draw_sep, draw_toggle, general_row_rect, general_toggle_rect,
     hotkey_reset_rect, hotkey_row_rects, row_pill_rect, row_rect, row_toggle_rect, rr,
-    system_update_btn_rect, text, SettingsAction, SettingsViewState, DISPLAYS_VISIBLE_PROFILES,
-    HOTKEY_VISIBLE_ROWS,
+    system_info_row_rect, system_row_rect, system_toggle_rect, system_update_btn_rect, text,
+    SettingsAction, SettingsViewState, DISPLAYS_VISIBLE_PROFILES, HOTKEY_VISIBLE_ROWS,
 };
 
 #[allow(clippy::too_many_arguments)]
@@ -217,25 +217,45 @@ pub(super) fn paint_active_section(
             text(dc, scratch, brush, prim, "Restaurar predeterminados", &f.tiny, rst, DWRITE_TEXT_ALIGNMENT_CENTER);
         }
         SettingsSection::System => {
-            let r0 = general_row_rect(0);
+            let r0 = system_row_rect(0);
             let is_hov = hov(SettingsAction::ToggleStartWithWindows);
             if is_hov {
                 unsafe { dc.FillRoundedRectangle(&rr(r0, 8.0), col(brush, ColorRgba::new(1.0, 1.0, 1.0, 0.04))); }
             }
-            text(dc, scratch, brush, prim, "Iniciar con Windows", &f.label, RectF::new(r0.x, r0.y + 4.0, r0.w - 60.0, 20.0), DWRITE_TEXT_ALIGNMENT_LEADING);
-            text(dc, scratch, brush, muted, "Arranca Ailand automáticamente al iniciar sesión en Windows", &f.sub, RectF::new(r0.x, r0.y + 23.0, r0.w - 60.0, 18.0), DWRITE_TEXT_ALIGNMENT_LEADING);
-            draw_toggle(dc, brush, general_toggle_rect(0), st.start_with_windows, accent, is_hov);
+            text(dc, scratch, brush, prim, "Iniciar con Windows", &f.label, RectF::new(r0.x, r0.y + 3.0, r0.w - 60.0, 19.0), DWRITE_TEXT_ALIGNMENT_LEADING);
+            text(dc, scratch, brush, muted, "Arranca Ailand automáticamente al iniciar sesión en Windows", &f.sub, RectF::new(r0.x, r0.y + 21.0, r0.w - 60.0, 17.0), DWRITE_TEXT_ALIGNMENT_LEADING);
+            draw_toggle(dc, brush, system_toggle_rect(0), st.start_with_windows, accent, is_hov);
             draw_sep(dc, brush, r0.x, r0.bottom(), r0.w);
 
+            let r1 = system_row_rect(1);
+            let eco_hov = hov(SettingsAction::ToggleEcoMode);
+            if eco_hov {
+                unsafe { dc.FillRoundedRectangle(&rr(r1, 8.0), col(brush, ColorRgba::new(1.0, 1.0, 1.0, 0.04))); }
+            }
+            let eco_sub = if st.system_battery_saver && !st.settings.eco_mode {
+                "Activo automáticamente (Ahorro de batería Windows)"
+            } else {
+                "Fondo sólido ligero, muelles suaves y pausa ondas/animaciones"
+            };
+            text(dc, scratch, brush, prim, "Modo Ahorro / Eco", &f.label, RectF::new(r1.x, r1.y + 3.0, r1.w - 60.0, 19.0), DWRITE_TEXT_ALIGNMENT_LEADING);
+            text(dc, scratch, brush, if st.eco_mode_active { ColorRgba::from_hex(0x4ADE80, 0.92) } else { muted }, eco_sub, &f.sub, RectF::new(r1.x, r1.y + 21.0, r1.w - 60.0, 17.0), DWRITE_TEXT_ALIGNMENT_LEADING);
+            draw_toggle(dc, brush, system_toggle_rect(1), st.settings.eco_mode || st.system_battery_saver, accent, eco_hov);
+            draw_sep(dc, brush, r1.x, r1.bottom(), r1.w);
+
+            let engine_label = if st.eco_mode_active {
+                format!("D3D11 {} + Eco (Fondo sólido)", st.backend_name)
+            } else {
+                format!("D3D11 {} + {}", st.backend_name, if crate::is_windows_11_or_later() { "DWM HostBackdrop" } else { "Fallback Win10" })
+            };
             let items = [
                 ("Versión", format!("v{}", env!("CARGO_PKG_VERSION"))),
                 ("Memoria (Privada / WS)", format!("{:.2} / {:.2} MB", st.private_mb, st.ws_mb)),
-                ("Motor gráfico", format!("D3D11 {} + {}", st.backend_name, if crate::is_windows_11_or_later() { "DWM HostBackdrop" } else { "Fallback Win10" })),
+                ("Motor gráfico", engine_label),
                 ("Mando detectado", st.gamepad_summary.to_string()),
                 ("Modo ligero Smooth", if st.smooth_lite_active { "Activo (Clima/Portap. en pausa · Estante ON)".into() } else { "Inactivo (Modo completo)".into() }),
             ];
             for (idx, (k, v)) in items.iter().enumerate() {
-                let r = general_row_rect(idx + 1);
+                let r = system_info_row_rect(idx);
                 text(dc, scratch, brush, prim, k, &f.label, RectF::new(r.x, r.y, 240.0, r.h), DWRITE_TEXT_ALIGNMENT_LEADING);
                 text(dc, scratch, brush, sec, v, &f.chip, RectF::new(r.x + 240.0, r.y, r.w - 240.0, r.h), DWRITE_TEXT_ALIGNMENT_TRAILING);
                 draw_sep(dc, brush, r.x, r.bottom(), r.w);

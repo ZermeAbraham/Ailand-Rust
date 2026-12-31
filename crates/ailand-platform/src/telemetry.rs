@@ -4,14 +4,7 @@ use windows::Win32::System::ProcessStatus::{
     K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX,
 };
 use windows::Win32::System::SystemInformation::GetLocalTime;
-use windows::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
-
-/// Hints the OS to trim cold pages out of the working set when the island settles to idle.
-pub fn trim_process_working_set() {
-    unsafe {
-        let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
-    }
-}
+use windows::Win32::System::Threading::GetCurrentProcess;
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct MemorySnapshot {

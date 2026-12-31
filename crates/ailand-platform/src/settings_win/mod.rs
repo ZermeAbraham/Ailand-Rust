@@ -44,6 +44,8 @@ pub struct SettingsInitData {
     pub otp_diag: OtpDiagnostic,
     pub gamepad_summary: String,
     pub start_with_windows: bool,
+    pub eco_mode_active: bool,
+    pub system_battery_saver: bool,
     pub smooth_lite_active: bool,
     pub hotkey_statuses: Vec<(HotkeyAction, bool, String)>,
     pub initial_section: SettingsSection,
@@ -68,6 +70,8 @@ pub(super) struct SettingsWinState {
     pub(super) otp_diag: OtpDiagnostic,
     pub(super) gamepad_summary: String,
     pub(super) start_with_windows: bool,
+    pub(super) eco_mode_active: bool,
+    pub(super) system_battery_saver: bool,
     pub(super) smooth_lite_active: bool,
     pub(super) displays_scroll: usize,
     pub(super) hotkey_scroll: usize,
@@ -104,6 +108,8 @@ impl SettingsWinState {
             otp_diag: &self.otp_diag,
             gamepad_summary: &self.gamepad_summary,
             start_with_windows: self.start_with_windows,
+            eco_mode_active: self.eco_mode_active,
+            system_battery_saver: self.system_battery_saver,
             smooth_lite_active: self.smooth_lite_active,
             displays_scroll: self.displays_scroll,
             hotkey_scroll: self.hotkey_scroll,
@@ -288,6 +294,8 @@ impl SettingsWindow {
             otp_diag: init.otp_diag,
             gamepad_summary: init.gamepad_summary,
             start_with_windows: init.start_with_windows,
+            eco_mode_active: init.eco_mode_active,
+            system_battery_saver: init.system_battery_saver,
             smooth_lite_active: init.smooth_lite_active,
             displays_scroll: 0,
             hotkey_scroll: 0,
@@ -333,6 +341,8 @@ impl SettingsWindow {
                 st.otp_diag = data.otp_diag;
                 st.gamepad_summary = data.gamepad_summary;
                 st.start_with_windows = data.start_with_windows;
+                st.eco_mode_active = data.eco_mode_active;
+                st.system_battery_saver = data.system_battery_saver;
                 st.smooth_lite_active = data.smooth_lite_active;
                 st.hotkey_statuses = data.hotkey_statuses;
                 st.status_message = status_message;

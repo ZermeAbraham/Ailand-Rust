@@ -53,7 +53,7 @@ pub fn paint_frame(d2d: &mut D2dContext, model: &IslandModel) -> Result<()> {
     let launch_icon_bmp = d2d.launch_icon_cache.as_ref().map(|(_, b)| b);
     let effective_theme_id = model.effective_theme_id();
     let theme = theme_spec(effective_theme_id);
-    let translucent = effective_theme_id.uses_backdrop_blur();
+    let translucent = model.effective_uses_backdrop_blur();
     let geom = model.current_pill();
     let pill = geom.rect;
     let r = geom.radius;

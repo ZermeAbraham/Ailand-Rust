@@ -74,6 +74,8 @@ pub struct IslandModel {
     pub recent_clip: Option<ClipboardItem>,
     pub oled_shift_dip: (f32, f32),
     pub in_game_hidden: bool,
+    pub system_battery_saver: bool,
+    pub system_reduced_motion: bool,
     pub smooth_lite_active: bool,
     pub smooth_accent_override: Option<ColorRgba>,
     // Integrated Quick Ask, Game Bar, Discord & Smart Edge Peek
@@ -164,6 +166,8 @@ impl IslandModel {
             recent_clip: None,
             oled_shift_dip: (0.0, 0.0),
             in_game_hidden: false,
+            system_battery_saver: false,
+            system_reduced_motion: false,
             smooth_lite_active: false,
             smooth_accent_override: None,
             quick_ask: QuickAskModel::new(),
@@ -250,6 +254,30 @@ impl IslandModel {
         } else {
             self.theme
         }
+    }
+
+    pub fn is_eco_mode(&self) -> bool {
+        self.settings.eco_mode || self.system_battery_saver
+    }
+
+    pub fn is_reduced_motion(&self) -> bool {
+        self.system_reduced_motion
+    }
+
+    pub fn effective_pill_spring(&self) -> SpringParams {
+        if self.is_eco_mode() {
+            self.active_spring.eco_softened()
+        } else {
+            self.active_spring
+        }
+    }
+
+    pub fn effective_audio_waves(&self) -> bool {
+        self.settings.audio_reactive_waves && !self.is_eco_mode()
+    }
+
+    pub fn effective_uses_backdrop_blur(&self) -> bool {
+        self.effective_theme_id().uses_backdrop_blur() && !self.is_eco_mode()
     }
 
     pub fn effective_mod_clipboard(&self) -> bool {
@@ -339,7 +367,11 @@ impl IslandModel {
                 TOP_PAD_NORMAL,
                 0.0,
             );
-            self.pill_spring.set_target(target);
+            if self.is_reduced_motion() {
+                self.pill_spring.snap(target);
+            } else {
+                self.pill_spring.set_target(target);
+            }
         }
     }
 
@@ -407,7 +439,11 @@ impl IslandModel {
         if self.state == IslandState::Compact {
             self.active_spring = SPRING_LYRIC_GLIDE;
             let target = self.target_pill_for(IslandState::Compact);
-            self.pill_spring.set_target(target);
+            if self.is_reduced_motion() {
+                self.pill_spring.snap(target);
+            } else {
+                self.pill_spring.set_target(target);
+            }
         }
     }
 
@@ -420,7 +456,11 @@ impl IslandModel {
         if self.state == IslandState::Compact && !self.media.has_media {
             self.active_spring = SPRING_LYRIC_GLIDE;
             let target = self.target_pill_for(IslandState::Compact);
-            self.pill_spring.set_target(target);
+            if self.is_reduced_motion() {
+                self.pill_spring.snap(target);
+            } else {
+                self.pill_spring.set_target(target);
+            }
         }
         true
     }
@@ -453,7 +493,11 @@ impl IslandModel {
             }
             self.active_spring = SPRING_EXPAND;
             let target = self.target_pill_for(IslandState::Compact);
-            self.pill_spring.set_target(target);
+            if self.is_reduced_motion() {
+                self.pill_spring.snap(target);
+            } else {
+                self.pill_spring.set_target(target);
+            }
         }
     }
 }

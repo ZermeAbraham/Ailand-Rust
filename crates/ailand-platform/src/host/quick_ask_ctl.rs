@@ -180,7 +180,9 @@ impl AppState {
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
             );
         }
-        self.trim_idle_resources();
+        self.render.trim_idle();
+        crate::memory::compact_heaps();
+        self.pending_post_lazy_trim = true;
     }
 
     pub(super) fn close_quick_ask(&mut self) {

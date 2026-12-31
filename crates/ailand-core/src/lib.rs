@@ -78,8 +78,8 @@ pub use media::{
     sanitize_lyric_for_display, LyricLine, MediaArtwork, MediaCommand, MediaSnapshot,
 };
 pub use motion::{
-    Spring1D, SpringParams, SpringRect, SPRING_COLLAPSE, SPRING_EXPAND, SPRING_GAMEBAR,
-    SPRING_HOVER, SPRING_HOVER_POP, SPRING_LYRIC_GLIDE, SPRING_PEEK, SPRING_TOAST,
+    ClipSpringSpec, Spring1D, SpringParams, SpringRect, SPRING_COLLAPSE, SPRING_EXPAND,
+    SPRING_GAMEBAR, SPRING_HOVER, SPRING_HOVER_POP, SPRING_LYRIC_GLIDE, SPRING_PEEK, SPRING_TOAST,
 };
 pub use osd::{
     classify_audio_device_icon, friendly_audio_device_short_name, AudioDeviceIcon, OsdKind,

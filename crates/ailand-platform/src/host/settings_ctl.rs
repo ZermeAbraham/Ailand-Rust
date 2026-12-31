@@ -38,6 +38,8 @@ impl AppState {
             otp_diag: self.otp_diag.clone(),
             gamepad_summary: self.gamepad_summary(),
             start_with_windows: crate::services::is_startup_enabled(),
+            eco_mode_active: self.model.is_eco_mode(),
+            system_battery_saver: self.model.system_battery_saver,
             smooth_lite_active: self.model.smooth_lite_active,
             hotkey_statuses: self.hotkey_statuses.clone(),
             initial_section,
@@ -84,7 +86,13 @@ impl AppState {
                 SettingsEvent::Closed => {
                     self.settings_win = None;
                     self.settings_rx = None;
-                    self.trim_idle_resources();
+                    if !self.anim_timer_active {
+                        let empty_ws = !(self.model.media.has_media && self.model.media.is_playing);
+                        self.trim_idle_resources_with_ws(empty_ws);
+                    } else {
+                        crate::memory::compact_heaps();
+                        self.pending_post_lazy_trim = true;
+                    }
                 }
                 SettingsEvent::Action(act) => self.handle_settings_action(act),
                 SettingsEvent::CommitField(field, val) => self.handle_settings_field(field, val),

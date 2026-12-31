@@ -7,8 +7,8 @@ use crate::layout::{
     QUICK_ASK_W,
 };
 use crate::motion::{
-    SPRING_COLLAPSE, SPRING_EXPAND, SPRING_GAMEBAR, SPRING_HOVER, SPRING_HOVER_POP, SPRING_PEEK,
-    SPRING_TOAST,
+    ClipSpringSpec, SPRING_COLLAPSE, SPRING_EXPAND, SPRING_GAMEBAR, SPRING_HOVER, SPRING_HOVER_POP,
+    SPRING_PEEK, SPRING_TOAST,
 };
 use crate::theme::{ColorRgba, ThemeId};
 
@@ -141,6 +141,154 @@ impl IslandModel {
         !self.is_settled()
     }
 
+    /// Returns `true` when organic Direct2D deformations (ferrofluid, pinch-off, meniscus,
+    /// WASAPI reactive waves, drag overlay, or AppLaunch curve) require per-frame D2D painting.
+    pub fn has_organic_d2d_motion(&self) -> bool {
+        self.state == IslandState::Peek
+            || self.state == IslandState::AppLaunch
+            || self.ferro.has_visual_effect()
+            || (self.media.has_media && self.media.is_playing && self.effective_audio_waves())
+            || self.drag_active
+            || self.drop_burst_progress > 0.0
+    }
+
+    /// Returns `true` when standard capsule transitions can delegate the backdrop rounded-rect
+    /// clip animation directly to `Windows.UI.Composition` via `SpringScalarNaturalMotionAnimation`.
+    pub fn should_use_composition_spring_morph(&self) -> bool {
+        !self.is_eco_mode()
+            && !self.is_reduced_motion()
+            && self.effective_uses_backdrop_blur()
+            && !self.has_organic_d2d_motion()
+            && !self.pill_spring.is_settled()
+            && (self.state != IslandState::Compact || self.hover_pop_spring.is_settled(0.01, 0.05))
+            && self.effective_pill_spring().zeta() <= 1.0001
+    }
+
+    /// Builds the physical-motion descriptor matching the current CPU analytical spring state.
+    pub fn clip_spring_spec(&self) -> ClipSpringSpec {
+        let cur = self.current_pill();
+        let mut target = self.pill_spring.target_geometry();
+        if self.theme == ThemeId::OledPure && self.settings.oled_care {
+            let (ox, raw_oy) = self.oled_shift_dip;
+            let oy = if self.state == IslandState::Peek {
+                raw_oy.max(0.0)
+            } else {
+                raw_oy
+            };
+            target.rect.x += ox;
+            target.rect.y = (target.rect.y + oy).max(0.0);
+        }
+        let (vel_x, vel_y, vel_w, vel_h, vel_r) = self.pill_spring.top_left_velocities();
+        ClipSpringSpec {
+            current_rect: cur.rect,
+            current_radius: cur.radius,
+            vel_x,
+            vel_y,
+            vel_w,
+            vel_h,
+            vel_r,
+            target_rect: target.rect,
+            target_radius: target.radius,
+            params: self.effective_pill_spring(),
+        }
+    }
+
+    /// Exact analytical upper bound (seconds) until all active springs and linear fades settle.
+    pub fn remaining_settle_sec(&self) -> f32 {
+        if self.is_settled() {
+            return 0.0;
+        }
+        if self.is_reduced_motion() {
+            let mut rem = 0.0f32;
+            if self.state == IslandState::Toast {
+                if let Some(ref toast) = self.toast {
+                    rem = rem.max(toast.remaining_sec.max(0.0));
+                }
+            } else if self.state == IslandState::AppLaunch {
+                if let Some(ref launch) = self.app_launch {
+                    rem = rem.max((launch.total_sec - launch.elapsed_sec).max(0.0));
+                }
+            }
+            if self.drop_burst_progress > 0.0 {
+                rem = rem.max((1.0 - self.drop_burst_progress).max(0.0) * 0.48);
+            }
+            if self.lyric_fade < 0.999 {
+                rem = rem.max((1.0 - self.lyric_fade).max(0.0) * 0.16);
+            }
+            if self.live_pulse > 0.005 {
+                rem = rem.max(self.live_pulse / 3.8);
+            }
+            return rem;
+        }
+
+        let eco = self.is_eco_mode();
+        let pill_p = self.effective_pill_spring();
+        let hover_p = if eco { SPRING_HOVER.eco_softened() } else { SPRING_HOVER };
+        let pop_p = if eco { SPRING_HOVER_POP.eco_softened() } else { SPRING_HOVER_POP };
+
+        let mut rem = self.pill_spring.settle_time(pill_p);
+        rem = rem.max(self.hover_spring.settle_time(hover_p, 0.004, 0.02));
+        rem = rem.max(self.hover_pop_spring.settle_time(pop_p, 0.004, 0.02));
+        rem = rem.max(
+            self.ferro
+                .droop
+                .settle_time(super::ferrofluid::SPRING_FERRO_DROOP, 0.02, 0.08),
+        );
+        rem = rem.max(
+            self.ferro
+                .offset_x
+                .settle_time(super::ferrofluid::SPRING_FERRO_OFFSET_X, 0.02, 0.08),
+        );
+        rem = rem.max(
+            self.ferro
+                .pill_op
+                .settle_time(super::ferrofluid::SPRING_FERRO_OP, 0.01, 0.05),
+        );
+        rem = rem.max(
+            self.ferro
+                .remnant
+                .settle_time(super::ferrofluid::SPRING_FERRO_REMNANT, 0.02, 0.08),
+        );
+        rem = rem.max(
+            self.ferro
+                .fil_vis
+                .settle_time(super::ferrofluid::SPRING_FERRO_VIS, 0.02, 0.08),
+        );
+        if self.state == IslandState::GameBar {
+            let car_p = if eco {
+                crate::gaming::SPRING_CAROUSEL.eco_softened()
+            } else {
+                crate::gaming::SPRING_CAROUSEL
+            };
+            let foc_p = if eco {
+                crate::gaming::SPRING_FOCUS_POP.eco_softened()
+            } else {
+                crate::gaming::SPRING_FOCUS_POP
+            };
+            rem = rem.max(self.gamebar.carousel_spring.settle_time(car_p, 0.002, 0.008));
+            rem = rem.max(self.gamebar.focus_pop_spring.settle_time(foc_p, 0.003, 0.01));
+        }
+        if self.state == IslandState::Toast {
+            if let Some(ref toast) = self.toast {
+                rem = rem.max(toast.remaining_sec.max(0.0));
+            }
+        } else if self.state == IslandState::AppLaunch {
+            if let Some(ref launch) = self.app_launch {
+                rem = rem.max((launch.total_sec - launch.elapsed_sec).max(0.0));
+            }
+        }
+        if self.drop_burst_progress > 0.0 {
+            rem = rem.max((1.0 - self.drop_burst_progress).max(0.0) * 0.48);
+        }
+        if self.lyric_fade < 0.999 {
+            rem = rem.max((1.0 - self.lyric_fade).max(0.0) * 0.16);
+        }
+        if self.live_pulse > 0.005 {
+            rem = rem.max(self.live_pulse / 3.8);
+        }
+        rem
+    }
+
     pub fn wants_max_stage(&self) -> bool {
         matches!(
             self.required_stage_mode(),
@@ -254,7 +402,17 @@ impl IslandModel {
             self.hovered_action = None;
         }
         let target = self.target_pill_for(next);
-        self.pill_spring.set_target(target);
+        if self.is_reduced_motion() {
+            self.pill_spring.snap(target);
+            self.hover_pop_spring.snap(0.0);
+            if next == IslandState::Peek {
+                self.ferro.snap_idle();
+            } else {
+                self.ferro.snap_floating();
+            }
+        } else {
+            self.pill_spring.set_target(target);
+        }
     }
 
     pub fn set_hovered(&mut self, hovered: bool) {
@@ -263,11 +421,16 @@ impl IslandModel {
         }
         self.hovered = hovered;
         let target = if hovered { 1.0 } else { 0.0 };
-        self.hover_spring.set_target(target);
-        if self.state == IslandState::Compact {
-            self.hover_pop_spring.set_target(target);
+        if self.is_reduced_motion() {
+            self.hover_spring.snap(target);
+            self.hover_pop_spring.snap(0.0);
         } else {
-            self.hover_pop_spring.set_target(0.0);
+            self.hover_spring.set_target(target);
+            if self.state == IslandState::Compact {
+                self.hover_pop_spring.set_target(target);
+            } else {
+                self.hover_pop_spring.set_target(0.0);
+            }
         }
         if !hovered {
             self.cursor_dip = None;
@@ -360,18 +523,42 @@ impl IslandModel {
             return false;
         }
         let clamped_dt = dt_sec.min(0.033);
-        let pill_active = self.pill_spring.step(clamped_dt, self.active_spring);
-
-        self.hover_spring.step(clamped_dt, SPRING_HOVER);
-        let hover_active = !self.hover_spring.settle_if_close(0.004, 0.02);
-
-        self.hover_pop_spring.step(clamped_dt, SPRING_HOVER_POP);
-        let pop_active = !self.hover_pop_spring.settle_if_close(0.004, 0.02);
-
-        let gamebar_active = if self.state == IslandState::GameBar {
-            self.gamebar.step(clamped_dt)
+        let reduced = self.is_reduced_motion();
+        let eco = self.is_eco_mode();
+        let (pill_active, hover_active, pop_active, gamebar_active) = if reduced {
+            let target = self.target_pill_for(self.state);
+            self.pill_spring.snap(target);
+            self.hover_spring.snap(if self.hovered { 1.0 } else { 0.0 });
+            self.hover_pop_spring.snap(0.0);
+            if self.state == IslandState::GameBar {
+                self.gamebar.carousel_spring.snap(self.gamebar.carousel_spring.target);
+                self.gamebar.focus_pop_spring.snap(1.0);
+            }
+            (false, false, false, false)
         } else {
-            false
+            let pill_params = self.effective_pill_spring();
+            let hover_params = if eco { SPRING_HOVER.eco_softened() } else { SPRING_HOVER };
+            let pop_params = if eco { SPRING_HOVER_POP.eco_softened() } else { SPRING_HOVER_POP };
+            // Keep analytical pill spring phase-locked with Composition even across brief hitches.
+            let pill_dt = if self.has_organic_d2d_motion() {
+                clamped_dt
+            } else {
+                dt_sec.min(0.25)
+            };
+            let pa = self.pill_spring.step_exact(pill_dt, pill_params);
+
+            self.hover_spring.step(clamped_dt, hover_params);
+            let ha = !self.hover_spring.settle_if_close(0.004, 0.02);
+
+            self.hover_pop_spring.step(clamped_dt, pop_params);
+            let poa = !self.hover_pop_spring.settle_if_close(0.004, 0.02);
+
+            let ga = if self.state == IslandState::GameBar {
+                self.gamebar.step_with_eco(clamped_dt, eco)
+            } else {
+                false
+            };
+            (pa, ha, poa, ga)
         };
 
         let mut toast_active = false;

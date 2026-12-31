@@ -186,6 +186,8 @@ impl IslandApp {
                 state.start_osd_monitor();
                 state.start_smooth_bridge();
                 state.sync_battery_monitor();
+                state.power_saver_guard = crate::services::PowerSaverNotifyGuard::register(hwnd);
+                state.sync_eco_mode_effects();
             }
             state.register_hotkeys();
             if opts.start_peek {

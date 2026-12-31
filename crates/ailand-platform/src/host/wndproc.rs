@@ -246,7 +246,11 @@ unsafe extern "system" fn wnd_proc(
             WM_INPUT_MSG => { app.on_raw_input(lparam); return LRESULT(0); }
             WM_POWERBROADCAST_MSG => {
                 if wparam.0 == crate::services::PBT_POWERSETTINGCHANGE {
-                    app.on_brightness_broadcast(lparam.0);
+                    if let Some(saver) = crate::services::parse_power_saver_broadcast(lparam.0) {
+                        app.on_power_saver_broadcast(saver);
+                    } else {
+                        app.on_brightness_broadcast(lparam.0);
+                    }
                 } else if wparam.0 == PBT_APMPOWERSTATUSCHANGE {
                     app.on_power_broadcast();
                 } else if wparam.0 == PBT_APMRESUMEAUTOMATIC || wparam.0 == PBT_APMRESUMESUSPEND {

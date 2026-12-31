@@ -66,7 +66,7 @@ pub(super) fn paint_reactive_album_aura(
         .unwrap_or([fallback, fallback, fallback]);
 
     let is_compact = model.state == IslandState::Compact && pill.h <= 64.0;
-    let reactive = model.media.is_playing && model.settings.audio_reactive_waves;
+    let reactive = model.media.is_playing && model.effective_audio_waves();
     let b = if reactive { model.aura_bass.clamp(0.0, 1.0) } else { 0.0 };
     let m = if reactive { (model.aura_mid * 0.92).clamp(0.0, 1.0) } else { 0.0 };
     let hi = if reactive { (model.aura_high * 0.72).clamp(0.0, 1.0) } else { 0.0 };

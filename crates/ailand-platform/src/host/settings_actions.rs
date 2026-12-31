@@ -374,6 +374,17 @@ impl AppState {
                     Err(e) => e,
                 };
             }
+            SettingsAction::ToggleEcoMode => {
+                self.model.settings.eco_mode = !self.model.settings.eco_mode;
+                self.sync_eco_mode_effects();
+                status = if self.model.settings.eco_mode {
+                    "Modo Ahorro / Eco activado".into()
+                } else if self.model.system_battery_saver {
+                    "Eco manual desactivado (sigue activo por Ahorro de batería Windows)".into()
+                } else {
+                    "Modo Ahorro / Eco desactivado".into()
+                };
+            }
             SettingsAction::CheckUpdates => {
                 persist = false;
                 self.spawn_check_updates();

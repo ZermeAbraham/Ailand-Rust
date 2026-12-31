@@ -119,6 +119,9 @@ impl AppState {
         self.gamebar_ignore_deactivate_until = None;
         self.model.release_gamebar_resources();
         self.render.clear_game_covers();
+        self.render.trim_idle();
+        crate::memory::compact_heaps();
+        self.pending_post_lazy_trim = true;
         unsafe {
             let ex = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE);
             SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, ex | (WS_EX_NOACTIVATE.0 as isize));

@@ -221,10 +221,16 @@ impl GameBarModel {
     }
 
     pub fn step(&mut self, dt_sec: f32) -> bool {
+        self.step_with_eco(dt_sec, false)
+    }
+
+    pub fn step_with_eco(&mut self, dt_sec: f32, eco: bool) -> bool {
         let dt = dt_sec.clamp(0.0, 0.033);
-        self.carousel_spring.step(dt, SPRING_CAROUSEL);
+        let carousel_p = if eco { SPRING_CAROUSEL.eco_softened() } else { SPRING_CAROUSEL };
+        let focus_p = if eco { SPRING_FOCUS_POP.eco_softened() } else { SPRING_FOCUS_POP };
+        self.carousel_spring.step(dt, carousel_p);
         let c_active = !self.carousel_spring.settle_if_close(0.002, 0.008);
-        self.focus_pop_spring.step(dt, SPRING_FOCUS_POP);
+        self.focus_pop_spring.step(dt, focus_p);
         let p_active = !self.focus_pop_spring.settle_if_close(0.003, 0.01);
         c_active || p_active
     }

@@ -106,6 +106,22 @@ pub(crate) fn hotkey_reset_rect() -> RectF {
 }
 
 #[inline]
+pub(crate) fn system_row_rect(idx: usize) -> RectF {
+    RectF::new(24.0, 98.0 + idx as f32 * 44.0, SETTINGS_WIN_W - 48.0, 42.0)
+}
+
+#[inline]
+pub(crate) fn system_toggle_rect(idx: usize) -> RectF {
+    let r = system_row_rect(idx);
+    RectF::new(r.right() - 40.0, r.center_y() - 10.0, 38.0, 20.0)
+}
+
+#[inline]
+pub(crate) fn system_info_row_rect(idx: usize) -> RectF {
+    RectF::new(24.0, 190.0 + idx as f32 * 38.0, SETTINGS_WIN_W - 48.0, 36.0)
+}
+
+#[inline]
 pub(crate) fn system_update_btn_rect() -> RectF {
     RectF::new(24.0, SETTINGS_WIN_H - 78.0, 174.0, 26.0)
 }
@@ -219,8 +235,11 @@ pub fn hit_test_settings(
             }
         }
         SettingsSection::System => {
-            if toggle_hit_rect(general_toggle_rect(0)).contains(px, py) {
+            if toggle_hit_rect(system_toggle_rect(0)).contains(px, py) {
                 return Some(SettingsAction::ToggleStartWithWindows);
+            }
+            if toggle_hit_rect(system_toggle_rect(1)).contains(px, py) {
+                return Some(SettingsAction::ToggleEcoMode);
             }
             if system_update_btn_rect().contains(px, py) {
                 return Some(SettingsAction::CheckUpdates);
@@ -286,5 +305,21 @@ mod tests {
             hit_test_settings(SettingsSection::Displays, 6, 2, 0, 0, pr3.apply.center_x(), pr3.apply.center_y()),
             Some(SettingsAction::ApplyProfile(5))
         );
+    }
+
+    #[test]
+    fn system_section_exposes_startup_and_eco_toggles() {
+        let t0 = system_toggle_rect(0);
+        let t1 = system_toggle_rect(1);
+        assert_eq!(
+            hit_test_settings(SettingsSection::System, 0, 0, 0, 0, t0.center_x(), t0.center_y()),
+            Some(SettingsAction::ToggleStartWithWindows)
+        );
+        assert_eq!(
+            hit_test_settings(SettingsSection::System, 0, 0, 0, 0, t1.center_x(), t1.center_y()),
+            Some(SettingsAction::ToggleEcoMode)
+        );
+        let last_info = system_info_row_rect(4);
+        assert!(last_info.bottom() < system_update_btn_rect().y);
     }
 }

@@ -4,12 +4,34 @@ use ailand_core::{
     compute_stage_bounds_for_mode, stage_size_for_mode, ColorRgba, HubTab, IslandState, StageMode,
     ToastKind,
 };
-use windows::Win32::UI::WindowsAndMessaging::{SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOZORDER};
+use windows::core::BOOL;
+use windows::Win32::UI::WindowsAndMessaging::{
+    SetWindowPos, SystemParametersInfoW, HWND_TOPMOST, SPI_GETCLIENTAREAANIMATION,
+    SWP_NOACTIVATE, SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+};
 
 use super::{AppState, AsyncToast};
 
+fn query_system_reduced_motion() -> bool {
+    let mut enabled = BOOL::from(true);
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some((&mut enabled as *mut BOOL).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    };
+    ok.is_ok() && !enabled.as_bool()
+}
+
 impl AppState {
+    pub(super) fn refresh_system_reduced_motion(&mut self) {
+        self.model.system_reduced_motion = query_system_reduced_motion();
+    }
+
     pub(super) fn force_stage_geometry(&mut self, mode: StageMode) {
+        self.refresh_system_reduced_motion();
         self.stage_mode = mode;
         let (x, y, phys_w, phys_h) =
             compute_stage_bounds_for_mode(mode, self.screen, self.scale, self.x_offset_dip);
@@ -111,6 +133,8 @@ impl AppState {
         if self.model.in_game_hidden && !matches!(next, IslandState::GameBar | IslandState::QuickAsk) {
             return;
         }
+        self.flush_anim_to_now();
+        self.refresh_system_reduced_motion();
         self.cancel_idle_trim();
         self.leave_active_modal_state(next);
         self.cancel_hover_timers();
@@ -221,6 +245,8 @@ impl AppState {
         if self.model.in_game_hidden {
             return;
         }
+        self.flush_anim_to_now();
+        self.refresh_system_reduced_motion();
         self.cancel_hover_timers();
         self.ensure_stage_mode(StageMode::FullStage);
         self.model

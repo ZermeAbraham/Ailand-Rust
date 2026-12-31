@@ -58,6 +58,7 @@ impl AppState {
         self.stop_phase_c_services();
         self.stop_privacy_monitor();
         self.stop_osd_monitor();
+        self.power_saver_guard = None;
         self.stop_smooth_bridge();
         self.stop_battery_monitor();
         self.stop_discord_service();

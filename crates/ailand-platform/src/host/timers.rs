@@ -35,6 +35,7 @@ const LIVE_TICK_INTERVAL_MS: u32 = 1_000;
 const SHELL_PROGRESS_INTERVAL_MS: u32 = 500;
 
 const ANIM_INTERVAL_MS: u32 = 8;
+const ANIM_INTERVAL_ECO_MS: u32 = 16;
 const IDLE_TRIM_DELAY_MS: u32 = 45_000; // One-shot idle trim after 45 s of inactivity
 const PEEK_DWELL_MS: u32 = ailand_core::AILAND_REACTIVE_CONFIG.dwell_time_ms as u32;
 const HOVER_OPEN_DELAY_MS: u32 = 260;
@@ -43,6 +44,7 @@ const MEDIA_UI_FAST_MS: u32 = 33; // ~30 Hz for Aura reactive waves in Compact &
 const MEDIA_UI_PEEK_MS: u32 = 50; // ~20 Hz for Peek micro-equalizer bars
 const MEDIA_UI_LYRIC_MS: u32 = 100; // 10 Hz for snappy lyric sync while playing
 const MEDIA_UI_IDLE_MS: u32 = 500;
+const MEDIA_UI_ECO_MS: u32 = 1_000; // 1 Hz max while playing in Eco Mode
 const CLIP_DEBOUNCE_MS: u32 = 65;
 const DRAG_OPEN_DELAY_MS: u32 = 120;
 const OLED_SHIFT_INTERVAL_MS: u32 = 180_000;
@@ -200,7 +202,7 @@ impl AppState {
 
     pub(super) fn on_idle_trim_tick(&mut self) {
         self.cancel_idle_trim();
-        if !self.anim_timer_active && !self.model.in_game_hidden {
+        if !self.model.in_game_hidden && self.can_compact_idle_now() {
             self.trim_idle_resources();
         }
     }
@@ -247,11 +249,30 @@ impl AppState {
         }
     }
 
+    /// Advances analytical springs to `Instant::now()` before mid-flight retargeting so
+    /// interrupted transitions inherit exact position and velocity with zero discontinuity.
+    pub(super) fn flush_anim_to_now(&mut self) {
+        if !self.anim_timer_active {
+            return;
+        }
+        let now = Instant::now();
+        let dt = now.duration_since(self.last_tick).as_secs_f32();
+        if dt > 0.0 {
+            self.last_tick = now;
+            let _ = self.model.step(dt);
+        }
+    }
+
     pub(super) fn sync_anim_timer(&mut self) {
         let want = !self.model.in_game_hidden && self.model.needs_animation_timer();
         if want && !self.anim_timer_active {
             self.last_tick = Instant::now();
-            unsafe { let _ = SetTimer(Some(self.hwnd), TIMER_ANIM, ANIM_INTERVAL_MS, None); }
+            let interval = if self.model.is_eco_mode() {
+                ANIM_INTERVAL_ECO_MS
+            } else {
+                ANIM_INTERVAL_MS
+            };
+            unsafe { let _ = SetTimer(Some(self.hwnd), TIMER_ANIM, interval, None); }
             self.anim_timer_active = true;
         } else if !want && self.anim_timer_active {
             unsafe { let _ = KillTimer(Some(self.hwnd), TIMER_ANIM); }
@@ -260,7 +281,10 @@ impl AppState {
     }
 
     pub(super) fn desired_media_interval_ms(&self) -> u32 {
-        let waves = self.model.settings.audio_reactive_waves;
+        if self.model.is_eco_mode() {
+            return MEDIA_UI_ECO_MS;
+        }
+        let waves = self.model.effective_audio_waves();
         match self.model.state {
             IslandState::Peek => if waves { MEDIA_UI_PEEK_MS } else { MEDIA_UI_IDLE_MS },
             IslandState::Compact => {
@@ -280,8 +304,14 @@ impl AppState {
     pub(super) fn sync_media_timer(&mut self) {
         let expanded_non_home = self.model.state == IslandState::Expanded
             && self.model.active_tab != HubTab::Home;
+        let eco_ok = !self.model.is_eco_mode()
+            || (self.model.state == IslandState::Expanded && self.model.active_tab == HubTab::Home)
+            || (self.model.state == IslandState::Compact
+                && self.model.settings.show_lyrics
+                && !self.model.media.lyrics.is_empty());
         let want = !self.model.in_game_hidden
             && !expanded_non_home
+            && eco_ok
             && self.model.media.has_media
             && self.model.media.is_playing
             && !matches!(self.model.state, IslandState::GameBar | IslandState::QuickAsk);
@@ -344,14 +374,23 @@ impl AppState {
                 }
             }
             self.refresh_telemetry();
-            self.arm_idle_trim();
+            if self.pending_post_lazy_trim && !self.model.in_game_hidden {
+                let empty_ws = !(self.model.media.has_media && self.model.media.is_playing);
+                self.trim_idle_resources_with_ws(empty_ws);
+            } else if matches!(self.model.state, IslandState::Compact | IslandState::Peek)
+                && !(self.model.media.has_media && self.model.media.is_playing)
+            {
+                self.arm_idle_trim();
+            }
         }
         self.render_now(true);
+        // Stop TIMER_ANIM on the exact tick all analytical springs settle.
         self.sync_anim_timer();
         self.sync_media_timer();
     }
 
     pub(super) fn on_minute_tick(&mut self) {
+        self.refresh_system_reduced_motion();
         self.check_incognito_expiry();
         if self.gamepad.as_ref().is_some_and(ailand_gaming::GamepadInput::has_any_connected) {
             self.check_gamepad_battery_readings();

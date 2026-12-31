@@ -349,3 +349,89 @@ fn app_launch_preserves_gamebar_stage_and_rebases_on_resize() {
     let after = model.app_launch.as_ref().unwrap().start_rect.x;
     assert!((after - (before + 20.0)).abs() < 0.01);
 }
+
+#[test]
+fn eco_mode_activates_from_setting_or_battery_saver_and_softens_motion() {
+    let mut model = IslandModel::new();
+    model.theme = ThemeId::LiquidGlass;
+    model.settings.audio_reactive_waves = true;
+    assert!(!model.is_eco_mode());
+    assert!(model.effective_audio_waves());
+    assert!(model.effective_uses_backdrop_blur());
+
+    model.system_battery_saver = true;
+    assert!(model.is_eco_mode());
+    assert!(!model.effective_audio_waves());
+    assert!(!model.effective_uses_backdrop_blur());
+
+    model.system_battery_saver = false;
+    model.settings.eco_mode = true;
+    assert!(model.is_eco_mode());
+    assert!(!model.effective_audio_waves());
+    assert!(!model.effective_uses_backdrop_blur());
+
+    model.transition_to(IslandState::Expanded);
+    let mut max_w = 0.0f32;
+    while model.step(1.0 / 60.0) {
+        max_w = max_w.max(model.current_pill().rect.w);
+    }
+    assert!(max_w <= EXPANDED_W + 0.5, "eco expand overshot to {max_w}");
+    assert!(model.is_settled());
+}
+
+#[test]
+fn hybrid_composition_gating_respects_organic_d2d_eco_oled_and_reduced_motion() {
+    let mut model = IslandModel::new();
+    model.theme = ThemeId::LiquidGlass;
+    model.transition_to(IslandState::Expanded);
+    assert!(model.should_use_composition_spring_morph());
+    assert!(model.remaining_settle_sec() > 0.0);
+
+    // OLED has no Composition backdrop blur -> direct D2D path
+    model.theme = ThemeId::OledPure;
+    assert!(!model.should_use_composition_spring_morph());
+    model.theme = ThemeId::LiquidGlass;
+
+    // Eco Mode uses softened overdamped spring -> direct path
+    model.settings.eco_mode = true;
+    assert!(!model.should_use_composition_spring_morph());
+    model.settings.eco_mode = false;
+
+    // WASAPI reactive waves keep hybrid D2D mode active
+    model.media.has_media = true;
+    model.media.is_playing = true;
+    model.settings.audio_reactive_waves = true;
+    assert!(model.has_organic_d2d_motion());
+    assert!(!model.should_use_composition_spring_morph());
+    model.media.is_playing = false;
+    assert!(!model.has_organic_d2d_motion());
+    assert!(model.should_use_composition_spring_morph());
+
+    // Settle completely -> remaining_settle_sec == 0, Composition spring stops
+    while model.step(1.0 / 60.0) {}
+    assert!(!model.should_use_composition_spring_morph());
+    assert_eq!(model.remaining_settle_sec(), 0.0);
+
+    // Toast transition uses Composition spring morph
+    model.trigger_toast("Aviso", "Morph GPU", 1.5);
+    assert!(model.should_use_composition_spring_morph());
+    while model.step(1.0 / 60.0) {}
+
+    // Ferrofluid retract/drop forces hybrid D2D mode
+    model.transition_to(IslandState::Peek);
+    assert!(model.has_organic_d2d_motion());
+    assert!(!model.should_use_composition_spring_morph());
+    while model.step(1.0 / 60.0) {}
+    model.transition_to(IslandState::Compact);
+    assert!(model.has_organic_d2d_motion());
+    assert!(!model.should_use_composition_spring_morph());
+
+    // System reduced motion snaps standard transitions instantly (0 spring wakeups)
+    let mut reduced = IslandModel::new();
+    reduced.system_reduced_motion = true;
+    reduced.transition_to(IslandState::Expanded);
+    assert!(!reduced.needs_animation_timer());
+    assert!(!reduced.should_use_composition_spring_morph());
+    assert_eq!(reduced.remaining_settle_sec(), 0.0);
+    assert!((reduced.current_pill().rect.w - EXPANDED_W).abs() < 0.01);
+}

@@ -7,7 +7,7 @@ use crate::settings::AppSettings;
 impl AppSettings {
     pub fn to_json(&self) -> String {
         format!(
-            r#"{{"theme":"{}","show_lyrics":{},"audio_reactive_waves":{},"aura_intensity":{},"hover_to_open":{},"auto_close_on_leave":{},"oled_care":{},"game_mode_hide_island":{},"app_launch_animations":{},"gamepad_haptics":{},"clipboard_max_texts":{},"clipboard_max_images":{},"tv_profile_id":"{}","desktop_profile_id":"{}","playnite_path":"{}","mod_clipboard":{},"mod_shelf":{},"mod_weather":{},"mod_gaming":{},"mod_otp":{},"mod_discord":{},"mod_notifications":{},"otp_windows_notifications":{},"smooth_auto_lite":{},"battery_alerts":{},"smart_browser_peek":{},"otp_allow_any_app":{},"imap_enabled":{},"imap_provider":"{}","imap_host":"{}","imap_port":{},"imap_email":"{}","discord_client_id":"{}","discord_channel_url":"{}","discord_trigger_games":"{}","discord_target_channel_id":"{}","discord_target_channel_name":"{}","discord_target_guild_name":"{}","discord_close_after_call":{},"onboarding_completed":{},"monitor_index":{},"x_offset_dip":{},"hotkeys":{}}}"#,
+            r#"{{"theme":"{}","show_lyrics":{},"audio_reactive_waves":{},"aura_intensity":{},"hover_to_open":{},"auto_close_on_leave":{},"oled_care":{},"eco_mode":{},"game_mode_hide_island":{},"app_launch_animations":{},"gamepad_haptics":{},"clipboard_max_texts":{},"clipboard_max_images":{},"tv_profile_id":"{}","desktop_profile_id":"{}","playnite_path":"{}","mod_clipboard":{},"mod_shelf":{},"mod_weather":{},"mod_gaming":{},"mod_otp":{},"mod_discord":{},"mod_notifications":{},"otp_windows_notifications":{},"smooth_auto_lite":{},"battery_alerts":{},"smart_browser_peek":{},"otp_allow_any_app":{},"imap_enabled":{},"imap_provider":"{}","imap_host":"{}","imap_port":{},"imap_email":"{}","discord_client_id":"{}","discord_channel_url":"{}","discord_trigger_games":"{}","discord_target_channel_id":"{}","discord_target_channel_name":"{}","discord_target_guild_name":"{}","discord_close_after_call":{},"onboarding_completed":{},"monitor_index":{},"x_offset_dip":{},"hotkeys":{}}}"#,
             Self::theme_key(self.theme),
             self.show_lyrics,
             self.audio_reactive_waves,
@@ -15,6 +15,7 @@ impl AppSettings {
             self.hover_to_open,
             self.auto_close_on_leave,
             self.oled_care,
+            self.eco_mode,
             self.game_mode_hide_island,
             self.app_launch_animations,
             self.gamepad_haptics,
@@ -80,6 +81,9 @@ impl AppSettings {
         }
         if let Some(b) = v.get("oled_care").and_then(|x| x.as_bool()) {
             s.oled_care = b;
+        }
+        if let Some(b) = v.get("eco_mode").and_then(|x| x.as_bool()) {
+            s.eco_mode = b;
         }
         if let Some(b) = v.get("game_mode_hide_island").and_then(|x| x.as_bool()) {
             s.game_mode_hide_island = b;

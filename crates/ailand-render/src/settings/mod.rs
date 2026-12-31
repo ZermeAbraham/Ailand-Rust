@@ -9,7 +9,8 @@ pub use layout::{hit_test_settings, settings_close_rect, settings_min_rect};
 pub(super) use layout::{
     appearance_theme_rect, display_profile_rects, displays_header_rects, general_row_rect,
     general_toggle_rect, hotkey_reset_rect, hotkey_row_rects, row_pill_rect, row_rect,
-    row_toggle_rect, settings_tab_rects, system_update_btn_rect, toggle_hit_rect,
+    row_toggle_rect, settings_tab_rects, system_info_row_rect, system_row_rect,
+    system_toggle_rect, system_update_btn_rect, toggle_hit_rect,
 };
 
 use ailand_core::{
@@ -67,6 +68,8 @@ pub struct SettingsViewState<'a> {
     pub otp_diag: &'a OtpDiagnostic,
     pub gamepad_summary: &'a str,
     pub start_with_windows: bool,
+    pub eco_mode_active: bool,
+    pub system_battery_saver: bool,
     pub smooth_lite_active: bool,
     pub displays_scroll: usize,
     pub hotkey_scroll: usize,
@@ -135,6 +138,7 @@ pub enum SettingsAction {
     ResetHotkeys,
     // System
     ToggleStartWithWindows,
+    ToggleEcoMode,
     CheckUpdates,
 }
 
@@ -257,7 +261,9 @@ pub fn paint_settings_frame(d2d: &mut D2dContext, st: &SettingsViewState<'_>) ->
         dc.BeginDraw();
         dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
         dc.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
-        let bg_col = if st.settings.theme.uses_backdrop_blur() {
+        let bg_col = if st.eco_mode_active {
+            ColorRgba::from_hex(0x0D0E12, 0.97)
+        } else if st.settings.theme.uses_backdrop_blur() {
             ColorRgba::from_hex(0x0D0E12, 0.82)
         } else {
             ColorRgba::from_hex(0x050507, 0.98)

@@ -153,6 +153,7 @@ pub(super) struct AppState {
     pub(super) media_timer_ms: u32,
     pub(super) last_media_pos_sec: u64,
     pub(super) idle_trim_armed: bool,
+    pub(super) pending_post_lazy_trim: bool,
     pub(super) last_move_paint: Option<Instant>,
     pub(super) clip_thumb_gen: u64,
     pub(super) peek_dwell_armed: bool,
@@ -221,6 +222,7 @@ pub(super) struct AppState {
     pub(super) download_monitor: Option<DownloadMonitor>,
     pub(super) steam_dl_monitor: Option<crate::services::SteamDownloadMonitor>,
     pub(super) power_monitor: PowerMonitor,
+    pub(super) power_saver_guard: Option<crate::services::PowerSaverNotifyGuard>,
     pub(super) imap_watcher: Option<ImapOtpWatcher>,
     pub(super) otp_diag: OtpDiagnostic,
     pub(super) active_otp: Option<services_ctl::ActiveOtp>,
@@ -275,6 +277,8 @@ impl AppState {
         start_tab: HubTab,
     ) -> Result<Self> {
         let mut model = IslandModel::new();
+        let power_monitor = PowerMonitor::new();
+        model.system_battery_saver = power_monitor.is_battery_saver_active();
         model.theme = start_theme;
         model.settings.theme = start_theme;
         model.active_tab = start_tab;
@@ -335,6 +339,7 @@ impl AppState {
             media_timer_ms: 0,
             last_media_pos_sec: u64::MAX,
             idle_trim_armed: false,
+            pending_post_lazy_trim: false,
             last_move_paint: None,
             clip_thumb_gen: 0,
             peek_dwell_armed: false,
@@ -400,7 +405,8 @@ impl AppState {
             notif_status: String::from("Desactivado"),
             download_monitor: None,
             steam_dl_monitor: None,
-            power_monitor: PowerMonitor::new(),
+            power_monitor,
+            power_saver_guard: None,
             imap_watcher: None,
             otp_diag: OtpDiagnostic::default(),
             active_otp: None,
@@ -499,9 +505,26 @@ impl AppState {
         self.model.backdrop_mode = self.render.backdrop_mode();
     }
 
-    pub(super) fn trim_idle_resources(&mut self) {
+    pub(super) fn can_compact_idle_now(&self) -> bool {
+        matches!(self.model.state, IslandState::Compact | IslandState::Peek)
+            && !self.anim_timer_active
+            && self.model.is_settled()
+            && !(self.model.media.has_media && self.model.media.is_playing)
+            && !self.media_timer_active
+            && !self.model.hovered
+            && !self.model.drag_active
+            && self.settings_win.is_none()
+            && self.screenshot_win.is_none()
+    }
+
+    pub(super) fn trim_idle_resources_with_ws(&mut self, empty_ws: bool) {
+        self.pending_post_lazy_trim = false;
         self.render.trim_idle();
         if let Some(db) = self.storage.take() { db.shrink_memory(); drop(db); }
-        crate::telemetry::trim_process_working_set();
+        crate::memory::compact_idle_memory(empty_ws);
+    }
+
+    pub(super) fn trim_idle_resources(&mut self) {
+        self.trim_idle_resources_with_ws(true);
     }
 }

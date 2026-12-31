@@ -9,6 +9,8 @@ use crate::VaultError;
 
 const MAX_API_BYTES: usize = 8 * 1024 * 1024;
 const MAX_SYNC_BYTES: usize = 24 * 1024 * 1024;
+const BITWARDEN_CLIENT_VERSION: &str = "2025.12.0";
+const MAX_AUTH_DETAIL_CHARS: usize = 96;
 
 /// Resolved identity and API base endpoints for Bitwarden cloud or self-hosted Vaultwarden.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,10 +60,94 @@ pub struct LoginResponse {
     pub kdf: Option<KdfConfig>,
 }
 
+/// Optional second verification step sent alongside password grant.
+pub enum LoginSecondStep<'a> {
+    None,
+    TwoFactor { code: &'a str, provider: u8 },
+    NewDeviceOtp(&'a str),
+}
+
 /// Result of attempting password login.
 pub enum LoginOutcome {
     Authenticated(LoginResponse),
     TwoFactorRequired { providers: Vec<u8> },
+    NewDeviceVerificationRequired,
+}
+
+fn base64url_no_pad(bytes: &[u8]) -> String {
+    let mut s = ailand_core::base64::encode(bytes);
+    s.retain(|c| c != '=');
+    // Safe: Base64 output is pure ASCII.
+    let raw = unsafe { s.as_bytes_mut() };
+    for b in raw {
+        match *b {
+            b'+' => *b = b'-',
+            b'/' => *b = b'_',
+            _ => {}
+        }
+    }
+    s
+}
+
+fn sanitize_detail(raw: &str) -> String {
+    raw.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(MAX_AUTH_DETAIL_CHARS)
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+fn parse_login_error(json: &JsonValue) -> Result<LoginOutcome, VaultError> {
+    if let Some(arr) = json.get("TwoFactorProviders").and_then(JsonValue::as_array) {
+        let providers: Vec<u8> = arr
+            .iter()
+            .filter_map(|v| {
+                v.as_str()
+                    .and_then(|s| s.parse::<u8>().ok())
+                    .or_else(|| v.as_i64().and_then(|n| u8::try_from(n).ok()))
+            })
+            .collect();
+        if !providers.is_empty() {
+            return Ok(LoginOutcome::TwoFactorRequired { providers });
+        }
+    }
+
+    let err_code = json.get("error").and_then(JsonValue::as_str).unwrap_or("");
+    let err_desc = json.get("error_description").and_then(JsonValue::as_str).unwrap_or("");
+    let model_msg = json
+        .get("ErrorModel")
+        .and_then(|m| m.get("Message"))
+        .and_then(JsonValue::as_str)
+        .unwrap_or("");
+
+    if err_code.eq_ignore_ascii_case("device_error")
+        || err_desc.to_ascii_lowercase().contains("new device")
+        || model_msg.to_ascii_lowercase().contains("new device")
+    {
+        return Ok(LoginOutcome::NewDeviceVerificationRequired);
+    }
+
+    if json.get("HCaptcha_SiteKey").is_some()
+        || json.get("ErrorModel").and_then(|m| m.get("Message")).and_then(JsonValue::as_str).is_some_and(|m| m.to_ascii_lowercase().contains("captcha"))
+    {
+        return Err(VaultError::Auth(
+            "Bitwarden exige captcha: activa 2FA o usa app oficial primero",
+        ));
+    }
+
+    let detail = if !model_msg.trim().is_empty() {
+        sanitize_detail(model_msg)
+    } else if !err_desc.trim().is_empty() {
+        sanitize_detail(err_desc)
+    } else {
+        String::new()
+    };
+    if !detail.is_empty() {
+        Err(VaultError::AuthDetail(detail))
+    } else {
+        Err(VaultError::Auth("Invalid email, password, or 2FA code"))
+    }
 }
 
 fn form_encode(s: &str) -> String {
@@ -127,28 +213,45 @@ pub fn login(
     email: &str,
     hashed_password: &SecretString,
     device_id: &str,
-    two_factor_code: Option<&str>,
-    two_factor_provider: u8,
+    second_step: LoginSecondStep<'_>,
 ) -> Result<LoginOutcome, VaultError> {
     let url = format!("{}/connect/token", endpoints.identity_url);
+    let trimmed_email = email.trim();
+    let email_lower = trimmed_email.to_ascii_lowercase();
+    let auth_email = base64url_no_pad(email_lower.as_bytes());
+    let headers = format!(
+        "Content-Type: application/x-www-form-urlencoded\r\nAccept: application/json\r\nAuth-Email: {auth_email}\r\nBitwarden-Client-Name: desktop\r\nBitwarden-Client-Version: {BITWARDEN_CLIENT_VERSION}\r\nDevice-Type: 6\r\n"
+    );
     let mut form = format!(
-        "grant_type=password&username={}&password={}&scope=api%20offline_access&client_id=desktop&deviceType=10&deviceIdentifier={}&deviceName=AilandNative",
-        form_encode(email.trim()),
+        "grant_type=password&username={}&password={}&scope=api%20offline_access&client_id=desktop&deviceType=6&deviceIdentifier={}&deviceName=AilandNative",
+        form_encode(trimmed_email),
         form_encode(hashed_password.expose()),
         form_encode(device_id),
     );
-    if let Some(code) = two_factor_code.map(str::trim).filter(|s| !s.is_empty()) {
-        form.push_str(&format!(
-            "&twoFactorToken={}&twoFactorProvider={}&twoFactorRemember=0",
-            form_encode(code),
-            two_factor_provider
-        ));
+    match second_step {
+        LoginSecondStep::None => {}
+        LoginSecondStep::TwoFactor { code, provider } => {
+            let trimmed = code.trim();
+            if !trimmed.is_empty() {
+                form.push_str(&format!(
+                    "&twoFactorToken={}&twoFactorProvider={}&twoFactorRemember=1",
+                    form_encode(trimmed),
+                    provider
+                ));
+            }
+        }
+        LoginSecondStep::NewDeviceOtp(code) => {
+            let trimmed = code.trim();
+            if !trimmed.is_empty() {
+                form.push_str(&format!("&newDeviceOtp={}", form_encode(trimmed)));
+            }
+        }
     }
     let mut form_secret = SecretString::new(form);
     let resp = winhttp_request(
         "POST",
         &url,
-        "Content-Type: application/x-www-form-urlencoded\r\nAccept: application/json\r\n",
+        &headers,
         Some(form_secret.as_bytes()),
         MAX_API_BYTES,
     );
@@ -158,18 +261,7 @@ pub fn login(
     let json = parse_json(text.expose()).ok_or(VaultError::Protocol("Invalid login JSON"))?;
 
     if !(200..300).contains(&status) {
-        if let Some(arr) = json.get("TwoFactorProviders").and_then(JsonValue::as_array) {
-            let providers: Vec<u8> = arr
-                .iter()
-                .filter_map(|v| {
-                    v.as_str()
-                        .and_then(|s| s.parse::<u8>().ok())
-                        .or_else(|| v.as_i64().and_then(|n| u8::try_from(n).ok()))
-                })
-                .collect();
-            return Ok(LoginOutcome::TwoFactorRequired { providers });
-        }
-        return Err(VaultError::Auth("Invalid email, password, or 2FA code"));
+        return parse_login_error(&json);
     }
 
     let access = json
@@ -334,5 +426,51 @@ mod tests {
 
         assert!(ServerEndpoints::from_base_url("http://insecure.example.com").is_err());
         assert!(ServerEndpoints::from_base_url("http://127.0.0.1:8080").is_ok());
+    }
+
+    #[test]
+    fn base64url_no_pad_encodes_auth_email_header() {
+        assert_eq!(base64url_no_pad(b"user@example.com"), "dXNlckBleGFtcGxlLmNvbQ");
+        // Verify URL-safe substitution and padding stripping on bytes producing '+', '/', '='.
+        assert_eq!(base64url_no_pad(&[0xfb, 0xff]), "-_8");
+        assert_eq!(base64url_no_pad(&[0xfb]), "-w");
+    }
+
+    #[test]
+    fn parse_login_error_handles_new_device_2fa_captcha_and_detail() {
+        let two_fa = parse_json(r#"{"TwoFactorProviders":["1","0"],"error":"invalid_grant"}"#).unwrap();
+        match parse_login_error(&two_fa) {
+            Ok(LoginOutcome::TwoFactorRequired { providers }) => assert_eq!(providers, vec![1, 0]),
+            _ => panic!("expected TwoFactorRequired"),
+        }
+
+        let new_dev = parse_json(
+            r#"{"error":"device_error","error_description":"new device verification required"}"#,
+        )
+        .unwrap();
+        assert!(matches!(parse_login_error(&new_dev), Ok(LoginOutcome::NewDeviceVerificationRequired)));
+
+        let new_dev_msg = parse_json(
+            r#"{"error":"invalid_grant","ErrorModel":{"Message":"New device verification required."}}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            parse_login_error(&new_dev_msg),
+            Ok(LoginOutcome::NewDeviceVerificationRequired)
+        ));
+
+        let captcha = parse_json(r#"{"HCaptcha_SiteKey":"abc","error":"invalid_grant"}"#).unwrap();
+        assert!(matches!(parse_login_error(&captcha), Err(VaultError::Auth(m)) if m.contains("captcha")));
+
+        let detail = parse_json(
+            r#"{"error":"invalid_grant","error_description":"invalid_username_or_password","ErrorModel":{"Message":"Username or password is incorrect. Try again."}}"#,
+        )
+        .unwrap();
+        match parse_login_error(&detail) {
+            Err(VaultError::AuthDetail(m)) => {
+                assert_eq!(m, "Username or password is incorrect. Try again.");
+            }
+            _ => panic!("expected AuthDetail"),
+        }
     }
 }

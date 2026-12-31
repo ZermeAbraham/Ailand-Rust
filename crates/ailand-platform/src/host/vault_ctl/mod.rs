@@ -41,6 +41,11 @@ pub(super) enum VaultWorkerResult {
     TwoFactorNeeded {
         server_url: String,
         email: String,
+        providers: Vec<u8>,
+    },
+    NewDeviceNeeded {
+        server_url: String,
+        email: String,
     },
     Unlocked {
         session: VaultSession,
@@ -79,6 +84,9 @@ pub(crate) struct VaultHostState {
     pub(super) email_input: String,
     pub(super) two_factor_input: String,
     pub(super) master_pass_input: SecretString,
+    pub(super) pending_device_id: Option<String>,
+    pub(super) pending_new_device: bool,
+    pub(super) pending_2fa_provider: u8,
     pub(super) edit_id: Option<String>,
     pub(super) edit_name: String,
     pub(super) edit_uri: String,
@@ -105,6 +113,9 @@ impl Default for VaultHostState {
             email_input: String::new(),
             two_factor_input: String::new(),
             master_pass_input: SecretString::empty(),
+            pending_device_id: None,
+            pending_new_device: false,
+            pending_2fa_provider: 0,
             edit_id: None,
             edit_name: String::new(),
             edit_uri: String::new(),
@@ -123,6 +134,9 @@ impl VaultHostState {
         self.edit_pass_input.clear();
         self.edit_totp_input.clear();
         self.two_factor_input.clear();
+        self.pending_device_id = None;
+        self.pending_new_device = false;
+        self.pending_2fa_provider = 0;
         self.edit_id = None;
         self.edit_name.clear();
         self.edit_uri.clear();
@@ -412,20 +426,49 @@ impl AppState {
         self.vault_state.hello_in_flight = false;
         match ev {
             VaultWorkerResult::HelloChecked(ok) => self.vault_state.hello_supported = Some(ok),
-            VaultWorkerResult::TwoFactorNeeded { server_url, email } => {
+            VaultWorkerResult::TwoFactorNeeded { server_url, email, providers } => {
                 self.vault_state.server_input = server_url;
                 self.vault_state.email_input = email;
+                let chosen = if providers.contains(&0) {
+                    0
+                } else if providers.contains(&1) {
+                    1
+                } else {
+                    providers.first().copied().unwrap_or(0)
+                };
+                self.vault_state.pending_2fa_provider = chosen;
+                self.vault_state.pending_new_device = false;
                 if let Some(ref mut vm) = self.model.vault {
                     vm.two_factor_needed = true;
                     vm.active_field = Some(3);
                     vm.error_text = "Introduce tu código 2FA".into();
                 }
+                self.set_vault_text_focus(true);
+            }
+            VaultWorkerResult::NewDeviceNeeded { server_url, email } => {
+                self.vault_state.server_input = server_url;
+                self.vault_state.email_input = email;
+                self.vault_state.pending_new_device = true;
+                if let Some(ref mut vm) = self.model.vault {
+                    vm.two_factor_needed = true;
+                    vm.active_field = Some(3);
+                    vm.error_text =
+                        "Código enviado a tu correo · escríbelo en 2FA/Email y Enter".into();
+                }
+                self.set_vault_text_focus(true);
             }
             VaultWorkerResult::SetupDone { record, session } => {
                 self.vault_state.master_pass_input.clear();
                 self.vault_state.two_factor_input.clear();
+                self.vault_state.pending_device_id = None;
+                self.vault_state.pending_new_device = false;
+                self.vault_state.pending_2fa_provider = 0;
                 self.vault_state.record = Some(record);
                 self.vault_state.session = Some(session);
+                if let Some(ref mut vm) = self.model.vault {
+                    vm.two_factor_needed = false;
+                    vm.error_text.clear();
+                }
                 self.set_vault_text_focus(false);
             }
             VaultWorkerResult::Unlocked { session, new_hello } => {

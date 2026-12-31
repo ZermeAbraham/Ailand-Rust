@@ -1,7 +1,9 @@
 //! Vault keyboard focus, action dispatch, secure clipboard copy, and auto-type handlers.
 
 use ailand_core::{ExpandedAction, HubTab, IslandState, VaultUiScreen};
-use ailand_vault::{generate_password, generate_totp, PasswordOptions, SecretString};
+use ailand_gaming::read_clipboard_text_win32;
+use ailand_vault::{generate_password, generate_totp, wipe_string, PasswordOptions, SecretString};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowLongPtrW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE,
     SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WS_EX_NOACTIVATE,
@@ -247,7 +249,94 @@ impl AppState {
 
     pub(in crate::host) fn on_vault_key_down(&mut self, vk: usize) {
         let Some(screen) = self.model.vault.as_ref().map(|v| v.screen) else { return };
+        let ctrl = unsafe { (GetKeyState(VK_CONTROL.0 as i32) as u16) & 0x8000 != 0 };
         match vk {
+            0x56 if ctrl => {
+                let Some(mut raw) = read_clipboard_text_win32(self.hwnd) else { return };
+                let mut clean: String = raw.chars().filter(|c| !c.is_control()).collect();
+                wipe_string(&mut raw);
+                if clean.is_empty() {
+                    return;
+                }
+                if screen == VaultUiScreen::Unlocked {
+                    for ch in clean.chars() {
+                        if self.vault_state.search_query.chars().count() >= 32 {
+                            break;
+                        }
+                        self.vault_state.search_query.push(ch);
+                    }
+                    wipe_string(&mut clean);
+                    if let Some(ref mut vm) = self.model.vault {
+                        vm.search_query = self.vault_state.search_query.clone();
+                        vm.scroll = 0;
+                    }
+                    self.refresh_vault_rows();
+                } else {
+                    let field = self.model.vault.as_ref().and_then(|v| v.active_field).unwrap_or(2);
+                    let push_str = |dst: &mut String, src: &str, cap: usize| {
+                        for ch in src.chars() {
+                            if dst.chars().count() >= cap {
+                                break;
+                            }
+                            dst.push(ch);
+                        }
+                    };
+                    match field {
+                        0 => push_str(&mut self.vault_state.server_input, clean.trim(), 120),
+                        1 => push_str(&mut self.vault_state.email_input, clean.trim(), 120),
+                        2 => {
+                            for ch in clean.chars() {
+                                if self.vault_state.master_pass_input.char_count() >= 128 {
+                                    break;
+                                }
+                                self.vault_state.master_pass_input.push(ch);
+                            }
+                        }
+                        3 => push_str(&mut self.vault_state.two_factor_input, clean.trim(), 12),
+                        10 => push_str(&mut self.vault_state.edit_name, clean.trim(), 80),
+                        11 => push_str(&mut self.vault_state.edit_uri, clean.trim(), 160),
+                        12 => push_str(&mut self.vault_state.edit_user, clean.trim(), 120),
+                        13 => {
+                            for ch in clean.chars() {
+                                if self.vault_state.edit_pass_input.char_count() >= 128 {
+                                    break;
+                                }
+                                self.vault_state.edit_pass_input.push(ch);
+                            }
+                        }
+                        _ => {
+                            wipe_string(&mut clean);
+                            return;
+                        }
+                    }
+                    wipe_string(&mut clean);
+                    self.rebuild_vault_view_model();
+                }
+            }
+            0x08 if ctrl => {
+                if screen == VaultUiScreen::Unlocked {
+                    self.vault_state.search_query.clear();
+                    if let Some(ref mut vm) = self.model.vault {
+                        vm.search_query.clear();
+                        vm.scroll = 0;
+                    }
+                    self.refresh_vault_rows();
+                } else {
+                    let field = self.model.vault.as_ref().and_then(|v| v.active_field).unwrap_or(2);
+                    match field {
+                        0 => self.vault_state.server_input.clear(),
+                        1 => self.vault_state.email_input.clear(),
+                        2 => self.vault_state.master_pass_input.clear(),
+                        3 => self.vault_state.two_factor_input.clear(),
+                        10 => self.vault_state.edit_name.clear(),
+                        11 => self.vault_state.edit_uri.clear(),
+                        12 => self.vault_state.edit_user.clear(),
+                        13 => self.vault_state.edit_pass_input.clear(),
+                        _ => {}
+                    }
+                    self.rebuild_vault_view_model();
+                }
+            }
             0x1B => {
                 if screen == VaultUiScreen::Edit {
                     self.handle_vault_action(ExpandedAction::VaultCancelEdit);

@@ -146,7 +146,7 @@ pub(super) fn paint_tab_vault_boxless(
                 masked_dots(vm.master_pass_len, pw_foc)
             };
             let tf_txt = if vm.two_factor_input.is_empty() && !tf_foc {
-                if vm.two_factor_needed { "Código 2FA!" } else { "2FA (opc.)" }.to_string()
+                if vm.two_factor_needed { "Código 2FA/Email" } else { "2FA (opc.)" }.to_string()
             } else if tf_foc {
                 format!("{}▏", vm.two_factor_input)
             } else {

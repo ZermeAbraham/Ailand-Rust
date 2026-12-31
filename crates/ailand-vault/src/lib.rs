@@ -31,14 +31,16 @@ pub enum VaultError {
     Totp(&'static str),
     Network(&'static str),
     Auth(&'static str),
+    AuthDetail(String),
     Protocol(&'static str),
     Hello(&'static str),
     Storage(&'static str),
 }
 
 impl VaultError {
-    pub fn user_message(&self) -> &'static str {
+    pub fn user_message(&self) -> &str {
         match self {
+            VaultError::AuthDetail(m) => m.as_str(),
             VaultError::Crypto(m)
             | VaultError::Kdf(m)
             | VaultError::Decrypt(m)
@@ -62,7 +64,7 @@ impl std::error::Error for VaultError {}
 
 pub use bitwarden::{
     create_cipher, login, prelogin, refresh_access_token, soft_delete_cipher, sync_raw,
-    update_cipher, LoginOutcome, LoginResponse, ServerEndpoints,
+    update_cipher, LoginOutcome, LoginResponse, LoginSecondStep, ServerEndpoints,
 };
 pub use cipher::{
     decrypt_protected_symmetric_key, decrypt_string, derive_master_key,

@@ -8,7 +8,8 @@ use ailand_vault::{
     create_cipher, decrypt_protected_symmetric_key, decrypt_sync_ciphers, derive_master_key,
     derive_master_password_hash, encrypt_draft_to_cipher_json, generate_device_id, login,
     prelogin, refresh_access_token, stretch_master_key, sync_raw, update_cipher, LoginOutcome,
-    SealedVaultRecord, SecretString, ServerEndpoints, SymmetricKey, VaultDraft, VaultSession,
+    LoginSecondStep, SealedVaultRecord, SecretString, ServerEndpoints, SymmetricKey, VaultDraft,
+    VaultSession,
 };
 
 use crate::vault::{enroll_hello_tpm, unlock_hello_tpm};
@@ -33,6 +34,23 @@ impl AppState {
         }
         let enroll_hello = self.vault_state.hello_supported.unwrap_or(false)
             && self.model.settings.vault_hello_enabled;
+        let device_id = match self.vault_state.pending_device_id.clone() {
+            Some(id) => id,
+            None => match generate_device_id() {
+                Ok(id) => {
+                    self.vault_state.pending_device_id = Some(id.clone());
+                    id
+                }
+                Err(e) => {
+                    if let Some(ref mut vm) = self.model.vault {
+                        vm.error_text = e.to_string();
+                    }
+                    return;
+                }
+            },
+        };
+        let pending_new_device = self.vault_state.pending_new_device;
+        let pending_2fa_provider = self.vault_state.pending_2fa_provider;
         let hwnd_raw = self.hwnd.0 as isize;
         let (tx, rx) = mpsc::channel();
         self.vault_state.worker_rx = Some(rx);
@@ -51,11 +69,24 @@ impl AppState {
                     let kdf = prelogin(&ep, &email).map_err(|e| e.to_string())?;
                     let mk = derive_master_key(&email, &password, kdf).map_err(|e| e.to_string())?;
                     let hp = derive_master_password_hash(&mk, &password).map_err(|e| e.to_string())?;
-                    let device_id = generate_device_id().map_err(|e| e.to_string())?;
-                    let two_opt = (!two_fa.is_empty()).then_some(two_fa.as_str());
-                    match login(&ep, &email, &hp, &device_id, two_opt, 0).map_err(|e| e.to_string())? {
-                        LoginOutcome::TwoFactorRequired { .. } => {
-                            Ok(VaultWorkerResult::TwoFactorNeeded { server_url, email })
+                    let second_step = if pending_new_device && !two_fa.is_empty() {
+                        LoginSecondStep::NewDeviceOtp(&two_fa)
+                    } else if !two_fa.is_empty() {
+                        LoginSecondStep::TwoFactor {
+                            code: &two_fa,
+                            provider: pending_2fa_provider,
+                        }
+                    } else {
+                        LoginSecondStep::None
+                    };
+                    match login(&ep, &email, &hp, &device_id, second_step)
+                        .map_err(|e| e.to_string())?
+                    {
+                        LoginOutcome::TwoFactorRequired { providers } => {
+                            Ok(VaultWorkerResult::TwoFactorNeeded { server_url, email, providers })
+                        }
+                        LoginOutcome::NewDeviceVerificationRequired => {
+                            Ok(VaultWorkerResult::NewDeviceNeeded { server_url, email })
                         }
                         LoginOutcome::Authenticated(resp) => {
                             let stretched = stretch_master_key(&mk).map_err(|e| e.to_string())?;

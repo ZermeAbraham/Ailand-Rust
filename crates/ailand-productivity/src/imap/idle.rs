@@ -18,9 +18,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::protocol::{
-    fetch_seq_range_combined, fetch_uid_combined, has_recent_positive, line_has_fetch, line_is_bye,
-    parse_exists_count, read_until_tag, search_new_uids, send_login_and_examine,
-    send_noop_check_exists,
+    fetch_new_uids_since, fetch_seq_range_combined, fetch_uid_combined, has_recent_positive,
+    line_has_fetch, line_is_bye, parse_exists_count, read_until_tag, search_new_uids,
+    send_login_and_examine,
 };
 use super::tls::{SchannelStream, WaitOutcome};
 use super::{post_notify, ImapConfig, ImapEvent};
@@ -224,16 +224,20 @@ pub(super) fn run_idle_session(
 
     stream.set_read_timeout(Some(Duration::from_secs(4)));
     let mut followups: Vec<Instant> = Vec::new();
-    let mut renew_count: u32 = 0;
 
     while !stop.load(Ordering::Relaxed) && !force_reconnect.load(Ordering::Relaxed) {
         seq = seq.wrapping_add(1);
         let idle_tag = format!("I{seq}");
-        buf.clear();
+        let mut sig = drain_idle_lines_for_event(&mut buf)?;
         stream.write_all(format!("{idle_tag} IDLE\r\n").as_bytes())?;
-        let mut sig = wait_idle_ack(&mut stream, &idle_tag, &mut buf)?;
+        let ack_sig = wait_idle_ack(&mut stream, &idle_tag, &mut buf)?;
+        if ack_sig.triggered {
+            sig.triggered = true;
+        }
+        if let Some(ex) = ack_sig.max_exists {
+            sig.max_exists = Some(sig.max_exists.map_or(ex, |m| m.max(ex)));
+        }
         let idle_started = Instant::now();
-        let mut explicit_wake = false;
 
         while !stop.load(Ordering::Relaxed) && !force_reconnect.load(Ordering::Relaxed) {
             let drained = drain_idle_lines_for_event(&mut buf)?;
@@ -248,7 +252,6 @@ pub(super) fn run_idle_session(
             }
             if wake.swap(false, Ordering::Relaxed) {
                 unsafe { let _ = ResetEvent(wake_event); }
-                explicit_wake = true;
                 let now = Instant::now();
                 followups = vec![
                     now + Duration::from_millis(200),
@@ -262,7 +265,6 @@ pub(super) fn run_idle_session(
             if let Some(&next_f) = followups.first() {
                 if now >= next_f {
                     followups.remove(0);
-                    explicit_wake = true;
                     sig.triggered = true;
                     break;
                 }
@@ -306,6 +308,9 @@ pub(super) fn run_idle_session(
         if let Some(ex) = parse_exists_count(&done_resp) {
             sig.max_exists = Some(sig.max_exists.map_or(ex, |m| m.max(ex)));
         }
+        if sig.max_exists.is_some_and(|ex| ex > last_exists) {
+            sig.triggered = true;
+        }
         if stop.load(Ordering::Relaxed) {
             let _ = stream.write_all(b"Z9 LOGOUT\r\n");
             return Ok(());
@@ -318,14 +323,6 @@ pub(super) fn run_idle_session(
                 last_exists = ex;
             }
             continue;
-        }
-
-        renew_count = renew_count.wrapping_add(1);
-        // If DONE didn't report a higher EXISTS, send a lightweight NOOP (~30 ms) instead of UID SEARCH.
-        if sig.max_exists.is_none_or(|ex| ex <= last_exists) {
-            if let Ok(Some(ex)) = send_noop_check_exists(&mut stream, &mut buf, &mut seq) {
-                sig.max_exists = Some(sig.max_exists.map_or(ex, |m| m.max(ex)));
-            }
         }
 
         let prev_last_uid = last_uid;
@@ -355,9 +352,9 @@ pub(super) fn run_idle_session(
             last_exists = ex;
         }
 
-        // Fall back to UID SEARCH only on explicit wake or every 4th renewal (delete+insert safety net).
-        if !fetched_fast && (explicit_wake || renew_count.is_multiple_of(4)) {
-            let mut new_uids = search_new_uids(&mut stream, &mut buf, &mut seq, last_uid)?;
+        // Single 1-RTT UID check (~40 ms) on every triggered wake/browser renewal when EXISTS didn't already fetch.
+        if !fetched_fast {
+            let mut new_uids = fetch_new_uids_since(&mut stream, &mut buf, &mut seq, last_uid)?;
             new_uids.retain(|u| !seen_uids.contains(u));
             if !new_uids.is_empty() {
                 followups.clear();
@@ -489,5 +486,15 @@ mod tests {
         assert_eq!(end, spoofed.len());
         let incomplete = b"* 1 FETCH (BODY[TEXT] {40}\r\nF11 OK fake\r\n";
         assert!(find_complete_tag_line_end(incomplete, "F11").is_none());
+    }
+
+    #[test]
+    fn parse_fetch_uids_above_handles_rfc3501_last_uid_quirk() {
+        use crate::imap::protocol::parse_fetch_uids_above;
+        let same_uid = "* 41290 FETCH (UID 42153)\r\nU12 OK Success\r\n";
+        assert!(parse_fetch_uids_above(same_uid, 42153).is_empty());
+
+        let newer = "* 41291 FETCH (UID 42155)\r\n* 41292 FETCH (UID 42154)\r\n* 41293 FETCH (UID 42155)\r\nU13 OK\r\n";
+        assert_eq!(parse_fetch_uids_above(newer, 42153), vec![42154, 42155]);
     }
 }

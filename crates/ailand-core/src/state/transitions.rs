@@ -109,6 +109,9 @@ impl IslandModel {
         }
         match self.state {
             IslandState::Peek => StageMode::TightPeek,
+            IslandState::Compact if self.live_activity.is_some() || self.express_timer.is_some() => {
+                StageMode::TightCompact
+            }
             IslandState::Compact if self.media.has_media => StageMode::TightCompactMedia,
             IslandState::Compact => StageMode::TightCompact,
             IslandState::Expanded | IslandState::Onboarding | IslandState::Toast | IslandState::AppLaunch => {
@@ -125,7 +128,8 @@ impl IslandModel {
             && self.hover_pop_spring.is_settled(0.004, 0.02)
             && self.ferro.is_settled()
             && self.lyric_fade >= 0.999
-            && self.liquid_energy <= 0.01
+            && self.live_pulse <= 0.005
+            && !self.live_level_needs_step()
             && !matches!(self.state, IslandState::Toast | IslandState::AppLaunch)
             && self.drop_burst_progress <= 0.0
             && (self.state != IslandState::GameBar
@@ -427,25 +431,7 @@ impl IslandModel {
             false
         };
 
-        let osd_liquid = self.state == IslandState::Toast
-            && self.osd.as_ref().is_some_and(|o| {
-                matches!(
-                    o.kind,
-                    crate::osd::OsdKind::Volume | crate::osd::OsdKind::Brightness
-                )
-            });
-        let liquid_active = if osd_liquid || self.liquid_energy > 0.01 {
-            self.liquid_phase = (self.liquid_phase + clamped_dt * 4.2) % std::f32::consts::TAU;
-            if osd_liquid {
-                self.liquid_energy = 1.0;
-                true
-            } else {
-                self.liquid_energy = (self.liquid_energy - clamped_dt * 0.85).max(0.0);
-                self.liquid_energy > 0.01
-            }
-        } else {
-            false
-        };
+        let live_active = self.step_live_progress(clamped_dt);
 
         let pill_y = self.pill_spring.current().rect.y;
         let ferro_active = self.ferro.step(
@@ -457,6 +443,46 @@ impl IslandModel {
             self.effective_accent(),
         );
 
-        pill_active || hover_active || pop_active || gamebar_active || toast_active || osd_active || liquid_active || burst_active || lyric_fade_active || ferro_active
+        pill_active || hover_active || pop_active || gamebar_active || toast_active || osd_active || live_active || burst_active || lyric_fade_active || ferro_active
+    }
+
+    fn live_target_ratio(&self) -> Option<f32> {
+        if let Some(ref t) = self.express_timer {
+            Some(t.progress())
+        } else {
+            self.live_activity
+                .as_ref()
+                .map(|a| a.progress_ratio().unwrap_or(0.35))
+        }
+    }
+
+    fn live_level_needs_step(&self) -> bool {
+        self.live_target_ratio()
+            .is_some_and(|tgt| (tgt - self.live_display_level).abs() >= 0.003)
+    }
+
+    fn step_live_progress(&mut self, clamped_dt: f32) -> bool {
+        let mut active = false;
+        if self.live_pulse > 0.0 {
+            self.live_pulse = (self.live_pulse - clamped_dt * 3.8).max(0.0);
+            if self.live_pulse > 0.005 {
+                active = true;
+            } else {
+                self.live_pulse = 0.0;
+            }
+        }
+        if let Some(target) = self.live_target_ratio() {
+            let delta = target - self.live_display_level;
+            if delta.abs() < 0.003 {
+                self.live_display_level = target;
+            } else {
+                let alpha = 1.0 - (-clamped_dt * 14.0).exp();
+                self.live_display_level += delta * alpha;
+                active = true;
+            }
+        } else {
+            self.live_display_level = 0.0;
+        }
+        active
     }
 }

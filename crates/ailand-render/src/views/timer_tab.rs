@@ -1,21 +1,18 @@
 //! Dynamic `HubTab::Timer` expanded view (visible ONLY while an Express Timer is active).
-//! Zero `dc.PushLayer` calls.
+//! Uses the sleek glowing track bar with zero `dc.PushLayer` calls.
 
 use ailand_core::{ColorRgba, ExpandedAction, IslandModel, RectF, TimerTabLayout};
 use windows::core::Result;
-use windows::Win32::Graphics::Direct2D::{
-    ID2D1DeviceContext, ID2D1Factory1, ID2D1SolidColorBrush,
-};
+use windows::Win32::Graphics::Direct2D::{ID2D1DeviceContext, ID2D1SolidColorBrush};
 use windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_ALIGNMENT_CENTER;
 
 use crate::d2d::TextFormats;
-use super::liquid::paint_pill_liquid_fill;
+use super::glow_bar::paint_glow_track_bar;
 use super::{draw_text, rounded_rect, set_color};
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn paint_tab_timer_boxless(
     dc: &ID2D1DeviceContext,
-    factory: &ID2D1Factory1,
     brush: &ID2D1SolidColorBrush,
     scratch: &mut Vec<u16>,
     formats: &TextFormats,
@@ -47,30 +44,15 @@ pub(super) fn paint_tab_timer_boxless(
         ColorRgba::from_hex(0xF59E0B, 1.0)
     };
 
-    // Visual liquid progress capsule inside the tab
-    let bar_r = RectF::new(pill.center_x() - 160.0, pill.y + 52.0, 320.0, 74.0);
+    let card_r = RectF::new(pill.center_x() - 172.0, pill.y + 50.0, 344.0, 82.0);
     unsafe {
         dc.FillRoundedRectangle(
-            &rounded_rect(bar_r, 18.0),
-            set_color(brush, ColorRgba::new(1.0, 1.0, 1.0, 0.06 * alpha)),
+            &rounded_rect(card_r, 18.0),
+            set_color(brush, ColorRgba::new(1.0, 1.0, 1.0, 0.055 * alpha)),
         );
-    }
-    paint_pill_liquid_fill(
-        dc,
-        factory,
-        brush,
-        bar_r,
-        18.0,
-        timer.progress(),
-        model.liquid_phase,
-        if timer.paused { 0.0 } else { model.liquid_energy.max(0.25) },
-        accent,
-        alpha * 0.95,
-    );
-    unsafe {
         dc.DrawRoundedRectangle(
-            &rounded_rect(bar_r, 18.0),
-            set_color(brush, accent.with_alpha(0.32 * alpha)),
+            &rounded_rect(card_r, 18.0),
+            set_color(brush, accent.with_alpha(0.28 * alpha)),
             1.0,
             None,
         );
@@ -85,7 +67,7 @@ pub(super) fn paint_tab_timer_boxless(
         translucent,
         &time_str,
         &formats.weather_hero,
-        RectF::new(bar_r.x, bar_r.y + 8.0, bar_r.w, 36.0),
+        RectF::new(card_r.x, card_r.y + 8.0, card_r.w, 34.0),
         DWRITE_TEXT_ALIGNMENT_CENTER,
     )?;
 
@@ -102,9 +84,21 @@ pub(super) fn paint_tab_timer_boxless(
         translucent,
         &sub,
         &formats.chip,
-        RectF::new(bar_r.x + 12.0, bar_r.y + 44.0, bar_r.w - 24.0, 22.0),
+        RectF::new(card_r.x + 12.0, card_r.y + 40.0, card_r.w - 24.0, 20.0),
         DWRITE_TEXT_ALIGNMENT_CENTER,
     )?;
+
+    let track = RectF::new(card_r.x + 24.0, card_r.bottom() - 16.0, card_r.w - 48.0, 5.5);
+    paint_glow_track_bar(
+        dc,
+        brush,
+        track,
+        model.live_display_level,
+        accent,
+        if timer.paused { 0.0 } else { model.live_pulse },
+        alpha,
+        true,
+    );
 
     let lay = TimerTabLayout::for_pill(pill);
     let pause_label = if timer.paused { "Reanudar" } else { "Pausar" };

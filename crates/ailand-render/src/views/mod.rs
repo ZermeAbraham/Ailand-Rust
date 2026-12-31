@@ -7,8 +7,8 @@ mod compact;
 mod discord;
 mod drag_overlay;
 mod gamebar;
+mod glow_bar;
 mod home;
-mod liquid;
 mod live_badge;
 mod onboarding;
 mod osd;
@@ -113,7 +113,8 @@ pub fn paint_frame(d2d: &mut D2dContext, model: &IslandModel) -> Result<()> {
         IslandState::Peek => {
             let alpha = shell_alpha * ((pill.h - 20.0) / 14.0).clamp(0.0, 1.0);
             if alpha > 0.03 && pill.w >= 92.0 && pill.h >= 20.0 {
-                if model.media.has_media && pill.w >= 170.0 {
+                let has_live = model.express_timer.is_some() || model.live_activity.is_some();
+                if !has_live && model.media.has_media && pill.w >= 170.0 {
                     compact::paint_compact_media_nusa(
                         &d2d.dc,
                         &d2d.solid_brush,
@@ -130,14 +131,12 @@ pub fn paint_frame(d2d: &mut D2dContext, model: &IslandModel) -> Result<()> {
                 } else {
                     compact::paint_compact_idle(
                         &d2d.dc,
-                        &d2d.shared.d2d_factory,
                         &d2d.solid_brush,
                         &d2d.shared.vectors.moon_crescent,
                         &mut d2d.utf16_scratch,
                         &mut d2d.text_scratch,
                         &d2d.formats,
                         pill,
-                        r,
                         model,
                         theme,
                         accent_col,
@@ -151,7 +150,8 @@ pub fn paint_frame(d2d: &mut D2dContext, model: &IslandModel) -> Result<()> {
         IslandState::Compact => {
             let alpha = ((72.0 - pill.h) / 24.0).clamp(0.0, 1.0) * shell_alpha;
             if alpha > 0.04 && pill.w >= 110.0 && pill.h >= 24.0 {
-                if model.media.has_media && pill.w >= 180.0 {
+                let has_live = model.express_timer.is_some() || model.live_activity.is_some();
+                if !has_live && model.media.has_media && pill.w >= 180.0 {
                     compact::paint_compact_media_nusa(
                         &d2d.dc,
                         &d2d.solid_brush,
@@ -168,14 +168,12 @@ pub fn paint_frame(d2d: &mut D2dContext, model: &IslandModel) -> Result<()> {
                 } else {
                     compact::paint_compact_idle(
                         &d2d.dc,
-                        &d2d.shared.d2d_factory,
                         &d2d.solid_brush,
                         &d2d.shared.vectors.moon_crescent,
                         &mut d2d.utf16_scratch,
                         &mut d2d.text_scratch,
                         &d2d.formats,
                         pill,
-                        r,
                         model,
                         theme,
                         accent_col,
@@ -193,7 +191,6 @@ pub fn paint_frame(d2d: &mut D2dContext, model: &IslandModel) -> Result<()> {
             if alpha > 0.05 {
                 paint_expanded(
                     &d2d.dc,
-                    &d2d.shared.d2d_factory,
                     &d2d.shared.dwrite,
                     &d2d.solid_brush,
                     &mut d2d.brushes,
@@ -277,7 +274,6 @@ pub fn paint_frame(d2d: &mut D2dContext, model: &IslandModel) -> Result<()> {
             if alpha > 0.05 {
                 toast::paint_toast(
                     &d2d.dc,
-                    &d2d.shared.d2d_factory,
                     &d2d.solid_brush,
                     &mut d2d.brushes,
                     &mut d2d.utf16_scratch,
@@ -339,7 +335,6 @@ pub fn paint_frame(d2d: &mut D2dContext, model: &IslandModel) -> Result<()> {
 #[allow(clippy::too_many_arguments)]
 fn paint_expanded(
     dc: &ID2D1DeviceContext,
-    factory: &windows::Win32::Graphics::Direct2D::ID2D1Factory1,
     dwrite: &windows::Win32::Graphics::DirectWrite::IDWriteFactory,
     brush: &ID2D1SolidColorBrush,
     brushes: &mut BrushCache,
@@ -457,7 +452,6 @@ fn paint_expanded(
         ),
         HubTab::Timer => timer_tab::paint_tab_timer_boxless(
             dc,
-            factory,
             brush,
             scratch,
             formats,

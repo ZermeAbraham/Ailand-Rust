@@ -65,6 +65,18 @@ impl AppState {
         }
     }
 
+    pub(super) fn open_quick_ask_and_submit(&mut self, query: &str) {
+        self.open_quick_ask(query);
+        if self
+            .quick_ask_api_key
+            .as_ref()
+            .is_some_and(|k| !k.trim().is_empty())
+            && self.model.quick_ask.calc.is_none()
+        {
+            self.start_quick_ask_gemini();
+        }
+    }
+
     pub(super) fn open_quick_ask(&mut self, initial_query: &str) {
         if self.model.in_game_hidden {
             self.model.in_game_hidden = false;

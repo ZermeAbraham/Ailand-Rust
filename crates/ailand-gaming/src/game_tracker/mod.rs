@@ -5,7 +5,7 @@ mod classify;
 use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
 use std::sync::Mutex;
 
-use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
@@ -14,16 +14,17 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
     TH32CS_SNAPMODULE32,
 };
 use windows::Win32::System::Threading::{
-    GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+    GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, SetEvent, PROCESS_NAME_WIN32,
     PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Shell::{SHQueryUserNotificationState, QUNS_RUNNING_D3D_FULL_SCREEN};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetClassNameW, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect,
-    GetWindowThreadProcessId, IsWindowVisible, IsZoomed, PostMessageW, EVENT_SYSTEM_FOREGROUND,
-    EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND, GWL_EXSTYLE,
-    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WS_EX_TOOLWINDOW,
+    GetWindowThreadProcessId, IsWindowVisible, IsZoomed, PostMessageW, EVENT_OBJECT_NAMECHANGE,
+    EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART,
+    EVENT_SYSTEM_MOVESIZEEND, GWL_EXSTYLE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
+    WS_EX_TOOLWINDOW,
 };
 
 use classify::{classify_window_meta, DESKTOP_CLASSES};
@@ -37,7 +38,24 @@ pub enum ForegroundKind {
 
 static TARGET_HWND: AtomicIsize = AtomicIsize::new(0);
 static NOTIFY_MSG: AtomicU32 = AtomicU32::new(0);
+static FG_WAKE_EVENT: AtomicIsize = AtomicIsize::new(0);
 static CURRENT_KIND: Mutex<ForegroundKind> = Mutex::new(ForegroundKind::Normal);
+
+/// Registers an optional kernel event handle to signal on every foreground window switch
+/// or foreground window title change (e.g. browser tab switch to a 2FA/login page).
+/// Pass `0` BEFORE closing/dropping the event handle.
+pub fn set_foreground_wake_event(event_raw: isize) {
+    FG_WAKE_EVENT.store(event_raw, Ordering::Release);
+}
+
+fn signal_fg_wake_event() {
+    let raw = FG_WAKE_EVENT.load(Ordering::Acquire);
+    if raw != 0 {
+        unsafe {
+            let _ = SetEvent(HANDLE(raw as *mut _));
+        }
+    }
+}
 
 fn query_exe_path(hwnd: HWND) -> Option<String> {
     let mut pid = 0u32;
@@ -198,10 +216,20 @@ unsafe extern "system" fn win_event_proc(
         return;
     }
     if hwnd.0.is_null() { return; }
+    if event == EVENT_OBJECT_NAMECHANGE {
+        let fg = unsafe { GetForegroundWindow() };
+        if !fg.0.is_null() && hwnd == fg {
+            signal_fg_wake_event();
+        }
+        return;
+    }
     if matches!(event, EVENT_SYSTEM_FOREGROUND | EVENT_SYSTEM_MOVESIZEEND | EVENT_SYSTEM_MINIMIZEEND) {
         let fg = unsafe { GetForegroundWindow() };
         if fg.0.is_null() || hwnd != fg {
             return;
+        }
+        if event == EVENT_SYSTEM_FOREGROUND {
+            signal_fg_wake_event();
         }
         evaluate_and_notify(hwnd);
     }
@@ -219,13 +247,14 @@ impl GameTracker {
         TARGET_HWND.store(hwnd_raw, Ordering::Relaxed);
         NOTIFY_MSG.store(notify_msg, Ordering::Relaxed);
         let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
-        let mut hooks = Vec::with_capacity(4);
+        let mut hooks = Vec::with_capacity(5);
         unsafe {
             for (lo, hi) in [
                 (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
                 (EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZEEND),
                 (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZESTART),
                 (EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZEEND),
+                (EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_NAMECHANGE),
             ] {
                 let h = SetWinEventHook(lo, hi, None, Some(win_event_proc), 0, 0, flags);
                 if !h.0.is_null() { hooks.push(h); }

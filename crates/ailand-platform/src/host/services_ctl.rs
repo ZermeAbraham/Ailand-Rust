@@ -54,6 +54,7 @@ impl AppState {
         self.download_monitor = None;
         self.steam_dl_monitor = None;
         self.notif_service = None;
+        ailand_gaming::set_foreground_wake_event(0);
         self.imap_watcher = None;
         self.active_otp = None;
     }
@@ -88,8 +89,10 @@ impl AppState {
         let want = s.mod_otp && s.imap_enabled && !self.demo_mode && !s.imap_email.trim().is_empty();
         if !want {
             if self.imap_watcher.is_some() {
+                ailand_gaming::set_foreground_wake_event(0);
                 self.imap_watcher = None;
                 self.otp_diag.imap_status = "Desactivado".into();
+                self.sync_foreground_tracker();
             }
             return;
         }
@@ -110,10 +113,13 @@ impl AppState {
             None => (String::new(), None, None),
         };
         if host.is_empty() || password.is_empty() {
+            ailand_gaming::set_foreground_wake_event(0);
             self.imap_watcher = None;
             self.otp_diag.imap_status = "Falta contraseña de app".into();
+            self.sync_foreground_tracker();
             return;
         }
+        ailand_gaming::set_foreground_wake_event(0);
         self.imap_watcher = None;
         let cfg = ImapConfig {
             provider,
@@ -125,7 +131,10 @@ impl AppState {
             initial_last_uid,
         };
         self.otp_diag.imap_status = "Conectando…".into();
-        self.imap_watcher = Some(ImapOtpWatcher::start(cfg, self.hwnd.0 as isize, WM_APP_IMAP));
+        let watcher = ImapOtpWatcher::start(cfg, self.hwnd.0 as isize, WM_APP_IMAP);
+        ailand_gaming::set_foreground_wake_event(watcher.wake_event_raw());
+        self.imap_watcher = Some(watcher);
+        self.sync_foreground_tracker();
     }
 
     pub(super) fn suspend_otp_services(&self, suspended: bool) {
@@ -174,6 +183,7 @@ impl AppState {
         self.model.transition_to(IslandState::Toast);
         self.render_now(true);
         self.sync_anim_timer();
+        self.refresh_click_through_at_cursor();
     }
 
     pub(super) fn trigger_demo_otp_banner(&mut self) {

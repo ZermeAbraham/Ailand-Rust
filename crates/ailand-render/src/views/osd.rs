@@ -1,18 +1,16 @@
-//! Liquid volume/brightness OSD and Quick Audio Switcher renderer.
-//! Zero `dc.PushLayer` calls.
+//! Sleek glowing Volume/Brightness OSD (with mute tremor) and Quick Audio Switcher renderer.
+//! Strictly ZERO `dc.PushLayer` calls.
 
 use ailand_core::{AudioDeviceIcon, ColorRgba, OsdKind, OsdState, RectF, ThemeSpec};
 use windows::core::Result;
-use windows::Win32::Graphics::Direct2D::{
-    ID2D1DeviceContext, ID2D1Factory1, ID2D1SolidColorBrush, D2D1_ELLIPSE,
-};
+use windows::Win32::Graphics::Direct2D::{ID2D1DeviceContext, ID2D1SolidColorBrush, D2D1_ELLIPSE};
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
 };
 use windows_numerics::Vector2;
 
 use crate::d2d::BrushCache;
-use super::liquid::paint_pill_liquid_fill;
+use super::glow_bar::paint_glow_track_bar;
 use super::{draw_text, rounded_rect, set_color};
 
 fn draw_speaker_glyph(
@@ -26,7 +24,6 @@ fn draw_speaker_glyph(
 ) {
     let b = set_color(brush, col);
     unsafe {
-        // Minimal speaker cone silhouette
         dc.FillRoundedRectangle(
             &rounded_rect(RectF::new(cx - 6.0, cy - 2.6, 3.8, 5.2), 1.0),
             b,
@@ -35,16 +32,16 @@ fn draw_speaker_glyph(
         dc.DrawLine(Vector2 { X: cx - 2.6, Y: cy + 2.4 }, Vector2 { X: cx + 1.2, Y: cy + 5.2 }, b, 1.5, None);
         dc.DrawLine(Vector2 { X: cx + 1.2, Y: cy - 5.2 }, Vector2 { X: cx + 1.2, Y: cy + 5.2 }, b, 1.5, None);
         if muted {
-            dc.DrawLine(Vector2 { X: cx + 3.2, Y: cy - 2.8 }, Vector2 { X: cx + 7.4, Y: cy + 2.8 }, b, 1.5, None);
-            dc.DrawLine(Vector2 { X: cx + 7.4, Y: cy - 2.8 }, Vector2 { X: cx + 3.2, Y: cy + 2.8 }, b, 1.5, None);
+            dc.DrawLine(Vector2 { X: cx + 3.2, Y: cy - 2.8 }, Vector2 { X: cx + 7.4, Y: cy + 2.8 }, b, 1.55, None);
+            dc.DrawLine(Vector2 { X: cx + 7.4, Y: cy - 2.8 }, Vector2 { X: cx + 3.2, Y: cy + 2.8 }, b, 1.55, None);
         } else {
             if level > 0.04 {
-                dc.DrawLine(Vector2 { X: cx + 3.8, Y: cy - 2.4 }, Vector2 { X: cx + 4.8, Y: cy }, b, 1.3, None);
-                dc.DrawLine(Vector2 { X: cx + 4.8, Y: cy }, Vector2 { X: cx + 3.8, Y: cy + 2.4 }, b, 1.3, None);
+                dc.DrawLine(Vector2 { X: cx + 3.8, Y: cy - 2.4 }, Vector2 { X: cx + 4.9, Y: cy }, b, 1.35, None);
+                dc.DrawLine(Vector2 { X: cx + 4.9, Y: cy }, Vector2 { X: cx + 3.8, Y: cy + 2.4 }, b, 1.35, None);
             }
             if level > 0.50 {
-                dc.DrawLine(Vector2 { X: cx + 6.0, Y: cy - 4.4 }, Vector2 { X: cx + 7.5, Y: cy }, b, 1.3, None);
-                dc.DrawLine(Vector2 { X: cx + 7.5, Y: cy }, Vector2 { X: cx + 6.0, Y: cy + 4.4 }, b, 1.3, None);
+                dc.DrawLine(Vector2 { X: cx + 6.2, Y: cy - 4.5 }, Vector2 { X: cx + 7.7, Y: cy }, b, 1.35, None);
+                dc.DrawLine(Vector2 { X: cx + 7.7, Y: cy }, Vector2 { X: cx + 6.2, Y: cy + 4.5 }, b, 1.35, None);
             }
         }
     }
@@ -59,17 +56,19 @@ fn draw_brightness_glyph(
 ) {
     let b = set_color(brush, col);
     unsafe {
-        dc.FillEllipse(
-            &D2D1_ELLIPSE { point: Vector2 { X: cx, Y: cy }, radiusX: 3.1, radiusY: 3.1 },
+        dc.DrawEllipse(
+            &D2D1_ELLIPSE { point: Vector2 { X: cx, Y: cy }, radiusX: 3.6, radiusY: 3.6 },
             b,
+            1.45,
+            None,
         );
         for i in 0..8 {
             let a = (i as f32) * std::f32::consts::FRAC_PI_4;
             dc.DrawLine(
-                Vector2 { X: cx + a.cos() * 4.8, Y: cy + a.sin() * 4.8 },
-                Vector2 { X: cx + a.cos() * 6.8, Y: cy + a.sin() * 6.8 },
+                Vector2 { X: cx + a.cos() * 5.2, Y: cy + a.sin() * 5.2 },
+                Vector2 { X: cx + a.cos() * 7.2, Y: cy + a.sin() * 7.2 },
                 b,
-                1.35,
+                1.4,
                 None,
             );
         }
@@ -122,7 +121,6 @@ fn draw_audio_device_glyph(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn paint_osd(
     dc: &ID2D1DeviceContext,
-    factory: &ID2D1Factory1,
     brush: &ID2D1SolidColorBrush,
     brushes: &mut BrushCache,
     scratch: &mut Vec<u16>,
@@ -130,98 +128,92 @@ pub(super) fn paint_osd(
     pill: RectF,
     pill_radius: f32,
     osd: &OsdState,
-    liquid_phase: f32,
-    liquid_energy: f32,
     theme: ThemeSpec,
     accent_col: ColorRgba,
     translucent: bool,
     alpha: f32,
 ) -> Result<()> {
-    let cat_col = match osd.kind {
+    let icon_col = match osd.kind {
         OsdKind::Volume if osd.muted => ColorRgba::from_hex(0xEF4444, 1.0),
-        OsdKind::Volume => accent_col,
-        OsdKind::Brightness => ColorRgba::from_hex(0xFBBF24, 1.0),
+        OsdKind::Volume => ColorRgba::from_hex(0xF8FAFC, 1.0),
+        OsdKind::Brightness => ColorRgba::from_hex(0xFACC15, 1.0),
         OsdKind::AudioDevice => ColorRgba::from_hex(0x38BDF8, 1.0),
     };
-    if matches!(osd.kind, OsdKind::Volume | OsdKind::Brightness) {
-        let lvl = if osd.muted { 0.0 } else { osd.display_level };
-        paint_pill_liquid_fill(
-            dc,
-            factory,
-            brush,
-            pill,
-            pill_radius,
-            lvl,
-            liquid_phase,
-            liquid_energy,
-            cat_col,
-            alpha,
-        );
-    } else {
-        let _ = brushes.fill_soft_spot(
-            dc,
-            pill,
-            pill_radius,
-            pill.x + 28.0,
-            pill.center_y(),
-            72.0,
-            42.0,
-            cat_col,
-            0.22 * alpha,
-        );
-    }
+    let bar_col = match osd.kind {
+        OsdKind::Volume if osd.muted => ColorRgba::from_hex(0xEF4444, 1.0),
+        OsdKind::Volume => accent_col,
+        OsdKind::Brightness => ColorRgba::from_hex(0xFB4B7A, 1.0),
+        OsdKind::AudioDevice => ColorRgba::from_hex(0x38BDF8, 1.0),
+    };
 
-    let cx = pill.x + 26.0;
     let cy = pill.center_y();
-    unsafe {
-        dc.FillEllipse(
-            &D2D1_ELLIPSE { point: Vector2 { X: cx, Y: cy }, radiusX: 13.0, radiusY: 13.0 },
-            set_color(brush, cat_col.with_alpha(0.20 * alpha)),
-        );
-        dc.DrawEllipse(
-            &D2D1_ELLIPSE { point: Vector2 { X: cx, Y: cy }, radiusX: 13.0, radiusY: 13.0 },
-            set_color(brush, cat_col.with_alpha(0.42 * alpha)),
-            0.9,
-            None,
-        );
-    }
+    let base_cx = pill.x + 28.0;
+    let shake_x = osd.shake_offset_dip();
+    let cx = base_cx + shake_x;
 
-    match osd.kind {
-        OsdKind::Volume => draw_speaker_glyph(dc, brush, cx, cy, osd.display_level, osd.muted, cat_col.with_alpha(alpha)),
-        OsdKind::Brightness => draw_brightness_glyph(dc, brush, cx, cy, cat_col.with_alpha(alpha)),
-        OsdKind::AudioDevice => draw_audio_device_glyph(dc, brush, cx, cy, osd.device_icon, cat_col.with_alpha(alpha)),
-    }
-
-    let left_x = pill.x + 48.0;
-    let content_w = (pill.w - 68.0).max(80.0);
+    // Subtle ambient colored wash behind the pill matching the active slider glow
+    let _ = brushes.fill_soft_spot(
+        dc,
+        pill,
+        pill_radius,
+        if matches!(osd.kind, OsdKind::Volume | OsdKind::Brightness) {
+            pill.x + 54.0 + (pill.w - 118.0) * osd.display_level.clamp(0.0, 1.0)
+        } else {
+            base_cx
+        },
+        cy,
+        82.0,
+        42.0,
+        bar_col,
+        (0.20 + osd.icon_pulse * 0.08) * alpha,
+    );
 
     match osd.kind {
         OsdKind::Volume | OsdKind::Brightness => {
+            if osd.kind == OsdKind::Volume {
+                draw_speaker_glyph(dc, brush, cx, cy, osd.display_level, osd.muted, icon_col.with_alpha(alpha));
+            } else {
+                draw_brightness_glyph(dc, brush, cx, cy, icon_col.with_alpha(alpha));
+            }
+
+            let track = RectF::new(pill.x + 54.0, cy - 3.0, (pill.w - 116.0).max(80.0), 6.0);
+            let lvl = if osd.muted { 0.0 } else { osd.display_level };
+            paint_glow_track_bar(dc, brush, track, lvl, bar_col, osd.icon_pulse, alpha, true);
+
             let pct = if osd.muted { 0 } else { (osd.display_level * 100.0).round() as i32 };
             let pct_label = if osd.muted { String::from("OFF") } else { format!("{pct}%") };
             draw_text(
-                dc, scratch, brush,
-                theme.text_primary.with_alpha(theme.text_primary.a * alpha),
-                translucent, &osd.title, &formats.toast_title,
-                RectF::new(left_x, pill.y + 8.0, content_w - 58.0, 20.0),
-                DWRITE_TEXT_ALIGNMENT_LEADING,
-            )?;
-            draw_text(
-                dc, scratch, brush,
-                theme.text_secondary.with_alpha(0.78 * alpha),
-                translucent, &osd.subtitle, &formats.tiny,
-                RectF::new(left_x, pill.y + 26.0, content_w - 58.0, 16.0),
-                DWRITE_TEXT_ALIGNMENT_LEADING,
-            )?;
-            draw_text(
-                dc, scratch, brush,
-                theme.text_primary.with_alpha(0.96 * alpha),
-                translucent, &pct_label, &formats.title,
-                RectF::new(left_x + content_w - 60.0, pill.y, 60.0, pill.h),
+                dc,
+                scratch,
+                brush,
+                if osd.muted {
+                    ColorRgba::from_hex(0xFCA5A5, alpha)
+                } else {
+                    theme.text_primary.with_alpha(0.96 * alpha)
+                },
+                translucent,
+                &pct_label,
+                &formats.toast_title,
+                RectF::new(pill.right() - 56.0, pill.y, 42.0, pill.h),
                 DWRITE_TEXT_ALIGNMENT_TRAILING,
             )?;
         }
         OsdKind::AudioDevice => {
+            unsafe {
+                dc.FillEllipse(
+                    &D2D1_ELLIPSE { point: Vector2 { X: base_cx, Y: cy }, radiusX: 13.0, radiusY: 13.0 },
+                    set_color(brush, bar_col.with_alpha(0.20 * alpha)),
+                );
+                dc.DrawEllipse(
+                    &D2D1_ELLIPSE { point: Vector2 { X: base_cx, Y: cy }, radiusX: 13.0, radiusY: 13.0 },
+                    set_color(brush, bar_col.with_alpha(0.42 * alpha)),
+                    0.9,
+                    None,
+                );
+            }
+            draw_audio_device_glyph(dc, brush, base_cx, cy, osd.device_icon, bar_col.with_alpha(alpha));
+            let left_x = pill.x + 50.0;
+            let content_w = (pill.w - 70.0).max(80.0);
             draw_text(
                 dc, scratch, brush,
                 theme.text_primary.with_alpha(theme.text_primary.a * alpha),
@@ -235,7 +227,7 @@ pub(super) fn paint_osd(
             let sx = left_x + content_w - total_w;
             for i in 0..count {
                 let is_on = i == active;
-                let dc_col = if is_on { cat_col.with_alpha(alpha) } else { ColorRgba::new(1.0, 1.0, 1.0, 0.24 * alpha) };
+                let dc_col = if is_on { bar_col.with_alpha(alpha) } else { ColorRgba::new(1.0, 1.0, 1.0, 0.24 * alpha) };
                 unsafe {
                     dc.FillEllipse(
                         &D2D1_ELLIPSE {

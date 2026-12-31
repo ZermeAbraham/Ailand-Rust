@@ -109,6 +109,7 @@ impl AppState {
         self.model.transition_to(IslandState::Toast);
         self.render_now(true);
         self.sync_anim_timer();
+        self.refresh_click_through_at_cursor();
     }
 
     fn update_sys_audio(&mut self, level: f32, muted: bool, device_name: &str) {
@@ -134,7 +135,6 @@ impl AppState {
                 }
                 OsdEvent::Volume { level, muted, device_name } => {
                     self.update_sys_audio(level, muted, &device_name);
-                    self.model.liquid_energy = 1.0;
                     if self.model.state == IslandState::Expanded {
                         dirty_home = true;
                     } else {
@@ -171,7 +171,6 @@ impl AppState {
             self.brightness_initialized = true;
             return;
         }
-        self.model.liquid_energy = 1.0;
         if self.model.state == IslandState::Expanded {
             self.render_now(false);
         } else {
@@ -184,7 +183,6 @@ impl AppState {
         let delta = if step_up { 0.04 } else { -0.04 };
         if let Some((level, muted, name)) = crate::services::adjust_system_render_volume(delta) {
             self.update_sys_audio(level, muted, &name);
-            self.model.liquid_energy = 1.0;
             if self.model.state == IslandState::Expanded {
                 self.render_now(false);
             } else {
@@ -197,7 +195,6 @@ impl AppState {
         if let Some((level, muted)) = toggle_system_render_mute() {
             self.model.sys_audio.volume = level;
             self.model.sys_audio.muted = muted;
-            self.model.liquid_energy = 1.0;
         }
     }
 

@@ -8,7 +8,7 @@ use ailand_core::{
 };
 use windows::core::Result;
 use windows::Win32::Graphics::Direct2D::{
-    ID2D1DeviceContext, ID2D1Factory1, ID2D1PathGeometry, ID2D1SolidColorBrush, D2D1_ELLIPSE,
+    ID2D1DeviceContext, ID2D1PathGeometry, ID2D1SolidColorBrush, D2D1_ELLIPSE,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -25,14 +25,12 @@ use super::{draw_text, rounded_rect, set_color};
 #[allow(clippy::too_many_arguments)]
 pub(super) fn paint_compact_idle(
     dc: &ID2D1DeviceContext,
-    factory: &ID2D1Factory1,
     brush: &ID2D1SolidColorBrush,
     moon_geom: &ID2D1PathGeometry,
     scratch: &mut Vec<u16>,
     text_buf: &mut String,
     formats: &crate::d2d::TextFormats,
     pill: RectF,
-    pill_radius: f32,
     model: &IslandModel,
     theme: ThemeSpec,
     accent_col: ColorRgba,
@@ -47,12 +45,10 @@ pub(super) fn paint_compact_idle(
         let right_reserve = if priv_dot.is_some() { 26.0 } else { 0.0 };
         let _ = super::live_badge::paint_compact_full_live(
             dc,
-            factory,
             brush,
             scratch,
             formats,
             pill,
-            pill_radius,
             right_reserve,
             model,
             translucent,

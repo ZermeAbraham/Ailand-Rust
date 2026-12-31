@@ -33,7 +33,7 @@ pub use game_library::{
     decode_game_cover_wic, find_playnite_exe, launch_game, launch_or_focus_playnite,
     scan_installed_games, scan_installed_games_cached,
 };
-pub use game_tracker::{ForegroundKind, GameTracker};
+pub use game_tracker::{set_foreground_wake_event, ForegroundKind, GameTracker};
 pub use gamepad::{
     is_raw_consumer_home_report, ControllerEvent, ControllerSnapshot, GamepadAction, GamepadInput,
     HapticPattern,

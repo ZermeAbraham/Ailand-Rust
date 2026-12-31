@@ -28,6 +28,17 @@ fn sanitize_filename_token(raw: &str, fallback: &str) -> String {
     }
 }
 
+fn is_safe_open_url(url: &str) -> bool {
+    let t = url.trim();
+    if t.is_empty() || t.bytes().any(|b| b < 0x20 || b == 0x7F || b.is_ascii_whitespace()) {
+        return false;
+    }
+    let low = t.to_ascii_lowercase();
+    (low.starts_with("http://") || low.starts_with("https://"))
+        && t.len() > 10
+        || (low.starts_with("mailto:") && t.contains('@'))
+}
+
 fn is_executable_or_script(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
@@ -280,6 +291,27 @@ impl ShelfService {
         }
     }
 
+    /// Opens a validated `http://`, `https://`, or `mailto:` URL in the default browser/client
+    /// without requiring `Path::exists()`.
+    pub fn open_url(url: &str) -> bool {
+        let trimmed = url.trim();
+        if !is_safe_open_url(trimmed) {
+            return false;
+        }
+        let url_w = HSTRING::from(trimmed);
+        let res = unsafe {
+            ShellExecuteW(
+                None,
+                w!("open"),
+                PCWSTR(url_w.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        (res.0 as isize) > 32
+    }
+
     pub fn open_item(path: &str) {
         let target = Path::new(path);
         if path.is_empty() || !target.exists() {
@@ -379,5 +411,11 @@ mod tests {
         assert!(is_executable_or_script(Path::new("tool.exe")));
         assert!(is_executable_or_script(Path::new("run.PS1")));
         assert!(!is_executable_or_script(Path::new("photo.png")));
+        assert!(is_safe_open_url("https://campus.uveg.edu.mx/auth"));
+        assert!(is_safe_open_url("http://example.com"));
+        assert!(is_safe_open_url("mailto:user@example.com"));
+        assert!(!is_safe_open_url("file:///C:/Windows/cmd.exe"));
+        assert!(!is_safe_open_url("https://bad.com/\r\nfoo"));
+        assert!(!is_safe_open_url("javascript:alert(1)"));
     }
 }

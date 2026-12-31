@@ -157,6 +157,12 @@ impl ImapOtpWatcher {
         }
     }
 
+    /// Raw Win32 event handle signaled to wake IDLE immediately (e.g. on foreground/tab change).
+    /// Callers MUST unregister this handle before dropping `ImapOtpWatcher`.
+    pub fn wake_event_raw(&self) -> isize {
+        self.wake_event.0 as isize
+    }
+
     pub fn is_connected(&self) -> bool { self.connected.load(Ordering::Relaxed) }
 }
 

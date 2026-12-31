@@ -141,10 +141,10 @@ fn run_privacy_loop(
         let _ = w.rearm();
     }
 
-    let (mut has_mic_device, mut mic_muted) = audio_watcher
+    let (mut has_mic_device, mut mic_muted, _) = audio_watcher
         .as_mut()
         .map(CaptureAudioWatcher::sync)
-        .unwrap_or((false, false));
+        .unwrap_or((false, false, false));
     let mut session_mic_apps = match (session_watcher.as_mut(), session_enum.as_ref()) {
         (Some(sw), Some(en)) => sw.sync(false, en),
         _ => Vec::new(),
@@ -185,8 +185,8 @@ fn run_privacy_loop(
             }
             let mut rebound = false;
             if let Some(ref mut aw) = audio_watcher {
-                let (h, m) = aw.sync();
-                if h != has_mic_device {
+                let (h, m, dev_changed) = aw.sync();
+                if dev_changed || h != has_mic_device {
                     rebound = true;
                 }
                 has_mic_device = h;

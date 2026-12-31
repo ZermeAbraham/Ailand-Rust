@@ -132,8 +132,8 @@ impl AppState {
                 }
             }
             IslandState::Compact => {
-                let has_media_layout = self.model.media.has_media && pill.rect.w >= 180.0;
                 let has_live = self.model.express_timer.is_some() || self.model.live_activity.is_some();
+                let has_media_layout = !has_live && self.model.media.has_media && pill.rect.w >= 180.0;
                 if let Some(pr) = ailand_core::compact_privacy_hit_rect(
                     pill.rect,
                     has_media_layout || has_live,
@@ -146,7 +146,7 @@ impl AppState {
                         return;
                     }
                 }
-                if !has_media_layout && self.model.express_timer.is_some() {
+                if self.model.express_timer.is_some() {
                     self.model.active_tab = HubTab::Timer;
                     self.transition_to(IslandState::Expanded);
                     return;

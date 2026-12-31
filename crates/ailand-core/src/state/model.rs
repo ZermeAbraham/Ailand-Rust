@@ -88,8 +88,8 @@ pub struct IslandModel {
     pub privacy: crate::privacy::PrivacyState,
     pub osd: Option<crate::osd::OsdState>,
     pub sys_audio: crate::osd::SystemAudioSnapshot,
-    pub liquid_phase: f32,
-    pub liquid_energy: f32,
+    pub live_display_level: f32,
+    pub live_pulse: f32,
     pub live_activity: Option<crate::live_activity::LiveActivity>,
     pub express_timer: Option<crate::live_activity::ExpressTimer>,
     pub(super) active_spring: SpringParams,
@@ -177,8 +177,8 @@ impl IslandModel {
             privacy: crate::privacy::PrivacyState::default(),
             osd: None,
             sys_audio: crate::osd::SystemAudioSnapshot::default(),
-            liquid_phase: 0.0,
-            liquid_energy: 0.0,
+            live_display_level: 0.0,
+            live_pulse: 0.0,
             live_activity: None,
             express_timer: None,
             active_spring: SPRING_COLLAPSE,
@@ -374,22 +374,23 @@ impl IslandModel {
     /// Computes the resting pill geometry for `state`, widening idle Compact when privacy,
     /// a Live Activity, or an Express Timer is active.
     pub fn target_pill_for(&self, state: IslandState) -> PillGeometry {
-        if state == IslandState::Compact && !self.media.has_media {
-            let custom_w = if self.live_activity.is_some() || self.express_timer.is_some() {
-                Some(crate::live_activity::COMPACT_ACTIVITY_W)
-            } else if self.privacy.is_any_active() {
-                Some(crate::privacy::COMPACT_PRIVACY_W)
-            } else {
-                None
+        if state == IslandState::Compact && (self.live_activity.is_some() || self.express_timer.is_some()) {
+            let pw = crate::live_activity::COMPACT_ACTIVITY_W;
+            let ph = COMPACT_H;
+            let x = ((self.stage_w_dip - pw) * 0.5).max(0.0);
+            return PillGeometry {
+                rect: RectF::new(x, TOP_PAD_NORMAL, pw, ph),
+                radius: COMPACT_RADIUS,
             };
-            if let Some(pw) = custom_w {
-                let ph = COMPACT_H;
-                let x = ((self.stage_w_dip - pw) * 0.5).max(0.0);
-                return PillGeometry {
-                    rect: RectF::new(x, TOP_PAD_NORMAL, pw, ph),
-                    radius: COMPACT_RADIUS,
-                };
-            }
+        }
+        if state == IslandState::Compact && !self.media.has_media && self.privacy.is_any_active() {
+            let pw = crate::privacy::COMPACT_PRIVACY_W;
+            let ph = COMPACT_H;
+            let x = ((self.stage_w_dip - pw) * 0.5).max(0.0);
+            return PillGeometry {
+                rect: RectF::new(x, TOP_PAD_NORMAL, pw, ph),
+                radius: COMPACT_RADIUS,
+            };
         }
         compute_target_pill_with_compact_w(
             state,
@@ -401,9 +402,9 @@ impl IslandModel {
         )
     }
 
-    /// Smoothly updates compact idle pill width when Live Activity / Timer state flips.
+    /// Smoothly updates compact pill width when Live Activity / Timer state flips.
     pub fn sync_compact_idle_width(&mut self) {
-        if self.state == IslandState::Compact && !self.media.has_media {
+        if self.state == IslandState::Compact {
             self.active_spring = SPRING_LYRIC_GLIDE;
             let target = self.target_pill_for(IslandState::Compact);
             self.pill_spring.set_target(target);

@@ -3,9 +3,7 @@
 
 use ailand_core::{ColorRgba, IslandModel, RectF, ThemeSpec, ToastKind};
 use windows::core::Result;
-use windows::Win32::Graphics::Direct2D::{
-    ID2D1DeviceContext, ID2D1Factory1, ID2D1SolidColorBrush, D2D1_ELLIPSE,
-};
+use windows::Win32::Graphics::Direct2D::{ID2D1DeviceContext, ID2D1SolidColorBrush, D2D1_ELLIPSE};
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
 };
@@ -194,7 +192,6 @@ fn draw_kind_glyph(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn paint_toast(
     dc: &ID2D1DeviceContext,
-    factory: &ID2D1Factory1,
     brush: &ID2D1SolidColorBrush,
     brushes: &mut BrushCache,
     scratch: &mut Vec<u16>,
@@ -213,8 +210,8 @@ pub(super) fn paint_toast(
     if toast.kind == ToastKind::Osd {
         if let Some(ref osd) = model.osd {
             return super::osd::paint_osd(
-                dc, factory, brush, brushes, scratch, formats, pill, pill_radius, osd,
-                model.liquid_phase, model.liquid_energy, theme, accent_col, translucent, alpha,
+                dc, brush, brushes, scratch, formats, pill, pill_radius, osd,
+                theme, accent_col, translucent, alpha,
             );
         }
     }

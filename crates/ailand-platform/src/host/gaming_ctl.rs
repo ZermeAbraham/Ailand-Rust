@@ -21,9 +21,11 @@ use crate::services::{
 use super::{AppState, AsyncToast, WM_APP_ASYNC_TOAST, WM_APP_GAME_STATE};
 
 impl AppState {
-    /// Keeps `GameTracker` alive whenever gaming OR smart browser peek requires foreground tracking.
+    /// Keeps `GameTracker` alive whenever gaming, smart browser peek, or IMAP OTP needs foreground tracking.
     pub(super) fn sync_foreground_tracker(&mut self) {
-        let want = self.model.settings.mod_gaming || self.model.settings.smart_browser_peek;
+        let want = self.model.settings.mod_gaming
+            || self.model.settings.smart_browser_peek
+            || (self.model.settings.mod_otp && self.model.settings.imap_enabled);
         if want && self.game_tracker.is_none() {
             self.game_tracker = GameTracker::start(self.hwnd.0 as isize, WM_APP_GAME_STATE);
         } else if !want && self.game_tracker.is_some() {

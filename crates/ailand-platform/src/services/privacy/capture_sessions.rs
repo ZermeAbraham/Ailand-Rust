@@ -10,11 +10,11 @@ use ailand_core::parse_consent_subkey_app_name;
 use windows::core::{implement, Interface, Result, GUID, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Media::Audio::{
-    eCapture, eCommunications, eConsole, AudioSessionDisconnectReason, AudioSessionState,
+    eCapture, AudioSessionDisconnectReason, AudioSessionState,
     AudioSessionStateActive, IAudioSessionControl, IAudioSessionControl2, IAudioSessionEnumerator,
     IAudioSessionEvents, IAudioSessionEvents_Impl, IAudioSessionManager2,
     IAudioSessionNotification, IAudioSessionNotification_Impl, IMMDeviceEnumerator,
-    AUDIO_VOLUME_NOTIFICATION_DATA,
+    AUDIO_VOLUME_NOTIFICATION_DATA, DEVICE_STATE_ACTIVE,
 };
 use windows::Win32::System::Com::CLSCTX_ALL;
 use windows::Win32::System::Threading::{
@@ -227,8 +227,12 @@ impl CaptureSessionWatcher {
     pub(super) fn rebind(&mut self, enumerator: &IMMDeviceEnumerator) {
         self.bindings.clear();
         let mut seen_ids = HashSet::new();
-        for role in [eCommunications, eConsole] {
-            let Ok(dev) = (unsafe { enumerator.GetDefaultAudioEndpoint(eCapture, role) }) else {
+        let Ok(col) = (unsafe { enumerator.EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE) }) else {
+            return;
+        };
+        let count = unsafe { col.GetCount() }.unwrap_or(0);
+        for i in 0..count {
+            let Ok(dev) = (unsafe { col.Item(i) }) else {
                 continue;
             };
             let id = unsafe {
@@ -303,8 +307,12 @@ pub fn scan_active_capture_session_apps() -> Vec<String> {
     let dummy_dirty = Arc::new(AtomicBool::new(false));
     let mut apps = Vec::new();
     let mut seen_ids = HashSet::new();
-    for role in [eCommunications, eConsole] {
-        let Ok(dev) = (unsafe { enumerator.GetDefaultAudioEndpoint(eCapture, role) }) else {
+    let Ok(col) = (unsafe { enumerator.EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE) }) else {
+        return Vec::new();
+    };
+    let count = unsafe { col.GetCount() }.unwrap_or(0);
+    for i in 0..count {
+        let Ok(dev) = (unsafe { col.Item(i) }) else {
             continue;
         };
         let id = unsafe {

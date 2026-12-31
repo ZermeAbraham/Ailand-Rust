@@ -8,6 +8,8 @@ use crate::theme::ColorRgba;
 
 #[path = "smart_clip_fmt.rs"]
 mod fmt;
+#[path = "smart_clip_lang.rs"]
+mod lang;
 
 pub use fmt::format_unix_iso;
 use fmt::{decode_b64url, pretty_print_json, rgb_to_hsl};
@@ -21,6 +23,7 @@ pub enum SmartClipAction {
     OpenPath(String),
     OpenUrl(String),
     SendToQuickAsk(String),
+    TranslateToSpanish(String),
 }
 
 /// Ready-to-display Smart Pill suggestion returned in ~0 ms.
@@ -77,7 +80,10 @@ where
     if let Some(s) = detect_local_path(trimmed, &path_probe) {
         return Some(s);
     }
-    detect_quick_calc_or_question(trimmed)
+    if let Some(s) = detect_quick_calc_or_question(trimmed) {
+        return Some(s);
+    }
+    lang::detect_non_spanish_text(trimmed)
 }
 
 fn detect_hex_color(s: &str) -> Option<SmartClipSuggestion> {
@@ -208,10 +214,14 @@ fn detect_url(s: &str) -> Option<SmartClipSuggestion> {
         return None;
     }
     let low = s.to_ascii_lowercase();
-    let after_scheme = if low.starts_with("https://") {
-        &s[8..]
+    let normalized_storage;
+    let (target_url, after_scheme) = if low.starts_with("https://") {
+        (s, &s[8..])
     } else if low.starts_with("http://") {
-        &s[7..]
+        (s, &s[7..])
+    } else if low.starts_with("www.") && s.len() > 7 {
+        normalized_storage = format!("https://{s}");
+        (normalized_storage.as_str(), s)
     } else {
         return None;
     };
@@ -221,10 +231,10 @@ fn detect_url(s: &str) -> Option<SmartClipSuggestion> {
         return None;
     }
 
-    if let Some(q_pos) = s.find('?') {
-        let (before_hash, hash) = match s.find('#') {
-            Some(h) if h > q_pos => (&s[..h], &s[h..]),
-            _ => (s, ""),
+    if let Some(q_pos) = target_url.find('?') {
+        let (before_hash, hash) = match target_url.find('#') {
+            Some(h) if h > q_pos => (&target_url[..h], &target_url[h..]),
+            _ => (target_url, ""),
         };
         let base = &before_hash[..q_pos];
         let query = &before_hash[q_pos + 1..];
@@ -269,7 +279,7 @@ fn detect_url(s: &str) -> Option<SmartClipSuggestion> {
         title: String::from("Enlace detectado"),
         subtitle: host_low,
         action_label: String::from("Abrir"),
-        action: SmartClipAction::OpenUrl(s.to_string()),
+        action: SmartClipAction::OpenUrl(target_url.to_string()),
         accent: ColorRgba::from_hex(0x60A5FA, 1.0),
         swatch: None,
     })
@@ -436,18 +446,22 @@ fn detect_quick_calc_or_question(s: &str) -> Option<SmartClipSuggestion> {
                 swatch: None,
             });
         }
-        let len = s.chars().count();
-        if (12..=220).contains(&len) && s.ends_with('?') && s.split_whitespace().count() >= 3 {
-            let preview: String = s.chars().take(44).collect();
-            return Some(SmartClipSuggestion {
-                title: String::from("Preguntar en Quick Ask"),
-                subtitle: preview,
-                action_label: String::from("Quick Ask"),
-                action: SmartClipAction::SendToQuickAsk(s.to_string()),
-                accent: ColorRgba::from_hex(0x818CF8, 1.0),
-                swatch: None,
-            });
+    }
+    let len = s.chars().count();
+    if (12..=280).contains(&len) && s.ends_with('?') && s.split_whitespace().count() >= 3 {
+        let collapsed: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
+        let mut preview: String = collapsed.chars().take(44).collect();
+        if collapsed.chars().count() > 44 {
+            preview.push('…');
         }
+        return Some(SmartClipSuggestion {
+            title: String::from("Preguntar en Quick Ask"),
+            subtitle: preview,
+            action_label: String::from("Quick Ask"),
+            action: SmartClipAction::SendToQuickAsk(s.to_string()),
+            accent: ColorRgba::from_hex(0x818CF8, 1.0),
+            swatch: None,
+        });
     }
     None
 }
@@ -477,6 +491,10 @@ mod tests {
             .expect("clean url");
         assert_eq!(clean.title, "Enlace detectado");
         assert_eq!(clean.action, SmartClipAction::OpenUrl("https://campus.uveg.edu.mx/auth".into()));
+
+        let www = analyze_clipboard_smart("www.github.com/rust-lang/rust", 1_700_000_000, 0, no_path)
+            .expect("www url");
+        assert_eq!(www.action, SmartClipAction::OpenUrl("https://www.github.com/rust-lang/rust".into()));
     }
 
     #[test]

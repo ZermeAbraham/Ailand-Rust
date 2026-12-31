@@ -187,7 +187,7 @@ impl DirWatch {
                 self.h_dir,
                 self.buf.as_mut_ptr().cast(),
                 (self.buf.len() * 4) as u32,
-                false,
+                !self.is_profile,
                 FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE,
                 Some(&mut ret),
                 Some(&mut *self.ov),
@@ -280,6 +280,7 @@ fn run_watch_loop(hwnd_raw: isize, notify_msg: u32, stop_event: HANDLE, tx: Send
     let mut active_partials: HashMap<PathBuf, (String, u64)> = HashMap::new();
     let mut active_chromium: Option<ActiveChromiumDownload> =
         query_active_chromium_download(&profile_dirs);
+    let mut pending_history_retries: u8 = 0;
 
     if let Some(ref cr) = active_chromium {
         let _ = tx.send(DownloadEvent::Progress {
@@ -292,7 +293,13 @@ fn run_watch_loop(hwnd_raw: isize, notify_msg: u32, stop_event: HANDLE, tx: Send
 
     loop {
         let has_active = !active_partials.is_empty() || active_chromium.is_some();
-        let wait_ms = if has_active { ACTIVE_SAMPLE_MS } else { INFINITE };
+        let wait_ms = if pending_history_retries > 0 && active_chromium.is_none() {
+            250
+        } else if has_active {
+            ACTIVE_SAMPLE_MS
+        } else {
+            INFINITE
+        };
         let res = unsafe { WaitForMultipleObjects(&handles, false, wait_ms) };
         let base = WAIT_OBJECT_0.0;
         if res.0 == base {
@@ -322,6 +329,7 @@ fn run_watch_loop(hwnd_raw: isize, notify_msg: u32, stop_event: HANDLE, tx: Send
                     let prev_target = active_chromium.as_ref().map(|c| c.target_path.clone());
                     let next_cr = query_active_chromium_download(&profile_dirs);
                     if let Some(ref cr) = next_cr {
+                        pending_history_retries = 0;
                         let _ = tx.send(DownloadEvent::Progress {
                             file_name: cr.file_name.clone(),
                             bytes: cr.received_bytes,
@@ -329,6 +337,7 @@ fn run_watch_loop(hwnd_raw: isize, notify_msg: u32, stop_event: HANDLE, tx: Send
                         });
                         post_notify(hwnd_raw, notify_msg);
                     } else if let Some(prev_t) = prev_target {
+                        pending_history_retries = 0;
                         if let Some(done) = check_chromium_completed(&profile_dirs, &prev_t) {
                             let key = done.target_path.to_ascii_lowercase();
                             if recent_done.insert(key, now).is_none() {
@@ -342,6 +351,9 @@ fn run_watch_loop(hwnd_raw: isize, notify_msg: u32, stop_event: HANDLE, tx: Send
                             let _ = tx.send(DownloadEvent::Cleared);
                         }
                         post_notify(hwnd_raw, notify_msg);
+                    } else {
+                        // History-journal often fires before SQLite commits; retry briefly (max 1 s).
+                        pending_history_retries = 4;
                     }
                     active_chromium = next_cr;
                 }
@@ -361,9 +373,19 @@ fn run_watch_loop(hwnd_raw: isize, notify_msg: u32, stop_event: HANDLE, tx: Send
                         if active_chromium.is_none() {
                             active_chromium = query_active_chromium_download(&profile_dirs);
                         }
-                        if prev != Some(bytes) && bytes > 0 {
-                            let total = active_chromium.as_ref().and_then(|c| (c.total_bytes > 0).then_some(c.total_bytes));
-                            let _ = tx.send(DownloadEvent::Progress { file_name: disp, bytes, total_bytes: total });
+                        let total = active_chromium
+                            .as_ref()
+                            .and_then(|c| (c.total_bytes > 0).then_some(c.total_bytes));
+                        if (prev != Some(bytes) && bytes > 0) || (prev.is_none() && total.is_some()) {
+                            let show_bytes = active_chromium
+                                .as_ref()
+                                .map(|c| c.received_bytes.max(bytes))
+                                .unwrap_or(bytes);
+                            let _ = tx.send(DownloadEvent::Progress {
+                                file_name: disp,
+                                bytes: show_bytes,
+                                total_bytes: total,
+                            });
                             post_notify(hwnd_raw, notify_msg);
                         }
                     } else if (action == FILE_ACTION_ADDED.0 || action == FILE_ACTION_RENAMED_NEW_NAME.0) && !is_temp {
@@ -386,7 +408,21 @@ fn run_watch_loop(hwnd_raw: isize, notify_msg: u32, stop_event: HANDLE, tx: Send
                 }
             }
         } else {
-            // WAIT_TIMEOUT: sample active downloads ONLY while one is running.
+            // WAIT_TIMEOUT: sample active downloads or finish short History-journal retry burst.
+            if active_chromium.is_none() && (pending_history_retries > 0 || !active_partials.is_empty()) {
+                pending_history_retries = pending_history_retries.saturating_sub(1);
+                if let Some(cr) = query_active_chromium_download(&profile_dirs) {
+                    pending_history_retries = 0;
+                    let _ = tx.send(DownloadEvent::Progress {
+                        file_name: cr.file_name.clone(),
+                        bytes: cr.received_bytes,
+                        total_bytes: (cr.total_bytes > 0).then_some(cr.total_bytes),
+                    });
+                    post_notify(hwnd_raw, notify_msg);
+                    active_chromium = Some(cr);
+                    continue;
+                }
+            }
             if let Some(prev_cr) = active_chromium.take() {
                 if let Some(cr) = query_active_chromium_download(&profile_dirs) {
                     let _ = tx.send(DownloadEvent::Progress {

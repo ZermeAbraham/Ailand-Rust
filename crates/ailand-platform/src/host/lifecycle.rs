@@ -21,6 +21,7 @@ pub(super) fn allow_uipi_messages(hwnd: HWND) {
         ailand_wake_msg(),
         taskbar_created_msg(),
         crate::services::ailand_live_activity_msg(),
+        crate::services::shell_progress::shell_hook_msg(),
     ] {
         if msg != 0 {
             unsafe {
@@ -64,6 +65,7 @@ impl AppState {
         if let Some(h) = self.dev_notify_handle.take() {
             unregister_device_notifications(h);
         }
+        self.shell_progress_watcher = None;
         if self.shell_hook_registered {
             crate::services::shell_progress::deregister_shell_hook(hwnd);
             self.shell_hook_registered = false;

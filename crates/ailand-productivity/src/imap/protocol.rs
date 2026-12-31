@@ -231,6 +231,7 @@ pub(super) fn send_login_and_examine(
         let sr = read_until_tag(stream, "A3", buf, 10)?;
         uidnext = parse_fetch_highest_uid(&sr).unwrap_or(0).saturating_add(1);
     }
+    // Use `UID FETCH * (UID)` only when UIDNEXT is missing.
     Ok(MailboxState { exists, uidvalidity, uidnext })
 }
 
@@ -249,17 +250,38 @@ pub(super) fn parse_fetch_highest_uid(resp: &str) -> Option<u32> {
     best
 }
 
-/// Fast `NOOP` (~30 ms on Gmail) to flush pending `* N EXISTS` without a full `UID SEARCH`.
-pub(super) fn send_noop_check_exists(
+/// Parses all `UID <digits>` tokens from a `UID FETCH ... (UID)` response strictly above `min_exclusive`.
+pub(super) fn parse_fetch_uids_above(resp: &str, min_exclusive: u32) -> Vec<u32> {
+    let upper = resp.to_ascii_uppercase();
+    let mut uids = Vec::new();
+    let mut rest = upper.as_str();
+    while let Some(pos) = rest.find("UID ") {
+        let after = &rest[pos + 4..];
+        let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if let Ok(uid) = digits.parse::<u32>() {
+            if uid > min_exclusive {
+                uids.push(uid);
+            }
+        }
+        rest = after;
+    }
+    uids.sort_unstable();
+    uids.dedup();
+    uids
+}
+
+/// 1-RTT UID check (~40 ms on Gmail, ~30 bytes) that avoids `NOOP` + `UID SEARCH` overhead
+/// and detects delete+insert replacements even when `EXISTS` does not increase.
+pub(super) fn fetch_new_uids_since(
     stream: &mut SchannelStream,
     buf: &mut Vec<u8>,
     seq: &mut u32,
-) -> Result<Option<u32>, String> {
+    last_uid: u32,
+) -> Result<Vec<u32>, String> {
     *seq = seq.wrapping_add(1);
-    let nt = format!("N{seq}");
-    stream.write_all(format!("{nt} NOOP\r\n").as_bytes())?;
-    let resp = read_until_tag(stream, &nt, buf, 6)?;
-    Ok(parse_exists_count(&resp))
+    let ut = format!("U{seq}");
+    stream.write_all(format!("{ut} UID FETCH {}:* (UID)\r\n", last_uid.saturating_add(1)).as_bytes())?;
+    Ok(parse_fetch_uids_above(&read_until_tag(stream, &ut, buf, 8)?, last_uid))
 }
 
 pub(super) fn search_new_uids(

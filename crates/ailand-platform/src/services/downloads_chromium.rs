@@ -50,7 +50,18 @@ pub(super) fn discover_chromium_dirs() -> (Vec<PathBuf>, Vec<PathBuf>) {
         if !base.is_dir() {
             continue;
         }
-        let candidates = [base.clone(), base.join("Default")];
+        let mut candidates = vec![base.clone(), base.join("Default")];
+        if let Ok(rd) = std::fs::read_dir(&base) {
+            for entry in rd.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                    if name.starts_with("profile ") {
+                        candidates.push(p);
+                    }
+                }
+            }
+        }
         for cand in candidates {
             if cand.join("History").is_file()
                 && seen_p.insert(cand.to_string_lossy().to_ascii_lowercase())

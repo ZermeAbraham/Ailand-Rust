@@ -97,7 +97,7 @@ impl AppState {
             .header_band
             .contains(cx, cy)
         });
-        if in_header || matches!(self.model.active_tab, HubTab::Home | HubTab::Weather) {
+        if in_header || matches!(self.model.active_tab, HubTab::Home | HubTab::Weather | HubTab::Timer) {
             if self.last_wheel.elapsed().as_millis() >= WHEEL_TAB_DEBOUNCE_MS {
                 self.last_wheel = Instant::now();
                 let tabs = visible_hub_tabs_with_timer(

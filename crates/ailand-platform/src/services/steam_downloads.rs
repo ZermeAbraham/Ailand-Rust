@@ -1,9 +1,10 @@
 //! Zero-polling Steam downloads monitor watching `steamapps\appmanifest_*.acf` AND
-//! `steamapps\downloading\` via overlapped `ReadDirectoryChangesW`.
-//! Computes real on-disk bytes inside `downloading\<appid>` so percentages update continuously.
+//! `Steam\logs\content_log.txt` via overlapped `ReadDirectoryChangesW`.
+//! Never sums `downloading\<appid>` `meta.len()` (Steam preallocates full game size at 0%).
 //! Waits `INFINITE` when no download is active.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
@@ -31,7 +32,8 @@ use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 const ACTIVE_REFRESH_MS: u32 = 1_500;
 const HEARTBEAT_SEC: Duration = Duration::from_secs(6);
-const MAX_DISK_WALK_FILES: usize = 512;
+const INITIAL_LOG_TAIL_BYTES: u64 = 16 * 1024;
+const MAX_LOG_CHUNK_BYTES: u64 = 64 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SteamDownloadEvent {
@@ -49,6 +51,160 @@ struct ManifestProgress {
     name: String,
     progress_pct: u8,
     staging: bool,
+}
+
+#[derive(Debug, Clone)]
+struct LogCheckpoint {
+    dl: u64,
+    to_dl: u64,
+    stage: u64,
+    to_stage: u64,
+    updated_at: Instant,
+}
+
+#[derive(Debug, Clone)]
+enum ParsedLogLine {
+    UpdateStarted {
+        appid: String,
+        dl: u64,
+        to_dl: u64,
+        stage: u64,
+        to_stage: u64,
+    },
+    DownloadRate {
+        bytes_per_sec: u64,
+    },
+    UpdateEnded {
+        appid: String,
+    },
+}
+
+struct ContentLogTracker {
+    path: PathBuf,
+    offset: u64,
+    initialized: bool,
+    rate_bps: u64,
+    rate_at: Option<Instant>,
+    checkpoints: HashMap<String, LogCheckpoint>,
+}
+
+impl ContentLogTracker {
+    fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            offset: 0,
+            initialized: false,
+            rate_bps: 0,
+            rate_at: None,
+            checkpoints: HashMap::new(),
+        }
+    }
+
+    fn reset(&mut self) {
+        self.offset = 0;
+        self.initialized = false;
+        self.rate_bps = 0;
+        self.rate_at = None;
+        self.checkpoints.clear();
+    }
+
+    fn poll_new_lines(&mut self) {
+        let Ok(mut f) = std::fs::File::open(&self.path) else {
+            return;
+        };
+        let Ok(meta) = f.metadata() else {
+            return;
+        };
+        let len = meta.len();
+        if len < self.offset {
+            self.offset = 0;
+            self.initialized = false;
+        }
+        if !self.initialized {
+            self.offset = len.saturating_sub(INITIAL_LOG_TAIL_BYTES);
+            self.initialized = true;
+        }
+        if len == self.offset {
+            return;
+        }
+        let to_read = (len - self.offset).min(MAX_LOG_CHUNK_BYTES);
+        let start = if len - self.offset > MAX_LOG_CHUNK_BYTES {
+            len - MAX_LOG_CHUNK_BYTES
+        } else {
+            self.offset
+        };
+        if f.seek(SeekFrom::Start(start)).is_err() {
+            return;
+        }
+        let mut buf = vec![0u8; to_read as usize];
+        let Ok(n) = f.read(&mut buf) else {
+            return;
+        };
+        self.offset = start + n as u64;
+        let text = String::from_utf8_lossy(&buf[..n]);
+        let now = Instant::now();
+        for line in text.lines() {
+            match parse_content_log_line(line) {
+                Some(ParsedLogLine::UpdateStarted { appid, dl, to_dl, stage, to_stage }) => {
+                    self.checkpoints.insert(
+                        appid,
+                        LogCheckpoint { dl, to_dl, stage, to_stage, updated_at: now },
+                    );
+                }
+                Some(ParsedLogLine::DownloadRate { bytes_per_sec }) => {
+                    self.rate_bps = bytes_per_sec;
+                    self.rate_at = Some(now);
+                }
+                Some(ParsedLogLine::UpdateEnded { appid }) => {
+                    self.checkpoints.remove(&appid);
+                }
+                None => {}
+            }
+        }
+    }
+
+    fn current_rate_bps(&self) -> u64 {
+        let fresh = self
+            .rate_at
+            .is_some_and(|t| t.elapsed() <= Duration::from_secs(30));
+        if fresh { self.rate_bps } else { 0 }
+    }
+}
+
+fn parse_ratio_pair(s: &str, key: &str) -> Option<(u64, u64)> {
+    let idx = s.find(key)?;
+    let rest = &s[idx + key.len()..];
+    let token = rest.split([',', ' ', '\t']).next()?;
+    let (a, b) = token.split_once('/')?;
+    Some((a.parse().ok()?, b.parse().ok()?))
+}
+
+fn parse_content_log_line(line: &str) -> Option<ParsedLogLine> {
+    if let Some(idx) = line.find("Current download rate:") {
+        let rest = line[idx + "Current download rate:".len()..].trim();
+        let num_s = rest.split_whitespace().next()?;
+        let mbps: f64 = num_s.parse().ok()?;
+        let bps = (mbps.max(0.0) * 125_000.0) as u64;
+        return Some(ParsedLogLine::DownloadRate { bytes_per_sec: bps });
+    }
+    let aid_idx = line.find("AppID ")?;
+    let after_aid = &line[aid_idx + "AppID ".len()..];
+    let appid = after_aid.split_whitespace().next()?.to_string();
+    if appid.is_empty() || !appid.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if line.contains("update started :") {
+        let (dl, to_dl) = parse_ratio_pair(line, "download ").unwrap_or((0, 0));
+        let (stage, to_stage) = parse_ratio_pair(line, "stage ").unwrap_or((0, 0));
+        return Some(ParsedLogLine::UpdateStarted { appid, dl, to_dl, stage, to_stage });
+    }
+    if line.contains("update canceled")
+        || line.contains("finished update")
+        || line.contains("App update changed : None")
+    {
+        return Some(ParsedLogLine::UpdateEnded { appid });
+    }
+    None
 }
 
 fn read_steam_path_registry() -> Option<PathBuf> {
@@ -103,89 +259,47 @@ fn parse_vdf_kv<'a>(line: &'a str, key: &str) -> Option<&'a str> {
     parts.next()
 }
 
-fn discover_steamapps_dirs() -> Vec<PathBuf> {
-    let mut roots = Vec::new();
-    if let Some(p) = read_steam_path_registry() {
-        roots.push(p);
-    } else {
-        let fallback = PathBuf::from(r"C:\Program Files (x86)\Steam");
-        if fallback.is_dir() {
-            roots.push(fallback);
-        }
-    }
+fn discover_steam_paths() -> (Option<PathBuf>, Vec<PathBuf>) {
+    let steam_root = read_steam_path_registry().or_else(|| {
+        let fb = PathBuf::from(r"C:\Program Files (x86)\Steam");
+        fb.is_dir().then_some(fb)
+    });
     let mut seen = HashSet::new();
-    let mut out = Vec::new();
-    for root in roots {
+    let mut apps_dirs = Vec::new();
+    if let Some(ref root) = steam_root {
         let vdf = root.join("steamapps").join("libraryfolders.vdf");
         if let Ok(text) = std::fs::read_to_string(&vdf) {
             for line in text.lines() {
                 if let Some(val) = parse_vdf_kv(line, "path") {
                     let lib = PathBuf::from(val.replace("\\\\", "\\")).join("steamapps");
                     if lib.is_dir() && seen.insert(lib.to_string_lossy().to_ascii_lowercase()) {
-                        out.push(lib);
+                        apps_dirs.push(lib);
                     }
                 }
             }
         }
         let main_apps = root.join("steamapps");
         if main_apps.is_dir() && seen.insert(main_apps.to_string_lossy().to_ascii_lowercase()) {
-            out.push(main_apps);
+            apps_dirs.push(main_apps);
         }
     }
-    out
+    let logs_dir = steam_root.map(|r| r.join("logs")).filter(|p| p.is_dir());
+    (logs_dir, apps_dirs)
 }
 
-fn dir_bytes_bounded(root: &Path, remaining: &mut usize) -> u64 {
-    if *remaining == 0 || !root.is_dir() {
-        return 0;
-    }
-    let mut sum = 0u64;
-    let Ok(rd) = std::fs::read_dir(root) else { return 0 };
-    for entry in rd.flatten() {
-        if *remaining == 0 {
-            break;
-        }
-        let p = entry.path();
-        if let Ok(meta) = entry.metadata() {
-            if meta.is_file() {
-                *remaining -= 1;
-                sum = sum.saturating_add(meta.len());
-            } else if meta.is_dir() {
-                sum = sum.saturating_add(dir_bytes_bounded(&p, remaining));
-            }
-        }
-    }
-    sum
+#[derive(Debug, Clone)]
+struct AcfAnchor {
+    dl: u64,
+    updated_at: Instant,
 }
 
-/// Computes live bytes written on disk for `appid` inside `steamapps\downloading\`.
-fn downloading_disk_bytes(steamapps_dir: &Path, appid: &str) -> u64 {
-    if appid.is_empty() {
-        return 0;
-    }
-    let dl_root = steamapps_dir.join("downloading");
-    if !dl_root.is_dir() {
-        return 0;
-    }
-    let mut budget = MAX_DISK_WALK_FILES;
-    let mut total = dir_bytes_bounded(&dl_root.join(appid), &mut budget);
-    let patch_prefix = format!("state_{appid}_");
-    if let Ok(rd) = std::fs::read_dir(&dl_root) {
-        for entry in rd.flatten() {
-            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
-            if name.starts_with(&patch_prefix) && name.ends_with(".patch") {
-                if let Ok(meta) = entry.metadata() {
-                    if meta.is_file() {
-                        total = total.saturating_add(meta.len());
-                    }
-                }
-            }
-        }
-    }
-    total
-}
-
-fn parse_appmanifest_with_disk(text: &str, disk_bytes: u64) -> Option<ManifestProgress> {
+fn parse_appmanifest_real(
+    text: &str,
+    log_cp: Option<&LogCheckpoint>,
+    rate_bps: u64,
+    acf_anchor: Option<&AcfAnchor>,
+    now: Instant,
+) -> Option<(ManifestProgress, u64, u64)> {
     let mut appid = String::new();
     let mut name = String::new();
     let mut flags = 0u64;
@@ -214,27 +328,67 @@ fn parse_appmanifest_with_disk(text: &str, disk_bytes: u64) -> Option<ManifestPr
 
     let active_flag = (flags & (1024 | 256 | 128 | 2)) != 0;
     let fully_installed = flags == 4;
-    if !active_flag || fully_installed || name.is_empty() || (to_dl == 0 && to_stage == 0) {
+    if !active_flag || fully_installed || name.is_empty() {
         return None;
     }
 
-    let eff_dl = dl.max(disk_bytes);
-    let eff_stage = staged.max(disk_bytes);
-    let (pct, staging) = if to_dl > 0 && eff_dl < to_dl {
-        (((eff_dl.saturating_mul(100)) / to_dl).min(99) as u8, false)
-    } else if to_stage > 0 && eff_stage < to_stage {
-        (((eff_stage.saturating_mul(100)) / to_stage).min(99) as u8, true)
-    } else if to_dl > 0 || to_stage > 0 {
-        (99, to_stage > 0 && eff_dl >= to_dl)
-    } else {
+    if let Some(cp) = log_cp {
+        if to_dl == 0 && cp.to_dl > 0 {
+            to_dl = cp.to_dl;
+        }
+        if to_stage == 0 && cp.to_stage > 0 {
+            to_stage = cp.to_stage;
+        }
+        if cp.to_dl == to_dl {
+            dl = dl.max(cp.dl);
+        }
+        if cp.to_stage == to_stage {
+            staged = staged.max(cp.stage);
+        }
+    }
+    if to_dl == 0 && to_stage == 0 {
         return None;
+    }
+
+    let confirmed_dl = dl;
+    let mut eff_dl = confirmed_dl;
+    if to_dl > 0 && eff_dl < to_dl && rate_bps > 0 {
+        let elapsed_s = acf_anchor
+            .filter(|a| a.dl == confirmed_dl)
+            .map(|a| now.saturating_duration_since(a.updated_at).as_secs_f64())
+            .or_else(|| {
+                log_cp.map(|c| now.saturating_duration_since(c.updated_at).as_secs_f64())
+            })
+            .unwrap_or(0.0);
+        let est_delta = (rate_bps as f64 * elapsed_s).max(0.0) as u64;
+        // Cap interpolation at +8% ahead of the last confirmed checkpoint so it never fakes 99%.
+        let max_lead = (to_dl / 12).max(1);
+        eff_dl = confirmed_dl
+            .saturating_add(est_delta.min(max_lead))
+            .min(to_dl.saturating_sub(1));
+    }
+
+    let (pct, staging) = if to_dl > 0 && confirmed_dl < to_dl {
+        (((eff_dl.saturating_mul(100)) / to_dl).min(99) as u8, false)
+    } else if to_stage > 0 && staged < to_stage {
+        (((staged.saturating_mul(100)) / to_stage).min(99) as u8, true)
+    } else {
+        (99, to_stage > 0 && confirmed_dl >= to_dl)
     };
 
-    Some(ManifestProgress { appid, name, progress_pct: pct, staging })
+    Some((ManifestProgress { appid, name, progress_pct: pct, staging }, confirmed_dl, to_dl))
 }
 
-fn scan_steamapps_progress(dirs: &[PathBuf]) -> Option<ManifestProgress> {
+fn scan_steamapps_progress(
+    dirs: &[PathBuf],
+    log_tracker: &mut ContentLogTracker,
+    acf_anchors: &mut HashMap<String, AcfAnchor>,
+) -> Option<ManifestProgress> {
+    let now = Instant::now();
     let mut best: Option<ManifestProgress> = None;
+    let mut found_active = false;
+    let rate = if log_tracker.initialized { log_tracker.current_rate_bps() } else { 0 };
+
     for dir in dirs {
         let Ok(rd) = std::fs::read_dir(dir) else { continue };
         for entry in rd.flatten() {
@@ -249,17 +403,37 @@ fn scan_steamapps_progress(dirs: &[PathBuf]) -> Option<ManifestProgress> {
                     .find_map(|l| parse_vdf_kv(l, "appid"))
                     .unwrap_or("")
                     .to_string();
-                let disk = downloading_disk_bytes(dir, &appid);
-                if let Some(mp) = parse_appmanifest_with_disk(&text, disk) {
+                let cp = log_tracker.checkpoints.get(&appid);
+                let anchor = acf_anchors.get(&appid);
+                if let Some((mp, confirmed_dl, _to_dl)) =
+                    parse_appmanifest_real(&text, cp, rate, anchor, now)
+                {
+                    found_active = true;
+                    match acf_anchors.get_mut(&mp.appid) {
+                        Some(a) if a.dl != confirmed_dl => {
+                            a.dl = confirmed_dl;
+                            a.updated_at = now;
+                        }
+                        None => {
+                            acf_anchors.insert(
+                                mp.appid.clone(),
+                                AcfAnchor { dl: confirmed_dl, updated_at: now },
+                            );
+                        }
+                        _ => {}
+                    }
                     if !mp.staging || best.is_none() {
                         best = Some(mp);
-                        if best.as_ref().is_some_and(|b| !b.staging) {
-                            return best;
-                        }
                     }
                 }
             }
         }
+    }
+    if found_active {
+        log_tracker.poll_new_lines();
+    } else if log_tracker.initialized {
+        log_tracker.reset();
+        acf_anchors.clear();
     }
     best
 }
@@ -312,7 +486,7 @@ impl DirWatch {
                 self.h_dir,
                 self.buf.as_mut_ptr().cast(),
                 (self.buf.len() * 4) as u32,
-                true,
+                false,
                 FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_SIZE,
                 Some(&mut ret),
                 Some(&mut *self.ov),
@@ -356,7 +530,7 @@ unsafe impl Send for SteamDownloadMonitor {}
 
 impl SteamDownloadMonitor {
     pub fn start(hwnd_raw: isize, notify_msg: u32) -> Option<Self> {
-        let dirs = discover_steamapps_dirs();
+        let (logs_dir, dirs) = discover_steam_paths();
         if dirs.is_empty() {
             return None;
         }
@@ -367,7 +541,7 @@ impl SteamDownloadMonitor {
             .name("ailand-steam-dl".into())
             .stack_size(256 * 1024)
             .spawn(move || {
-                run_steam_loop(&dirs, hwnd_raw, notify_msg, HANDLE(stop_raw as *mut _), tx);
+                run_steam_loop(logs_dir, &dirs, hwnd_raw, notify_msg, HANDLE(stop_raw as *mut _), tx);
             })
             .ok()?;
         Some(Self { rx, stop_event, worker: Some(worker) })
@@ -389,6 +563,7 @@ impl Drop for SteamDownloadMonitor {
 }
 
 fn run_steam_loop(
+    logs_dir: Option<PathBuf>,
     dirs: &[PathBuf],
     hwnd_raw: isize,
     notify_msg: u32,
@@ -400,13 +575,15 @@ fn run_steam_loop(
         if let Some(w) = DirWatch::open(d) {
             watches.push(w);
         }
-        let dl = d.join("downloading");
-        if dl.is_dir() {
-            if let Some(w) = DirWatch::open(&dl) {
-                watches.push(w);
-            }
-        }
     }
+    let log_watch_idx = logs_dir
+        .as_ref()
+        .and_then(|ld| DirWatch::open(ld))
+        .map(|w| {
+            let idx = watches.len();
+            watches.push(w);
+            idx
+        });
     if watches.is_empty() {
         return;
     }
@@ -416,7 +593,13 @@ fn run_steam_loop(
         handles.push(w.event);
     }
 
-    let mut prev = scan_steamapps_progress(dirs);
+    let log_path = logs_dir
+        .map(|d| d.join("content_log.txt"))
+        .unwrap_or_default();
+    let mut log_tracker = ContentLogTracker::new(log_path);
+    let mut acf_anchors: HashMap<String, AcfAnchor> = HashMap::new();
+
+    let mut prev = scan_steamapps_progress(dirs, &mut log_tracker, &mut acf_anchors);
     let mut last_emit = Instant::now();
     if let Some(ref mp) = prev {
         let _ = tx.send(SteamDownloadEvent::Active {
@@ -434,6 +617,7 @@ fn run_steam_loop(
         if res.0 == base {
             break;
         }
+        let mut from_log_only = false;
         if res != WAIT_TIMEOUT {
             let idx = (res.0 - base) as usize;
             if idx >= 1 && idx <= watches.len() {
@@ -441,12 +625,20 @@ fn run_steam_loop(
                 let w = &mut watches[idx - 1];
                 let _ = unsafe { GetOverlappedResult(w.h_dir, &*w.ov, &mut n, false) };
                 w.rearm();
+                from_log_only = log_watch_idx == Some(idx - 1);
             } else {
                 break;
             }
         }
+        // Ignore noisy content_log writes when no download is active.
+        if from_log_only && prev.is_none() {
+            continue;
+        }
+        if prev.is_some() {
+            log_tracker.poll_new_lines();
+        }
 
-        let next = scan_steamapps_progress(dirs);
+        let next = scan_steamapps_progress(dirs, &mut log_tracker, &mut acf_anchors);
         let heartbeat_due = next.is_some() && last_emit.elapsed() >= HEARTBEAT_SEC;
         if next != prev || heartbeat_due {
             match next {
@@ -474,29 +666,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_active_steam_appmanifest_with_disk_progress() {
+    fn parses_real_steam_manifest_without_preallocation_jump() {
         let sample = r#"
 "AppState"
 {
-	"appid"		"1671210"
-	"name"		"DELTARUNE"
+	"appid"		"418370"
+	"name"		"Resident Evil 7"
 	"StateFlags"		"1026"
-	"BytesToDownload"		"500"
-	"BytesDownloaded"		"100"
-	"BytesToStage"		"1000"
-	"BytesStaged"		"200"
+	"BytesToDownload"		"58501073216"
+	"BytesDownloaded"		"5850107322"
+	"BytesToStage"		"68493874789"
+	"BytesStaged"		"1000000000"
 }
 "#;
-        // Without newer disk bytes -> manifest value (20%)
-        let mp = parse_appmanifest_with_disk(sample, 0).expect("active download");
-        assert_eq!(mp.appid, "1671210");
-        assert_eq!(mp.progress_pct, 20);
+        let now = Instant::now();
+        let (mp, confirmed, total) = parse_appmanifest_real(sample, None, 0, None, now).expect("active");
+        assert_eq!(mp.appid, "418370");
+        assert_eq!(mp.progress_pct, 10);
         assert!(!mp.staging);
+        assert_eq!(confirmed, 5_850_107_322);
+        assert_eq!(total, 58_501_073_216);
 
-        // With live disk bytes ahead of stale manifest -> 60%!
-        let mp2 = parse_appmanifest_with_disk(sample, 300).expect("live disk progress");
-        assert_eq!(mp2.progress_pct, 60);
-        assert!(!mp2.staging);
+        // Rate interpolation is bounded strictly below completion (never jumps to 99% from preallocation)
+        let anchor = AcfAnchor { dl: confirmed, updated_at: now - Duration::from_secs(1000) };
+        let (mp_smooth, _, _) = parse_appmanifest_real(sample, None, 20_000_000, Some(&anchor), now).expect("smooth");
+        assert!(mp_smooth.progress_pct >= 10 && mp_smooth.progress_pct <= 18);
 
         let installed = r#"
 "AppState"
@@ -507,6 +701,29 @@ mod tests {
 	"BytesDownloaded"		"0"
 }
 "#;
-        assert!(parse_appmanifest_with_disk(installed, 0).is_none());
+        assert!(parse_appmanifest_real(installed, None, 0, None, now).is_none());
+    }
+
+    #[test]
+    fn parses_content_log_update_and_rate_lines() {
+        let start = "[2026-12-30 17:36:18] AppID 418370 update started : download 279315904/58501073216, store 0/0, reuse 0/0, delta 0/0, stage 386624621/68493874789";
+        match parse_content_log_line(start) {
+            Some(ParsedLogLine::UpdateStarted { appid, dl, to_dl, stage, to_stage }) => {
+                assert_eq!(appid, "418370");
+                assert_eq!(dl, 279_315_904);
+                assert_eq!(to_dl, 58_501_073_216);
+                assert_eq!(stage, 386_624_621);
+                assert_eq!(to_stage, 68_493_874_789);
+            }
+            other => panic!("unexpected parse: {other:?}"),
+        }
+
+        let rate = "[2026-12-30 17:36:11] Current download rate: 162.466 Mbps";
+        match parse_content_log_line(rate) {
+            Some(ParsedLogLine::DownloadRate { bytes_per_sec }) => {
+                assert!((bytes_per_sec as i64 - 20_308_250).abs() < 10);
+            }
+            other => panic!("unexpected rate parse: {other:?}"),
+        }
     }
 }

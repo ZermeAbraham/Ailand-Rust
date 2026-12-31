@@ -347,6 +347,9 @@ pub(super) fn run_wpndb_loop(
     let _ = tx.send(NotificationEvent::Status("Notificaciones activas (wpndatabase rápido)".into()));
     post_notify(hwnd_raw, notify_msg);
 
+    // Optional 0 Hz WinRT event wake (only if already Allowed; never prompts or polls).
+    let winrt_wake = attach_optional_winrt_wake(wake_event);
+
     let mut last_stamp = read_stamp(&db_path);
     let mut fallback_to_winrt = false;
 
@@ -396,6 +399,7 @@ pub(super) fn run_wpndb_loop(
         }
     }
 
+    drop(winrt_wake);
     if io_pending {
         unsafe {
             let _ = CancelIoEx(h_dir, Some(&*ov));
@@ -408,4 +412,46 @@ pub(super) fn run_wpndb_loop(
         let _ = CloseHandle(h_dir);
     }
     !fallback_to_winrt
+}
+
+struct WinrtWakeGuard {
+    listener: windows::UI::Notifications::Management::UserNotificationListener,
+    token: i64,
+}
+
+impl Drop for WinrtWakeGuard {
+    fn drop(&mut self) {
+        let _ = self.listener.RemoveNotificationChanged(self.token);
+    }
+}
+
+fn attach_optional_winrt_wake(wake_event: HANDLE) -> Option<WinrtWakeGuard> {
+    use windows::Foundation::TypedEventHandler;
+    use windows::UI::Notifications::Management::{
+        UserNotificationListener, UserNotificationListenerAccessStatus,
+    };
+    use windows::UI::Notifications::{
+        UserNotificationChangedEventArgs, UserNotificationChangedKind,
+    };
+    use windows::Win32::System::Threading::SetEvent;
+
+    let listener = UserNotificationListener::Current().ok()?;
+    if listener.GetAccessStatus().ok()? != UserNotificationListenerAccessStatus::Allowed {
+        return None;
+    }
+    let wake_raw = wake_event.0 as isize;
+    let token = listener
+        .NotificationChanged(&TypedEventHandler::<
+            UserNotificationListener,
+            UserNotificationChangedEventArgs,
+        >::new(move |_s, args_opt| {
+            if let Some(args) = args_opt.as_ref() {
+                if args.ChangeKind().ok() == Some(UserNotificationChangedKind::Added) && wake_raw != 0 {
+                    unsafe { let _ = SetEvent(HANDLE(wake_raw as *mut _)); }
+                }
+            }
+            Ok(())
+        }))
+        .ok()?;
+    Some(WinrtWakeGuard { listener, token })
 }

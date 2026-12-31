@@ -63,6 +63,8 @@ impl AppState {
         self.active_smart_clip = Some(suggestion.clone());
         self.leave_active_modal_state(IslandState::Toast);
         self.cancel_hover_timers();
+        self.cancel_peek_dwell();
+        self.model.peek_hover_wake = false;
         self.peek_rearm_needed = false;
         self.peek_in_hitbox = false;
         self.peek_prox_active = false;
@@ -116,13 +118,19 @@ impl AppState {
             SmartClipAction::OpenUrl(url) => {
                 let low = url.to_ascii_lowercase();
                 if low.starts_with("http://") || low.starts_with("https://") || low.starts_with("mailto:") {
-                    ShelfService::open_item(&url);
+                    ShelfService::open_url(&url);
                 }
                 let back = self.idle_return_state();
                 self.transition_to(back);
             }
             SmartClipAction::SendToQuickAsk(query) => {
-                self.open_quick_ask(&query);
+                self.open_quick_ask_and_submit(&query);
+            }
+            SmartClipAction::TranslateToSpanish(text) => {
+                let prompt = format!(
+                    "Traduce al español natural y claro (responde solo con la traducción):\n\n{text}"
+                );
+                self.open_quick_ask_and_submit(&prompt);
             }
         }
     }

@@ -34,6 +34,8 @@ pub struct OsdState {
     pub level: f32,
     pub display_level: f32,
     pub muted: bool,
+    pub shake_time: f32,
+    pub icon_pulse: f32,
     pub title: String,
     pub subtitle: String,
     pub device_icon: AudioDeviceIcon,
@@ -49,6 +51,8 @@ impl OsdState {
             level: clamped,
             display_level: clamped,
             muted,
+            shake_time: if muted { 0.38 } else { 0.0 },
+            icon_pulse: 1.0,
             title: String::from(if muted { "Silenciado" } else { "Volumen" }),
             subtitle: friendly_audio_device_short_name(&device_name.into()),
             device_icon: AudioDeviceIcon::Speaker,
@@ -64,6 +68,8 @@ impl OsdState {
             level: clamped,
             display_level: clamped,
             muted: false,
+            shake_time: 0.0,
+            icon_pulse: 1.0,
             title: String::from("Brillo"),
             subtitle: String::from("Pantalla"),
             device_icon: AudioDeviceIcon::Speaker,
@@ -84,6 +90,8 @@ impl OsdState {
             level: 0.0,
             display_level: 0.0,
             muted: false,
+            shake_time: 0.0,
+            icon_pulse: 1.0,
             title: String::from("Salida de audio"),
             subtitle: short,
             device_icon: icon,
@@ -92,29 +100,67 @@ impl OsdState {
         }
     }
 
-    /// Updates target volume/mute in-place without snapping `display_level`, preserving liquid motion.
+    /// Updates target volume/mute in-place without snapping `display_level`, preserving smooth motion
+    /// and triggering a damped horizontal icon tremor when entering mute.
     pub fn update_level(&mut self, level: f32, muted: bool, title: &str) {
-        self.level = level.clamp(0.0, 1.0);
+        let clamped = level.clamp(0.0, 1.0);
+        if muted && (!self.muted || self.shake_time <= 0.01) {
+            self.shake_time = 0.38;
+        }
+        if (self.level - clamped).abs() > 0.001 || self.muted != muted {
+            self.icon_pulse = 1.0;
+        }
+        self.level = clamped;
         self.muted = muted;
         self.title.clear();
         self.title.push_str(title);
     }
 
-    /// Smoothly interpolates `display_level` toward `level`. Returns `true` while still moving.
+    /// Damped horizontal tremor offset (DIP) for the speaker icon when muted.
+    pub fn shake_offset_dip(&self) -> f32 {
+        if self.shake_time <= 0.0 {
+            0.0
+        } else {
+            let t = (self.shake_time / 0.38).clamp(0.0, 1.0);
+            (self.shake_time * 52.0).sin() * t * t * 5.5
+        }
+    }
+
+    /// Smoothly interpolates `display_level` toward `level` and decays tremor/pulse.
+    /// Returns `true` while still moving so static idle stays at 0 FPS.
     pub fn step(&mut self, dt_sec: f32) -> bool {
-        if !matches!(self.kind, OsdKind::Volume | OsdKind::Brightness) {
-            return false;
-        }
-        let target = if self.muted { 0.0 } else { self.level };
-        let delta = target - self.display_level;
-        if delta.abs() < 0.004 {
-            self.display_level = target;
-            return false;
-        }
         let dt = dt_sec.clamp(0.0, 0.05);
-        let alpha = 1.0 - (-dt * 18.0).exp();
-        self.display_level += delta * alpha;
-        true
+        let mut active = false;
+
+        if self.shake_time > 0.0 {
+            self.shake_time = (self.shake_time - dt).max(0.0);
+            if self.shake_time > 0.002 {
+                active = true;
+            } else {
+                self.shake_time = 0.0;
+            }
+        }
+        if self.icon_pulse > 0.0 {
+            self.icon_pulse = (self.icon_pulse - dt * 5.0).max(0.0);
+            if self.icon_pulse > 0.005 {
+                active = true;
+            } else {
+                self.icon_pulse = 0.0;
+            }
+        }
+
+        if matches!(self.kind, OsdKind::Volume | OsdKind::Brightness) {
+            let target = if self.muted { 0.0 } else { self.level };
+            let delta = target - self.display_level;
+            if delta.abs() < 0.003 {
+                self.display_level = target;
+            } else {
+                let alpha = 1.0 - (-dt * 20.0).exp();
+                self.display_level += delta * alpha;
+                active = true;
+            }
+        }
+        active
     }
 }
 
@@ -191,6 +237,19 @@ mod tests {
             }
         }
         assert!((osd.display_level - 0.8).abs() < 0.005);
+
+        // Mute triggers horizontal damped tremor and smoothly drains bar to 0
+        osd.update_level(0.8, true, "Silenciado");
+        assert!(osd.shake_time > 0.3);
+        assert!(osd.step(0.02));
+        assert!(osd.shake_offset_dip().abs() > 0.01);
+        for _ in 0..80 {
+            if !osd.step(1.0 / 60.0) {
+                break;
+            }
+        }
+        assert_eq!(osd.shake_time, 0.0);
+        assert_eq!(osd.display_level, 0.0);
     }
 
     #[test]

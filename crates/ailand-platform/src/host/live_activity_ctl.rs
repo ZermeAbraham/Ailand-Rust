@@ -52,7 +52,7 @@ impl AppState {
             expires_at_ms,
         });
         if changed_prog {
-            self.model.liquid_energy = 1.0;
+            self.model.live_pulse = 1.0;
         }
         if !self.model.manual_peek
             && self.model.state == ailand_core::IslandState::Peek
@@ -94,7 +94,8 @@ impl AppState {
             remaining_secs: spec.total_secs,
             paused: false,
         });
-        self.model.liquid_energy = 1.0;
+        self.model.live_display_level = 1.0;
+        self.model.live_pulse = 1.0;
         if !self.model.manual_peek
             && self.model.state == ailand_core::IslandState::Peek
             && !self.model.in_game_hidden
@@ -113,7 +114,7 @@ impl AppState {
         if let Some(ref mut t) = self.model.express_timer {
             t.paused = !t.paused;
             if !t.paused {
-                self.model.liquid_energy = 0.7;
+                self.model.live_pulse = 0.8;
             }
             self.sync_live_tick_timer();
             self.sync_anim_timer();
@@ -127,7 +128,7 @@ impl AppState {
         if let Some(ref mut t) = self.model.express_timer {
             t.total_secs = t.total_secs.saturating_add(60);
             t.remaining_secs = t.remaining_secs.saturating_add(60);
-            self.model.liquid_energy = 0.9;
+            self.model.live_pulse = 1.0;
             self.sync_anim_timer();
             if !self.model.in_game_hidden {
                 self.render_now(false);
@@ -179,7 +180,7 @@ impl AppState {
                     finished_label = Some(t.label.clone());
                 } else {
                     t.remaining_secs -= 1;
-                    self.model.liquid_energy = 0.65;
+                    self.model.live_pulse = 0.5;
                     dirty = true;
                 }
             }

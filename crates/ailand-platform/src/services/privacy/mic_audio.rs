@@ -214,13 +214,14 @@ impl CaptureAudioWatcher {
         }
     }
 
-    pub(super) fn sync(&mut self) -> (bool, bool) {
-        if self.rebind.swap(false, Ordering::AcqRel) {
+    pub(super) fn sync(&mut self) -> (bool, bool, bool) {
+        let rebound = self.rebind.swap(false, Ordering::AcqRel);
+        if rebound {
             self.bind_default();
         }
         let has_dev = self.binding.is_some();
         let muted = self.muted.load(Ordering::Acquire);
-        (has_dev, has_dev && muted)
+        (has_dev, has_dev && muted, rebound)
     }
 }
 

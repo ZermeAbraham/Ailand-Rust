@@ -14,7 +14,7 @@ use ailand_core::{
 use ailand_gaming::{find_playnite_exe, is_discord_ipc_available, list_displays};
 use ailand_render::{
     RenderEngine, SettingsAction, SettingsTextField, SettingsViewState, SharedGraphics,
-    VaultSettingsView, INTEGRATIONS_TOTAL_ROWS, INTEGRATIONS_VISIBLE_ROWS,
+    UpdateSettingsView, VaultSettingsView, INTEGRATIONS_TOTAL_ROWS, INTEGRATIONS_VISIBLE_ROWS,
 };
 use ailand_vault::wipe_string;
 use windows::core::{w, BOOL, Result};
@@ -55,6 +55,7 @@ pub struct SettingsInitData {
     pub initial_section: SettingsSection,
     pub initial_integrations_scroll: usize,
     pub vault: VaultSettingsView,
+    pub update: UpdateSettingsView,
 }
 
 pub(super) struct SettingsWinState {
@@ -92,6 +93,7 @@ pub(super) struct SettingsWinState {
     pub(super) hover_id: Option<SettingsAction>,
     pub(super) tracking_leave: bool,
     pub(super) vault: VaultSettingsView,
+    pub(super) update: UpdateSettingsView,
 }
 
 impl Drop for SettingsWinState {
@@ -145,6 +147,7 @@ impl SettingsWinState {
             status_message: &self.status_message,
             hover_id: self.hover_id,
             vault: &self.vault,
+            update: &self.update,
         };
         let _ = self.render.render_settings(&st, false);
     }
@@ -351,6 +354,7 @@ impl SettingsWindow {
             hover_id: None,
             tracking_leave: false,
             vault: init.vault,
+            update: init.update,
         };
         st.redraw();
         let raw: *mut RefCell<SettingsWinState> = Box::into_raw(Box::new(RefCell::new(st)));
@@ -388,6 +392,7 @@ impl SettingsWindow {
                 st.smooth_lite_active = data.smooth_lite_active;
                 st.hotkey_statuses = data.hotkey_statuses;
                 st.vault = data.vault;
+                st.update = data.update;
                 st.status_message = status_message;
                 st.redraw();
             }

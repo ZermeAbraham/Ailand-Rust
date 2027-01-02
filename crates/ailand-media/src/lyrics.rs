@@ -3,17 +3,21 @@
 //! and HTTP 404 vs transient error separation.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use ailand_core::{extract_json_string_field, parse_json};
+use ailand_core::{extract_json_string_field, parse_json, parse_lrc};
 use ailand_storage::Storage;
 
 use crate::lyrics_http::{url_encode, winhttp_get_lrclib, LrcHttpResult};
 
 const MISS_TTL: Duration = Duration::from_secs(600);
 const DEBOUNCE_DELAY: Duration = Duration::from_millis(250);
+const DURATION_WAIT_STEP: Duration = Duration::from_millis(50);
+const DURATION_WAIT_MAX: Duration = Duration::from_millis(600);
+const MAX_DURATION_DIFF_SECS: f64 = 15.0;
 const MIN_SEARCH_SCORE: i32 = 45;
 
 fn miss_cache() -> &'static Mutex<HashMap<String, Instant>> {
@@ -129,12 +133,37 @@ fn score_lrclib_candidate(
     score
 }
 
+/// Validates that synced LRC content has at least one lyric line and fits within `duration_sec + 20s`.
+pub fn validate_lrc_for_duration(lrc: &str, duration_sec: u64) -> bool {
+    let lines = parse_lrc(lrc);
+    if !lines.iter().any(|l| !l.text.trim().is_empty()) {
+        return false;
+    }
+    if duration_sec == 0 {
+        return true;
+    }
+    let last_ms = lines.iter().map(|l| l.time_ms).max().unwrap_or(0);
+    last_ms <= duration_sec.saturating_add(20).saturating_mul(1_000)
+}
+
+fn duration_within_tolerance(item: &ailand_core::JsonValue, duration_sec: u64) -> bool {
+    if duration_sec == 0 {
+        return true;
+    }
+    let Some(d_got) = item.get("duration").and_then(|v| v.as_f64()) else {
+        return true;
+    };
+    (d_got - duration_sec as f64).abs() <= MAX_DURATION_DIFF_SECS
+}
+
 fn pick_best_search_lyric(json: &str, clean_t: &str, clean_a: &str, duration_sec: u64) -> Option<String> {
     let root = parse_json(json)?;
     let mut best: Option<(i32, String)> = None;
     for item in root.as_array()? {
         let Some(lrc) = item.get("syncedLyrics").and_then(|v| v.as_str()) else { continue };
-        if lrc.trim().is_empty() { continue; }
+        if lrc.trim().is_empty() || !duration_within_tolerance(item, duration_sec) {
+            continue;
+        }
         let s = score_lrclib_candidate(item, clean_t, clean_a, duration_sec);
         if s >= MIN_SEARCH_SCORE && best.as_ref().is_none_or(|(bs, _)| s > *bs) {
             best = Some((s, lrc.to_string()));
@@ -160,9 +189,14 @@ fn fetch_lrclib_synced(title: &str, artist: &str, duration_sec: u64) -> FetchOut
     }
     match winhttp_get_lrclib(&get_path) {
         LrcHttpResult::Ok(json) => {
-            if let Some(lrc) = extract_json_string_field(&json, "syncedLyrics") {
-                if !lrc.trim().is_empty() {
-                    return FetchOutcome::Found(lrc);
+            let dur_ok = parse_json(&json)
+                .map(|v| duration_within_tolerance(&v, duration_sec))
+                .unwrap_or(true);
+            if dur_ok {
+                if let Some(lrc) = extract_json_string_field(&json, "syncedLyrics") {
+                    if !lrc.trim().is_empty() && validate_lrc_for_duration(&lrc, duration_sec) {
+                        return FetchOutcome::Found(lrc);
+                    }
                 }
             }
         }
@@ -184,13 +218,38 @@ fn fetch_lrclib_synced(title: &str, artist: &str, duration_sec: u64) -> FetchOut
     }
 }
 
-/// Fetches synced `.lrc` lyrics in a short-lived background thread with debounce, in-flight
-/// deduplication, and SQLite caching. Only real misses (`404` / score `< 45`) enter `miss_cache`.
+fn wait_for_duration_sec(
+    initial_sec: u64,
+    latest_duration_ms: &AtomicU64,
+    track_key: &str,
+) -> Option<u64> {
+    if initial_sec > 0 {
+        return Some(initial_sec);
+    }
+    let started = Instant::now();
+    loop {
+        if latest_track_key().lock().is_ok_and(|k| *k != track_key) {
+            return None;
+        }
+        let d_sec = latest_duration_ms.load(Ordering::Acquire) / 1000;
+        if d_sec > 0 {
+            return Some(d_sec);
+        }
+        if started.elapsed() >= DURATION_WAIT_MAX {
+            return Some(0);
+        }
+        thread::sleep(DURATION_WAIT_STEP);
+    }
+}
+
+/// Fetches synced `.lrc` lyrics in a short-lived background thread with debounce, duration wait
+/// (up to ~600 ms), strict duration validation before caching, and in-flight deduplication.
 pub fn spawn_lyrics_lookup(
     track_key: String,
     title: String,
     artist: String,
     duration_sec: u64,
+    latest_duration_ms: Arc<AtomicU64>,
     on_ready: impl FnOnce(String, String) + Send + 'static,
 ) {
     if let Ok(mut latest) = latest_track_key().lock() {
@@ -207,10 +266,16 @@ pub fn spawn_lyrics_lookup(
         .stack_size(256 * 1024)
         .spawn(move || {
             let _inflight = InFlightGuard(guard_key);
+            thread::sleep(DEBOUNCE_DELAY);
+            let Some(effective_dur_sec) =
+                wait_for_duration_sec(duration_sec, &latest_duration_ms, &track_key)
+            else {
+                return;
+            };
             let cache = Storage::open_default();
             if let Some(ref db) = cache {
                 if let Some(hit) = db.get_lyrics(&track_key) {
-                    if !hit.trim().is_empty() {
+                    if validate_lrc_for_duration(&hit, effective_dur_sec) {
                         on_ready(track_key, hit);
                         return;
                     }
@@ -223,14 +288,12 @@ pub fn spawn_lyrics_lookup(
                     return;
                 }
             }
-            thread::sleep(DEBOUNCE_DELAY);
-            if latest_track_key().lock().is_ok_and(|k| *k != track_key) {
-                return;
-            }
-            match fetch_lrclib_synced(&title, &artist, duration_sec) {
+            match fetch_lrclib_synced(&title, &artist, effective_dur_sec) {
                 FetchOutcome::Found(fetched) => {
-                    if let Some(ref db) = cache {
-                        db.put_lyrics(&track_key, &fetched);
+                    if effective_dur_sec > 0 && validate_lrc_for_duration(&fetched, effective_dur_sec) {
+                        if let Some(ref db) = cache {
+                            db.put_lyrics(&track_key, &fetched);
+                        }
                     }
                     on_ready(track_key, fetched);
                 }
@@ -268,5 +331,16 @@ mod tests {
         assert!(pick_best_search_lyric(low_json, "Nutshell", "Alice in Chains", 260).is_none());
         let unicode_json = r#"[{"trackName":"Corazón","artistName":"José","duration":200.0,"syncedLyrics":"[00:01.00] Sí"}]"#;
         assert_eq!(pick_best_search_lyric(unicode_json, "CORAZÓN", "JOSÉ", 200).as_deref(), Some("[00:01.00] Sí"));
+        // Rejects candidates differing by > 15 s even if title and artist match exactly.
+        let wrong_dur = r#"[{"trackName":"Nutshell","artistName":"Alice in Chains","duration":285.0,"syncedLyrics":"[00:01.00] Live"}]"#;
+        assert!(pick_best_search_lyric(wrong_dur, "Nutshell", "Alice in Chains", 260).is_none());
+    }
+
+    #[test]
+    fn validates_lrc_timestamps_against_track_duration() {
+        assert!(validate_lrc_for_duration("[00:10.00]Hi\n[03:20.00]Bye", 200));
+        assert!(!validate_lrc_for_duration("[00:10.00]Hi\n[04:20.00]WayPast", 200));
+        assert!(!validate_lrc_for_duration("[00:10.00]\n", 200));
+        assert!(validate_lrc_for_duration("[00:10.00]UnknownLen", 0));
     }
 }

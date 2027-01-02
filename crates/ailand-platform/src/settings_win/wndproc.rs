@@ -98,7 +98,7 @@ pub(super) unsafe extern "system" fn settings_wnd_proc(
                     let x = (lparam.0 & 0xFFFF) as i16 as f32 / st.scale;
                     let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / st.scale;
                     let hit = hit_test_settings(
-                        st.section, st.profiles.len(), st.displays_scroll, st.hotkey_scroll, st.integrations_scroll, x, y,
+                        st.section, st.profiles.len(), st.displays_scroll, st.hotkey_scroll, st.integrations_scroll, st.update.available_version.is_some(), x, y,
                     );
                     if hit != st.hover_id {
                         st.hover_id = hit;
@@ -147,7 +147,7 @@ pub(super) unsafe extern "system" fn settings_wnd_proc(
                     let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / st.scale;
                     if y < 52.0
                         && hit_test_settings(
-                            st.section, st.profiles.len(), st.displays_scroll, st.hotkey_scroll, st.integrations_scroll, x, y,
+                            st.section, st.profiles.len(), st.displays_scroll, st.hotkey_scroll, st.integrations_scroll, st.update.available_version.is_some(), x, y,
                         )
                         .is_none()
                     {
@@ -161,7 +161,7 @@ pub(super) unsafe extern "system" fn settings_wnd_proc(
                     let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / st.scale;
                     let mut post = PostAct::None;
                     if let Some(act) = hit_test_settings(
-                        st.section, st.profiles.len(), st.displays_scroll, st.hotkey_scroll, st.integrations_scroll, x, y,
+                        st.section, st.profiles.len(), st.displays_scroll, st.hotkey_scroll, st.integrations_scroll, st.update.available_version.is_some(), x, y,
                     ) {
                         match act {
                             SettingsAction::Close => {

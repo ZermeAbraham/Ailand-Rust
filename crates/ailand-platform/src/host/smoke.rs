@@ -47,6 +47,8 @@ pub(super) fn synthetic_media_snapshot() -> MediaSnapshot {
         source_app_id: "Spotify.exe".into(),
         position_ms: 42_000,
         duration_ms: 229_000,
+        timeline_seq: 1,
+        playback_rate: 1.0,
         aura_color: aura,
         aura_palette: palette,
         aura_wash: wash,

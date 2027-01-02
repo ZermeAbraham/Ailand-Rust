@@ -126,6 +126,11 @@ pub(crate) fn system_update_btn_rect() -> RectF {
     RectF::new(24.0, SETTINGS_WIN_H - 78.0, 174.0, 26.0)
 }
 
+#[inline]
+pub(crate) fn system_install_update_btn_rect() -> RectF {
+    RectF::new(208.0, SETTINGS_WIN_H - 78.0, 206.0, 26.0)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn hit_test_settings(
     section: SettingsSection,
@@ -133,6 +138,7 @@ pub fn hit_test_settings(
     displays_scroll: usize,
     hotkey_scroll: usize,
     integrations_scroll: usize,
+    update_available: bool,
     px: f32,
     py: f32,
 ) -> Option<SettingsAction> {
@@ -244,6 +250,9 @@ pub fn hit_test_settings(
             if system_update_btn_rect().contains(px, py) {
                 return Some(SettingsAction::CheckUpdates);
             }
+            if update_available && system_install_update_btn_rect().contains(px, py) {
+                return Some(SettingsAction::InstallUpdate);
+            }
         }
     }
     None
@@ -266,6 +275,7 @@ mod tests {
                 0,
                 0,
                 0,
+                false,
                 btn.x - 1.0,
                 btn.center_y(),
             );
@@ -277,6 +287,7 @@ mod tests {
                 0,
                 0,
                 0,
+                false,
                 tog.center_x(),
                 tog.center_y(),
             )
@@ -288,7 +299,7 @@ mod tests {
     fn modules_has_no_duplicate_discord_toggle() {
         let tog5 = row_toggle_rect(5);
         assert_eq!(
-            hit_test_settings(SettingsSection::Modules, 0, 0, 0, 0, tog5.center_x(), tog5.center_y()),
+            hit_test_settings(SettingsSection::Modules, 0, 0, 0, 0, false, tog5.center_x(), tog5.center_y()),
             None
         );
     }
@@ -298,11 +309,11 @@ mod tests {
         let pr0 = display_profile_rects(0);
         let pr3 = display_profile_rects(3);
         assert_eq!(
-            hit_test_settings(SettingsSection::Displays, 6, 2, 0, 0, pr0.apply.center_x(), pr0.apply.center_y()),
+            hit_test_settings(SettingsSection::Displays, 6, 2, 0, 0, false, pr0.apply.center_x(), pr0.apply.center_y()),
             Some(SettingsAction::ApplyProfile(2))
         );
         assert_eq!(
-            hit_test_settings(SettingsSection::Displays, 6, 2, 0, 0, pr3.apply.center_x(), pr3.apply.center_y()),
+            hit_test_settings(SettingsSection::Displays, 6, 2, 0, 0, false, pr3.apply.center_x(), pr3.apply.center_y()),
             Some(SettingsAction::ApplyProfile(5))
         );
     }
@@ -312,12 +323,21 @@ mod tests {
         let t0 = system_toggle_rect(0);
         let t1 = system_toggle_rect(1);
         assert_eq!(
-            hit_test_settings(SettingsSection::System, 0, 0, 0, 0, t0.center_x(), t0.center_y()),
+            hit_test_settings(SettingsSection::System, 0, 0, 0, 0, false, t0.center_x(), t0.center_y()),
             Some(SettingsAction::ToggleStartWithWindows)
         );
         assert_eq!(
-            hit_test_settings(SettingsSection::System, 0, 0, 0, 0, t1.center_x(), t1.center_y()),
+            hit_test_settings(SettingsSection::System, 0, 0, 0, 0, false, t1.center_x(), t1.center_y()),
             Some(SettingsAction::ToggleEcoMode)
+        );
+        let inst = system_install_update_btn_rect();
+        assert_eq!(
+            hit_test_settings(SettingsSection::System, 0, 0, 0, 0, false, inst.center_x(), inst.center_y()),
+            None
+        );
+        assert_eq!(
+            hit_test_settings(SettingsSection::System, 0, 0, 0, 0, true, inst.center_x(), inst.center_y()),
+            Some(SettingsAction::InstallUpdate)
         );
         let last_info = system_info_row_rect(4);
         assert!(last_info.bottom() < system_update_btn_rect().y);
@@ -328,54 +348,54 @@ mod tests {
         let sc = 16; // rows 16..=21 visible as vis 0..=5
         let (preset_r, url_r) = integrations_layout::integ_vault_server_rects(2);
         assert_eq!(
-            hit_test_settings(SettingsSection::Integrations, 0, 0, 0, sc, preset_r.center_x(), preset_r.center_y()),
+            hit_test_settings(SettingsSection::Integrations, 0, 0, 0, sc, false, preset_r.center_x(), preset_r.center_y()),
             Some(SettingsAction::CycleVaultServerPreset)
         );
         assert_eq!(
-            hit_test_settings(SettingsSection::Integrations, 0, 0, 0, sc, url_r.center_x(), url_r.center_y()),
+            hit_test_settings(SettingsSection::Integrations, 0, 0, 0, sc, false, url_r.center_x(), url_r.center_y()),
             Some(SettingsAction::FocusTextField(super::super::SettingsTextField::VaultServerUrl))
         );
         let (email_r, pass_r, eye_r) = integrations_layout::integ_vault_cred_rects(3);
         assert_eq!(
-            hit_test_settings(SettingsSection::Integrations, 0, 0, 0, sc, email_r.center_x(), email_r.center_y()),
+            hit_test_settings(SettingsSection::Integrations, 0, 0, 0, sc, false, email_r.center_x(), email_r.center_y()),
             Some(SettingsAction::FocusTextField(super::super::SettingsTextField::VaultEmail))
         );
         assert_eq!(
-            hit_test_settings(SettingsSection::Integrations, 0, 0, 0, sc, pass_r.center_x(), pass_r.center_y()),
+            hit_test_settings(SettingsSection::Integrations, 0, 0, 0, sc, false, pass_r.center_x(), pass_r.center_y()),
             Some(SettingsAction::FocusTextField(super::super::SettingsTextField::VaultMasterPassword))
         );
         assert_eq!(
-            hit_test_settings(SettingsSection::Integrations, 0, 0, 0, sc, eye_r.center_x(), eye_r.center_y()),
+            hit_test_settings(SettingsSection::Integrations, 0, 0, 0, sc, false, eye_r.center_x(), eye_r.center_y()),
             Some(SettingsAction::ToggleVaultShowPassword)
         );
         let (code_r, email_btn, connect_btn, out_btn) = integrations_layout::integ_vault_auth_rects(4);
         assert_eq!(
-            hit_test_settings(SettingsSection::Integrations, 0, 0, 0, sc, code_r.center_x(), code_r.center_y()),
+            hit_test_settings(SettingsSection::Integrations, 0, 0, 0, sc, false, code_r.center_x(), code_r.center_y()),
             Some(SettingsAction::FocusTextField(super::super::SettingsTextField::VaultTwoFactorCode))
         );
         assert_eq!(
-            hit_test_settings(SettingsSection::Integrations, 0, 0, 0, sc, email_btn.center_x(), email_btn.center_y()),
+            hit_test_settings(SettingsSection::Integrations, 0, 0, 0, sc, false, email_btn.center_x(), email_btn.center_y()),
             Some(SettingsAction::VaultSendEmail2fa)
         );
         assert_eq!(
-            hit_test_settings(SettingsSection::Integrations, 0, 0, 0, sc, connect_btn.center_x(), connect_btn.center_y()),
+            hit_test_settings(SettingsSection::Integrations, 0, 0, 0, sc, false, connect_btn.center_x(), connect_btn.center_y()),
             Some(SettingsAction::VaultConnect)
         );
         assert_eq!(
-            hit_test_settings(SettingsSection::Integrations, 0, 0, 0, sc, out_btn.center_x(), out_btn.center_y()),
+            hit_test_settings(SettingsSection::Integrations, 0, 0, 0, sc, false, out_btn.center_x(), out_btn.center_y()),
             Some(SettingsAction::VaultDisconnect)
         );
         let (id_r, sec_r, btn_r) = integrations_layout::integ_vault_api_rects(5);
         assert_eq!(
-            hit_test_settings(SettingsSection::Integrations, 0, 0, 0, sc, id_r.center_x(), id_r.center_y()),
+            hit_test_settings(SettingsSection::Integrations, 0, 0, 0, sc, false, id_r.center_x(), id_r.center_y()),
             Some(SettingsAction::FocusTextField(super::super::SettingsTextField::VaultApiClientId))
         );
         assert_eq!(
-            hit_test_settings(SettingsSection::Integrations, 0, 0, 0, sc, sec_r.center_x(), sec_r.center_y()),
+            hit_test_settings(SettingsSection::Integrations, 0, 0, 0, sc, false, sec_r.center_x(), sec_r.center_y()),
             Some(SettingsAction::FocusTextField(super::super::SettingsTextField::VaultApiClientSecret))
         );
         assert_eq!(
-            hit_test_settings(SettingsSection::Integrations, 0, 0, 0, sc, btn_r.center_x(), btn_r.center_y()),
+            hit_test_settings(SettingsSection::Integrations, 0, 0, 0, sc, false, btn_r.center_x(), btn_r.center_y()),
             Some(SettingsAction::VaultConnectApiKey)
         );
     }

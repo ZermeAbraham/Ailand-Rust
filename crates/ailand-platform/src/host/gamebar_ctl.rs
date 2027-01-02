@@ -8,15 +8,15 @@ use ailand_gaming::{
 };
 use ailand_render::GameBarHit;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::UI::WindowsAndMessaging::{
-    GetWindowLongPtrW, PostMessageW, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_EXSTYLE,
-    HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SW_SHOWNOACTIVATE, WS_EX_NOACTIVATE,
-};
+use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, ShowWindow, SW_SHOWNOACTIVATE};
 
 use crate::telemetry::local_time_hhmm;
 
-use super::{AppState, AsyncToast, WM_APP_ASYNC_TOAST};
+use super::modal_focus::{
+    register_modal_esc_hotkey, request_deferred_foreground, set_modal_activatable,
+    unregister_modal_esc_hotkey, ModalKind,
+};
+use super::{AppState, AsyncToast, WM_APP_ASYNC_TOAST, WM_APP_MODAL_FOCUS};
 
 const VK_ESCAPE: usize = 0x1B;
 const VK_RETURN: usize = 0x0D;
@@ -83,23 +83,11 @@ impl AppState {
             });
         }
 
-        self.gamebar_was_active = false;
-        self.gamebar_ignore_deactivate_until = None;
+        self.modal_focus.begin(ModalKind::GameBar, std::time::Instant::now());
         self.transition_to(IslandState::GameBar);
-        unsafe {
-            let ex = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE);
-            SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, ex & !(WS_EX_NOACTIVATE.0 as isize));
-            let _ = SetWindowPos(
-                self.hwnd,
-                Some(HWND_TOPMOST),
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED,
-            );
-        }
-        super::quick_ask_ctl::force_foreground_hwnd(self.hwnd);
+        set_modal_activatable(self.hwnd, true);
+        self.gamebar_esc_hotkey_ok = register_modal_esc_hotkey(self.hwnd);
+        request_deferred_foreground(self.hwnd, WM_APP_MODAL_FOCUS);
         if let Some(ref mut gp) = self.gamepad {
             gp.reset_nav_edges();
         }
@@ -115,26 +103,15 @@ impl AppState {
         if let Some(ref svc) = self.discord_service {
             svc.send(ailand_gaming::DiscordCmd::SetTabVisible(false));
         }
-        self.gamebar_was_active = false;
-        self.gamebar_ignore_deactivate_until = None;
+        self.modal_focus.reset();
+        self.gamebar_esc_hotkey_ok = false;
+        unregister_modal_esc_hotkey(self.hwnd);
         self.model.release_gamebar_resources();
         self.render.clear_game_covers();
         self.render.trim_idle();
         crate::memory::compact_heaps();
         self.pending_post_lazy_trim = true;
-        unsafe {
-            let ex = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE);
-            SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, ex | (WS_EX_NOACTIVATE.0 as isize));
-            let _ = SetWindowPos(
-                self.hwnd,
-                None,
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-            );
-        }
+        set_modal_activatable(self.hwnd, false);
         self.sync_gp_combo_timer();
         self.arm_idle_trim();
     }

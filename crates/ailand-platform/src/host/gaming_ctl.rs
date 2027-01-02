@@ -103,15 +103,10 @@ impl AppState {
             .gamepad
             .as_ref()
             .is_some_and(GamepadInput::has_any_connected);
-        let in_game = self.model.in_game_hidden
-            || self.guard_attached_game.is_some()
-            || self
-                .game_tracker
-                .as_ref()
-                .is_some_and(|gt| matches!(gt.current_state(), ForegroundKind::Game(_)));
+        // Active both on desktop and inside games when >=1 controller is connected;
+        // 0 timers / 0% CPU when 0 controllers are connected.
         let want = self.model.settings.mod_gaming
             && connected
-            && in_game
             && self.model.state != IslandState::GameBar;
         self.set_gp_combo_timer(want);
     }
@@ -355,9 +350,25 @@ impl AppState {
     }
 
     pub(super) fn on_gamepad_combo_tick(&mut self) {
-        if self.model.state != IslandState::GameBar {
-            let triggered = self.gamepad.as_mut().is_some_and(GamepadInput::poll_combo);
-            if triggered {
+        if self.model.state == IslandState::GameBar {
+            return;
+        }
+        let Some(ref mut gp) = self.gamepad else {
+            self.set_gp_combo_timer(false);
+            return;
+        };
+        let triggered = gp.poll_combo();
+        let still_connected = gp.has_any_connected();
+        if !still_connected {
+            self.sync_gp_combo_timer();
+        }
+        if triggered {
+            let now = Instant::now();
+            let cooled = self
+                .last_raw_home
+                .is_none_or(|t| now.duration_since(t) >= Duration::from_millis(350));
+            if cooled {
+                self.last_raw_home = Some(now);
                 self.open_gamebar(GameBarTab::Utilities);
             }
         }

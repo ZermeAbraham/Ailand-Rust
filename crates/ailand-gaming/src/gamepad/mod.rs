@@ -119,21 +119,22 @@ impl GamepadInput {
     }
 
     pub fn rescan_and_diff(&mut self) -> Vec<ControllerEvent> {
+        let mut sony_barrier_ok = true;
         if let Some(ref s) = self.sony {
             for dev in &s.devices {
                 dev.cancel_pending_io();
             }
-            if !self.haptics.stop_and_barrier() {
-                // Worker is still finishing a stalled BT write; keep existing Sony handles alive
-                // instead of risking use-after-close.
-                return Vec::new();
-            }
+            // Keep existing Sony handles alive if the worker stalls on a dead BT write,
+            // but NEVER abort discovering generic HID (e.g. GameSir) or XInput devices.
+            sony_barrier_ok = self.haptics.stop_and_barrier();
         }
         if has_any_hid_gamepad_raw() {
-            if let Some(ref mut s) = self.sony {
-                s.rescan();
-            } else {
-                self.sony = SonyHidBackend::try_load();
+            if sony_barrier_ok {
+                if let Some(ref mut s) = self.sony {
+                    s.rescan();
+                } else {
+                    self.sony = SonyHidBackend::try_load();
+                }
             }
             if let Some(ref mut g) = self.generic {
                 g.rescan();
@@ -142,7 +143,9 @@ impl GamepadInput {
             }
         } else {
             // Unload `setupapi.dll`/`hid.dll` when no HID gamepad is attached.
-            self.sony = None;
+            if sony_barrier_ok {
+                self.sony = None;
+            }
             self.generic = None;
         }
         let now = self.current_snapshots();

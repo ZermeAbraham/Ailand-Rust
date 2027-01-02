@@ -23,8 +23,9 @@ use crate::tray::{show_context_menu, TrayIcon, CMD_TOGGLE_EXPAND, WM_APP_TRAY};
 use super::{
     AppState, WM_APP_ASYNC_TOAST, WM_APP_BT_BATTERY, WM_APP_CLIP_CAPTURED, WM_APP_DISCORD,
     WM_APP_DND, WM_APP_DOWNLOAD, WM_APP_GAME_STATE, WM_APP_IMAP, WM_APP_LAUNCH, WM_APP_MEDIA,
-    WM_APP_NOTIFICATION, WM_APP_OSD, WM_APP_PRIVACY, WM_APP_QUICK_ASK, WM_APP_SCREENSHOT,
-    WM_APP_SETTINGS, WM_APP_SMOOTH_BRIDGE, WM_APP_STEAM_DL, WM_APP_VAULT, WM_APP_WEATHER,
+    WM_APP_MODAL_FOCUS, WM_APP_NOTIFICATION, WM_APP_OSD, WM_APP_PRIVACY, WM_APP_QUICK_ASK,
+    WM_APP_SCREENSHOT, WM_APP_SETTINGS, WM_APP_SMOOTH_BRIDGE, WM_APP_STEAM_DL, WM_APP_VAULT,
+    WM_APP_WEATHER,
 };
 
 const WM_ACTIVATE_MSG: u32 = 0x0006;
@@ -183,6 +184,34 @@ unsafe extern "system" fn wnd_proc(
             };
         }
 
+        // Deferred modal focus MUST run with zero `RefCell` borrow active so synchronous
+        // `WM_ACTIVATE (WA_ACTIVE)` updates `modal_focus.was_activated` reliably.
+        if msg == WM_APP_MODAL_FOCUS {
+            let kind = {
+                let Ok(app) = cell.try_borrow() else {
+                    return LRESULT(0);
+                };
+                match app.model.state {
+                    IslandState::GameBar => Some(super::modal_focus::ModalKind::GameBar),
+                    IslandState::QuickAsk => Some(super::modal_focus::ModalKind::QuickAsk),
+                    _ => None,
+                }
+            };
+            let Some(kind) = kind else {
+                return LRESULT(0);
+            };
+            let got_fg = super::modal_focus::force_foreground_hwnd(hwnd);
+            if let Ok(mut app) = cell.try_borrow_mut() {
+                if got_fg || super::modal_focus::is_foreground_hwnd(hwnd) {
+                    app.modal_focus.mark_activated(kind);
+                } else if app.modal_focus.can_retry_focus() {
+                    app.modal_focus.record_retry();
+                    super::modal_focus::request_deferred_foreground(hwnd, WM_APP_MODAL_FOCUS);
+                }
+            }
+            return LRESULT(0);
+        }
+
         // Prevent aliased `&mut` UB when synchronous Win32 APIs (SetWindowPos, SetForegroundWindow,
         // ReleaseCapture) re-enter `wnd_proc` on the same thread stack.
         let Ok(mut app_guard) = cell.try_borrow_mut() else {
@@ -192,24 +221,27 @@ unsafe extern "system" fn wnd_proc(
         match msg {
             WM_ACTIVATE_MSG => {
                 let active_state = wparam.0 & 0xFFFF;
+                let now = std::time::Instant::now();
                 if active_state != 0 {
-                    if app.model.state == IslandState::QuickAsk {
-                        app.quick_ask_was_active = true;
-                    } else if app.model.state == IslandState::GameBar {
-                        app.gamebar_was_active = true;
+                    match app.model.state {
+                        IslandState::QuickAsk => {
+                            app.modal_focus.mark_activated(super::modal_focus::ModalKind::QuickAsk);
+                        }
+                        IslandState::GameBar => {
+                            app.modal_focus.mark_activated(super::modal_focus::ModalKind::GameBar);
+                        }
+                        _ => {}
                     }
                 } else if app.model.state == IslandState::QuickAsk
-                    && app.quick_ask_was_active
                     && app
-                        .quick_ask_opened_at
-                        .is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(350))
+                        .modal_focus
+                        .should_dismiss_on_deactivate(super::modal_focus::ModalKind::QuickAsk, now)
                 {
                     app.close_quick_ask();
                 } else if app.model.state == IslandState::GameBar
-                    && app.gamebar_was_active
                     && app
-                        .gamebar_ignore_deactivate_until
-                        .is_none_or(|t| std::time::Instant::now() >= t)
+                        .modal_focus
+                        .should_dismiss_on_deactivate(super::modal_focus::ModalKind::GameBar, now)
                 {
                     app.close_gamebar();
                 } else if app.model.clipboard_search_active {

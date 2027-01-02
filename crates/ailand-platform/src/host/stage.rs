@@ -88,7 +88,7 @@ impl AppState {
             self.discord_toast_mode = 0;
             if self.model.settings.game_mode_hide_island {
                 let in_game = self.game_tracker.as_ref().is_some_and(|gt| {
-                    matches!(gt.current_state(), ailand_gaming::ForegroundKind::Game(_))
+                    matches!(gt.recheck_foreground(), ailand_gaming::ForegroundKind::Game(_))
                 });
                 if in_game {
                     self.hide_island_for_game();
@@ -329,6 +329,8 @@ impl AppState {
                         self.push_settings_update("Ciudad no encontrada en Open-Meteo".into());
                     }
                 }
+                AsyncToast::UpdateCheckReady(res) => self.on_update_check_ready(res),
+                AsyncToast::UpdateStaged(res) => self.on_update_staged(res),
             }
         }
     }

@@ -10,7 +10,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::services::unregister_device_notifications;
 
-use super::quick_ask_ctl::HOTKEY_QUICK_ASK_ESC;
+use super::modal_focus::HOTKEY_MODAL_ESC;
 use super::wndproc::{ailand_guard_msg, ailand_wake_msg, taskbar_created_msg};
 use super::AppState;
 
@@ -73,7 +73,7 @@ impl AppState {
         }
         self.unregister_hotkeys();
         unsafe {
-            let _ = UnregisterHotKey(Some(hwnd), HOTKEY_QUICK_ASK_ESC);
+            let _ = UnregisterHotKey(Some(hwnd), HOTKEY_MODAL_ESC);
         }
         self.disable_productivity_hooks();
         self.on_vault_clip_clear_tick();

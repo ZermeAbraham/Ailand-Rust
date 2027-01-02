@@ -117,7 +117,6 @@ impl AppState {
             self.sync_media_timer();
             return;
         }
-        self.model.playback_elapsed_sec += dt.clamp(0.0, 0.75);
 
         let waves_on = self.model.effective_audio_waves();
         let visual_wave_visible = waves_on
@@ -211,8 +210,7 @@ impl AppState {
             ExpandedAction::MediaSeek(permille) => {
                 if self.model.media.duration_ms > 0 {
                     let pos_ms = (permille as u64 * self.model.media.duration_ms) / 1000;
-                    self.model.playback_anchor_ms = pos_ms;
-                    self.model.playback_elapsed_sec = 0.0;
+                    self.model.playback_clock.seek(pos_ms, Instant::now());
                     if let Some(svc) = &self.media_service {
                         svc.send_command(MediaCommand::Seek(pos_ms));
                     }

@@ -3,12 +3,11 @@
 mod device;
 pub(super) mod hid_api;
 
+use std::collections::HashSet;
 use std::ptr;
 
 use windows::core::{GUID, PCWSTR};
-use windows::Win32::Foundation::{
-    CloseHandle, GetLastError, GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE,
-};
+use windows::Win32::Foundation::{CloseHandle, GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE};
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_OVERLAPPED, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
@@ -17,7 +16,7 @@ use windows::Win32::System::Threading::CreateEventW;
 
 use super::parser::UnifiedGamepadInput;
 use super::ControllerSnapshot;
-use device::SonyHidDevice;
+use device::{probe_sony_bt_feature, SonyHidDevice};
 pub(super) use device::write_sony_rumble;
 use hid_api::{HidApi, HiddAttributes, HidpCaps, SpDeviceInterfaceData};
 
@@ -39,6 +38,52 @@ pub(super) struct SonyHidBackend {
     pub(super) devices: Vec<SonyHidDevice>,
 }
 
+fn enumerate_sony_interface_paths(api: &HidApi) -> Vec<(String, Vec<u16>)> {
+    let mut out = Vec::new();
+    unsafe {
+        let mut guid = GUID::default();
+        (api.get_hid_guid)(&mut guid);
+        let h_info = (api.get_class_devs)(
+            &guid,
+            PCWSTR::null(),
+            ptr::null_mut(),
+            DIGCF_PRESENT | DIGCF_DEVICEINTERFACE,
+        );
+        if h_info == INVALID_HANDLE_VALUE || h_info.0.is_null() {
+            return out;
+        }
+        let mut idx = 0u32;
+        let mut iface = SpDeviceInterfaceData {
+            cb_size: std::mem::size_of::<SpDeviceInterfaceData>() as u32,
+            ..Default::default()
+        };
+        while (api.enum_ifaces)(h_info, ptr::null(), &guid, idx, &mut iface) != 0 {
+            idx += 1;
+            let mut req = 0u32;
+            let _ = (api.get_detail)(h_info, &iface, ptr::null_mut(), 0, &mut req, ptr::null_mut());
+            if req <= 4 { continue; }
+            let mut buf = vec![0u8; req as usize];
+            let cb_detail: u32 = if cfg!(target_pointer_width = "64") { 8 } else { 6 };
+            buf[0..4].copy_from_slice(&cb_detail.to_le_bytes());
+            if (api.get_detail)(h_info, &iface, buf.as_mut_ptr().cast(), req, ptr::null_mut(), ptr::null_mut()) == 0 {
+                continue;
+            }
+            let path_u16: Vec<u16> = buf[4..].as_chunks::<2>().0.iter()
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .take_while(|&w| w != 0)
+                .collect();
+            let low = String::from_utf16_lossy(&path_u16).to_ascii_lowercase();
+            if low.contains("054c")
+                && (low.contains("0ce6") || low.contains("0df2") || low.contains("05c4") || low.contains("09cc"))
+            {
+                out.push((low, path_u16));
+            }
+        }
+        let _ = (api.destroy_list)(h_info);
+    }
+    out
+}
+
 impl SonyHidBackend {
     pub(super) fn try_load() -> Option<Self> {
         let api = HidApi::try_load()?;
@@ -48,44 +93,12 @@ impl SonyHidBackend {
     }
 
     pub(super) fn rescan(&mut self) {
-        self.devices.retain_mut(|d| d.is_alive(&self.api));
+        let enumerated = enumerate_sony_interface_paths(&self.api);
+        let present_paths: HashSet<String> = enumerated.iter().map(|(low, _)| low.clone()).collect();
+        self.devices.retain_mut(|d| d.is_alive(&self.api, &present_paths));
         unsafe {
-            let mut guid = GUID::default();
-            (self.api.get_hid_guid)(&mut guid);
-            let h_info = (self.api.get_class_devs)(
-                &guid,
-                PCWSTR::null(),
-                ptr::null_mut(),
-                DIGCF_PRESENT | DIGCF_DEVICEINTERFACE,
-            );
-            if h_info == INVALID_HANDLE_VALUE || h_info.0.is_null() {
-                return;
-            }
-            let mut idx = 0u32;
-            let mut iface = SpDeviceInterfaceData {
-                cb_size: std::mem::size_of::<SpDeviceInterfaceData>() as u32,
-                ..Default::default()
-            };
-            while (self.api.enum_ifaces)(h_info, ptr::null(), &guid, idx, &mut iface) != 0 {
-                idx += 1;
-                let mut req = 0u32;
-                let _ = (self.api.get_detail)(h_info, &iface, ptr::null_mut(), 0, &mut req, ptr::null_mut());
-                if req <= 4 { continue; }
-                let mut buf = vec![0u8; req as usize];
-                let cb_detail: u32 = if cfg!(target_pointer_width = "64") { 8 } else { 6 };
-                buf[0..4].copy_from_slice(&cb_detail.to_le_bytes());
-                if (self.api.get_detail)(h_info, &iface, buf.as_mut_ptr().cast(), req, ptr::null_mut(), ptr::null_mut()) == 0 {
-                    continue;
-                }
-                let path_u16: Vec<u16> = buf[4..].as_chunks::<2>().0.iter()
-                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
-                    .take_while(|&w| w != 0)
-                    .collect();
-                let low = String::from_utf16_lossy(&path_u16).to_ascii_lowercase();
-                if !low.contains("054c")
-                    || (!low.contains("0ce6") && !low.contains("0df2") && !low.contains("05c4") && !low.contains("09cc"))
-                    || self.devices.iter().any(|d| d.path_low == low)
-                {
+            for (low, path_u16) in enumerated {
+                if self.devices.iter().any(|d| d.path_low == low) {
                     continue;
                 }
                 let mut wide_path = path_u16;
@@ -135,26 +148,10 @@ impl SonyHidBackend {
                     continue;
                 }
                 let is_bt = caps.input_report_byte_length > 64 || low.contains("{00001124-") || low.contains("bthenum");
-                if is_bt {
-                    // Exact feature report lengths for DualSense (0x05 -> 41B) and DS4 (0x02 -> 37B).
-                    let exact_len = if is_dualsense { 41usize } else { 37usize };
-                    let mut feat = vec![0u8; exact_len];
-                    feat[0] = if is_dualsense { 0x05 } else { 0x02 };
-                    let mut ok = (self.api.get_feature)(h_dev, feat.as_mut_ptr().cast(), exact_len as u32);
-                    if ok == 0 && GetLastError().0 == 1784 && (caps.feature_report_byte_length as usize) > exact_len {
-                        let fb_len = caps.feature_report_byte_length as usize;
-                        feat.resize(fb_len, 0);
-                        feat[0] = if is_dualsense { 0x05 } else { 0x02 };
-                        ok = (self.api.get_feature)(h_dev, feat.as_mut_ptr().cast(), fb_len as u32);
-                    }
-                    if ok == 0 {
-                        let err = GetLastError().0;
-                        // Filter disconnected Bluetooth ghost PDOs (1167=NOT_CONNECTED, 31=GEN_FAILURE, 121=SEM_TIMEOUT).
-                        if matches!(err, 1167 | 31 | 121) {
-                            let _ = CloseHandle(h_dev);
-                            continue;
-                        }
-                    }
+                let feature_report_len = caps.feature_report_byte_length as usize;
+                if is_bt && !probe_sony_bt_feature(&self.api, h_dev, is_dualsense, feature_report_len) {
+                    let _ = CloseHandle(h_dev);
+                    continue;
                 }
                 let Ok(read_event) = CreateEventW(None, true, false, None) else {
                     let _ = CloseHandle(h_dev);
@@ -169,6 +166,7 @@ impl SonyHidBackend {
                     is_bt,
                     can_write,
                     output_len: caps.output_report_byte_length as usize,
+                    feature_report_len,
                     read_event,
                     read_ov: Box::new(OVERLAPPED::default()),
                     read_buf: vec![0u8; buf_len].into_boxed_slice(),
@@ -185,7 +183,6 @@ impl SonyHidBackend {
                     inserted.arm_read();
                 }
             }
-            let _ = (self.api.destroy_list)(h_info);
         }
     }
 

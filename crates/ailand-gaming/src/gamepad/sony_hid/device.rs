@@ -1,5 +1,6 @@
 //! Heap-pinned overlapped Sony HID device handle and rumble writer.
 
+use std::collections::HashSet;
 use std::ffi::c_void;
 
 use windows::Win32::Foundation::{
@@ -24,6 +25,7 @@ pub(in crate::gamepad) struct SonyHidDevice {
     pub is_bt: bool,
     pub can_write: bool,
     pub output_len: usize,
+    pub feature_report_len: usize,
     pub read_event: HANDLE,
     pub read_ov: Box<OVERLAPPED>,
     pub read_buf: Box<[u8]>,
@@ -153,8 +155,9 @@ impl SonyHidDevice {
         combined.or(self.last_input)
     }
 
-    pub(super) fn is_alive(&mut self, api: &HidApi) -> bool {
-        if self.disconnected {
+    pub(super) fn is_alive(&mut self, api: &HidApi, present_paths: &HashSet<String>) -> bool {
+        if self.disconnected || !present_paths.contains(&self.path_low) {
+            self.disconnected = true;
             return false;
         }
         let mut attrs = HiddAttributes { size: std::mem::size_of::<HiddAttributes>() as u32, ..Default::default() };
@@ -162,8 +165,39 @@ impl SonyHidDevice {
             self.disconnected = true;
             return false;
         }
+        if self.is_bt && !probe_sony_bt_feature(api, self.handle, self.is_dualsense, self.feature_report_len) {
+            self.disconnected = true;
+            return false;
+        }
         true
     }
+}
+
+/// Revalidates Bluetooth DualSense (`0x05` / 41B) or DS4 (`0x02` / 37B) feature report so
+/// phantom HidHide/Bluetooth PDOs are evicted even when `HidD_GetAttributes` still returns `TRUE`.
+pub(super) fn probe_sony_bt_feature(
+    api: &HidApi,
+    handle: HANDLE,
+    is_dualsense: bool,
+    feature_report_len: usize,
+) -> bool {
+    let exact_len = if is_dualsense { 41usize } else { 37usize };
+    let mut feat = vec![0u8; exact_len];
+    feat[0] = if is_dualsense { 0x05 } else { 0x02 };
+    let mut ok = unsafe { (api.get_feature)(handle, feat.as_mut_ptr().cast(), exact_len as u32) };
+    if ok == 0 && unsafe { GetLastError().0 } == 1784 && feature_report_len > exact_len {
+        feat.resize(feature_report_len, 0);
+        feat[0] = if is_dualsense { 0x05 } else { 0x02 };
+        ok = unsafe { (api.get_feature)(handle, feat.as_mut_ptr().cast(), feature_report_len as u32) };
+    }
+    if ok == 0 {
+        let err = unsafe { GetLastError().0 };
+        // 1167=NOT_CONNECTED, 31=GEN_FAILURE, 121=SEM_TIMEOUT, 1168=NOT_FOUND, 2=FILE_NOT_FOUND
+        if matches!(err, 1167 | 31 | 121 | 1168 | 2) {
+            return false;
+        }
+    }
+    true
 }
 
 impl Drop for SonyHidDevice {

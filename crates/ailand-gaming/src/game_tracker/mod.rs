@@ -2,7 +2,7 @@
 
 mod classify;
 
-use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicU32, AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, RECT, WPARAM};
@@ -13,6 +13,7 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Module32FirstW, Module32NextW, MODULEENTRY32W, TH32CS_SNAPMODULE,
     TH32CS_SNAPMODULE32,
 };
+use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::System::Threading::{
     GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, SetEvent, PROCESS_NAME_WIN32,
     PROCESS_QUERY_LIMITED_INFORMATION,
@@ -21,10 +22,10 @@ use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVE
 use windows::Win32::UI::Shell::{SHQueryUserNotificationState, QUNS_RUNNING_D3D_FULL_SCREEN};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetClassNameW, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect,
-    GetWindowThreadProcessId, IsWindowVisible, IsZoomed, PostMessageW, EVENT_OBJECT_NAMECHANGE,
-    EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART,
-    EVENT_SYSTEM_MOVESIZEEND, GWL_EXSTYLE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
-    WS_EX_TOOLWINDOW,
+    GetWindowThreadProcessId, IsWindowVisible, IsZoomed, PostMessageW, EVENT_OBJECT_LOCATIONCHANGE,
+    EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
+    EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND, GWL_EXSTYLE, WINEVENT_OUTOFCONTEXT,
+    WINEVENT_SKIPOWNPROCESS, WS_EX_TOOLWINDOW,
 };
 
 use classify::{classify_window_meta, DESKTOP_CLASSES};
@@ -36,10 +37,18 @@ pub enum ForegroundKind {
     Game(String),
 }
 
+const LOCATION_CHANGE_DEBOUNCE_MS: u64 = 120;
+
 static TARGET_HWND: AtomicIsize = AtomicIsize::new(0);
 static NOTIFY_MSG: AtomicU32 = AtomicU32::new(0);
 static FG_WAKE_EVENT: AtomicIsize = AtomicIsize::new(0);
+static LAST_LOC_EVAL_MS: AtomicU64 = AtomicU64::new(0);
 static CURRENT_KIND: Mutex<ForegroundKind> = Mutex::new(ForegroundKind::Normal);
+
+/// Pure debounce gate for high-frequency `EVENT_OBJECT_LOCATIONCHANGE` callbacks.
+fn should_eval_location_change(last_ms: u64, now_ms: u64, min_gap_ms: u64) -> bool {
+    last_ms == 0 || now_ms.saturating_sub(last_ms) >= min_gap_ms
+}
 
 /// Registers an optional kernel event handle to signal on every foreground window switch
 /// or foreground window title change (e.g. browser tab switch to a 2FA/login page).
@@ -223,12 +232,35 @@ unsafe extern "system" fn win_event_proc(
         }
         return;
     }
-    if matches!(event, EVENT_SYSTEM_FOREGROUND | EVENT_SYSTEM_MOVESIZEEND | EVENT_SYSTEM_MINIMIZEEND) {
+    if event == EVENT_OBJECT_LOCATIONCHANGE {
+        let fg = unsafe { GetForegroundWindow() };
+        if fg.0.is_null() || hwnd != fg {
+            return;
+        }
+        let now_ms = unsafe { GetTickCount64() };
+        let last_ms = LAST_LOC_EVAL_MS.load(Ordering::Relaxed);
+        if should_eval_location_change(last_ms, now_ms, LOCATION_CHANGE_DEBOUNCE_MS)
+            && LAST_LOC_EVAL_MS
+                .compare_exchange(last_ms, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
+            evaluate_and_notify(hwnd);
+        }
+        return;
+    }
+    if matches!(
+        event,
+        EVENT_SYSTEM_FOREGROUND
+            | EVENT_SYSTEM_MOVESIZEEND
+            | EVENT_SYSTEM_MINIMIZEEND
+            | EVENT_OBJECT_SHOW
+    ) {
         let fg = unsafe { GetForegroundWindow() };
         if fg.0.is_null() || hwnd != fg {
             return;
         }
         if event == EVENT_SYSTEM_FOREGROUND {
+            LAST_LOC_EVAL_MS.store(0, Ordering::Relaxed);
             signal_fg_wake_event();
         }
         evaluate_and_notify(hwnd);
@@ -247,7 +279,7 @@ impl GameTracker {
         TARGET_HWND.store(hwnd_raw, Ordering::Relaxed);
         NOTIFY_MSG.store(notify_msg, Ordering::Relaxed);
         let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
-        let mut hooks = Vec::with_capacity(5);
+        let mut hooks = Vec::with_capacity(7);
         unsafe {
             for (lo, hi) in [
                 (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
@@ -255,6 +287,8 @@ impl GameTracker {
                 (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZESTART),
                 (EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZEEND),
                 (EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_NAMECHANGE),
+                (EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW),
+                (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE),
             ] {
                 let h = SetWinEventHook(lo, hi, None, Some(win_event_proc), 0, 0, flags);
                 if !h.0.is_null() { hooks.push(h); }
@@ -268,6 +302,16 @@ impl GameTracker {
 
     pub fn current_state(&self) -> ForegroundKind {
         CURRENT_KIND.lock().map(|g| g.clone()).unwrap_or(ForegroundKind::Normal)
+    }
+
+    /// Re-evaluates the current foreground HWND synchronously (catches games that transitioned
+    /// from hidden/small to fullscreen after their initial `EVENT_SYSTEM_FOREGROUND`).
+    pub fn recheck_foreground(&self) -> ForegroundKind {
+        let fg = unsafe { GetForegroundWindow() };
+        if !fg.0.is_null() {
+            evaluate_and_notify(fg);
+        }
+        self.current_state()
     }
 
     pub fn current_game(&self) -> Option<String> {
@@ -285,8 +329,22 @@ impl Drop for GameTracker {
         }
         TARGET_HWND.store(0, Ordering::Relaxed);
         NOTIFY_MSG.store(0, Ordering::Relaxed);
+        LAST_LOC_EVAL_MS.store(0, Ordering::Relaxed);
         if let Ok(mut cur) = CURRENT_KIND.lock() {
             *cur = ForegroundKind::Normal;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn debounces_location_change_events() {
+        assert!(should_eval_location_change(0, 1000, 120));
+        assert!(!should_eval_location_change(1000, 1050, 120));
+        assert!(!should_eval_location_change(1000, 1119, 120));
+        assert!(should_eval_location_change(1000, 1120, 120));
     }
 }

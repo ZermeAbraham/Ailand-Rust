@@ -195,7 +195,8 @@ impl AppState {
 
     pub(super) fn handle_discord_gamebar_action(&mut self, hit: GameBarHit) {
         // Prevent transient focus steal (e.g. launching/joining Discord) from closing Game Bar.
-        self.gamebar_ignore_deactivate_until = Some(Instant::now() + Duration::from_secs(6));
+        self.modal_focus
+            .set_ignore_deactivate_until(Instant::now() + Duration::from_secs(6));
         match hit {
             GameBarHit::DiscordJoinLeave => self.discord_join_or_leave(),
             GameBarHit::DiscordMute => {

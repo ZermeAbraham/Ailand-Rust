@@ -9,45 +9,18 @@ use ailand_productivity::{
     search_local_shortcuts, spawn_prefetch_local_index, GeminiStreamEvent, ShelfService,
 };
 use ailand_render::QuickAskHitAction;
-use windows::Win32::Foundation::HWND;
-use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, GetKeyState, RegisterHotKey, SetFocus, UnregisterHotKey, HOT_KEY_MODIFIERS,
-    VK_CONTROL,
-};
-use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, BringWindowToTop, GetForegroundWindow, GetWindowLongPtrW,
-    GetWindowThreadProcessId, KillTimer, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, GWL_EXSTYLE, HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_SHOWNOACTIVATE, WS_EX_NOACTIVATE,
-};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, GetKeyState, VK_CONTROL};
+use windows::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer, ShowWindow, SW_SHOWNOACTIVATE};
 
+use super::modal_focus::{
+    register_modal_esc_hotkey, request_deferred_foreground, set_modal_activatable,
+    unregister_modal_esc_hotkey, ModalKind,
+};
 use super::timers::TIMER_QUICK_ASK_ESC;
-use super::AppState;
+use super::{AppState, WM_APP_MODAL_FOCUS};
 
 pub(super) const SECRET_GEMINI_KEY: &str = "gemini_api_key";
-pub(super) const HOTKEY_QUICK_ASK_ESC: i32 = 9901;
-const MOD_NOREPEAT: u32 = 0x4000;
 const QUICK_ASK_ESC_POLL_MS: u32 = 50; // Active ONLY while IslandState::QuickAsk is open (0 polling at idle).
-
-pub(super) fn force_foreground_hwnd(hwnd: HWND) {
-    unsafe {
-        let _ = AllowSetForegroundWindow(u32::MAX);
-        let fg = GetForegroundWindow();
-        let cur_tid = GetCurrentThreadId();
-        let fg_tid = GetWindowThreadProcessId(fg, None);
-        let attach = fg_tid != 0 && fg_tid != cur_tid;
-        if attach {
-            let _ = AttachThreadInput(cur_tid, fg_tid, true);
-        }
-        let _ = BringWindowToTop(hwnd);
-        let _ = SetForegroundWindow(hwnd);
-        let _ = SetFocus(Some(hwnd));
-        if attach {
-            let _ = AttachThreadInput(cur_tid, fg_tid, false);
-        }
-    }
-}
 const VK_BACK: usize = 0x08;
 const VK_RETURN: usize = 0x0D;
 const VK_ESCAPE: usize = 0x1B;
@@ -89,8 +62,7 @@ impl AppState {
         };
         let has_key = key.as_ref().is_some_and(|k| !k.trim().is_empty());
         self.quick_ask_api_key = key;
-        self.quick_ask_was_active = false;
-        self.quick_ask_opened_at = Some(std::time::Instant::now());
+        self.modal_focus.begin(ModalKind::QuickAsk, std::time::Instant::now());
         self.cancel_quick_ask_stream();
 
         self.model.quick_ask.reset();
@@ -100,29 +72,11 @@ impl AppState {
         spawn_prefetch_local_index();
         self.recompute_quick_ask_local();
 
-        // Transition/resize FIRST so SWP_NOACTIVATE never races foreground activation.
+        // Transition/resize FIRST and defer foreground activation outside the RefCell borrow.
         self.transition_to(IslandState::QuickAsk);
-        unsafe {
-            let ex = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE);
-            SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, ex & !(WS_EX_NOACTIVATE.0 as isize));
-            let _ = SetWindowPos(
-                self.hwnd,
-                Some(HWND_TOPMOST),
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED,
-            );
-            self.quick_ask_esc_hotkey_ok = RegisterHotKey(
-                Some(self.hwnd),
-                HOTKEY_QUICK_ASK_ESC,
-                HOT_KEY_MODIFIERS(MOD_NOREPEAT),
-                VK_ESCAPE as u32,
-            )
-            .is_ok();
-        }
-        force_foreground_hwnd(self.hwnd);
+        set_modal_activatable(self.hwnd, true);
+        self.quick_ask_esc_hotkey_ok = register_modal_esc_hotkey(self.hwnd);
+        request_deferred_foreground(self.hwnd, WM_APP_MODAL_FOCUS);
         // Clear any stale Esc press edge and arm fallback timer ONLY if RegisterHotKey(Esc) failed.
         let esc_st = unsafe { GetAsyncKeyState(VK_ESCAPE as i32) as u16 };
         self.quick_ask_esc_prev_down = (esc_st & 0x8000) != 0;
@@ -161,25 +115,12 @@ impl AppState {
         self.set_quick_ask_esc_timer(false);
         self.cancel_quick_ask_stream();
         self.quick_ask_api_key = None;
-        self.quick_ask_was_active = false;
-        self.quick_ask_opened_at = None;
+        self.modal_focus.reset();
         self.quick_ask_esc_hotkey_ok = false;
         self.quick_ask_esc_prev_down = false;
         self.model.release_quick_ask_resources();
-        unsafe {
-            let _ = UnregisterHotKey(Some(self.hwnd), HOTKEY_QUICK_ASK_ESC);
-            let ex = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE);
-            SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, ex | (WS_EX_NOACTIVATE.0 as isize));
-            let _ = SetWindowPos(
-                self.hwnd,
-                None,
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-            );
-        }
+        unregister_modal_esc_hotkey(self.hwnd);
+        set_modal_activatable(self.hwnd, false);
         self.render.trim_idle();
         crate::memory::compact_heaps();
         self.pending_post_lazy_trim = true;
@@ -323,7 +264,7 @@ impl AppState {
             QuickAskHitAction::Close => self.close_quick_ask(),
             QuickAskHitAction::AskGemini => {
                 self.start_quick_ask_gemini();
-                force_foreground_hwnd(self.hwnd);
+                request_deferred_foreground(self.hwnd, WM_APP_MODAL_FOCUS);
             }
             QuickAskHitAction::CopyResult => self.copy_quick_ask_result(),
             QuickAskHitAction::OpenLocal(idx) => {

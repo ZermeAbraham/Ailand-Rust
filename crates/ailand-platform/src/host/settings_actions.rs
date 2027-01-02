@@ -463,6 +463,11 @@ impl AppState {
                 self.spawn_check_updates();
                 status = "Buscando actualizaciones en GitHub Releases…".into();
             }
+            SettingsAction::InstallUpdate => {
+                persist = false;
+                self.spawn_install_pending_update();
+                status = self.updater_state.status_hint.clone();
+            }
             SettingsAction::Close
             | SettingsAction::Minimize
             | SettingsAction::SelectSection(_)

@@ -18,6 +18,7 @@ mod input;
 mod lifecycle;
 mod live_activity_ctl;
 mod media_ctl;
+mod modal_focus;
 mod osd_ctl;
 mod pointer_hook;
 mod privacy_ctl;
@@ -35,6 +36,7 @@ mod stage;
 mod system_ctl;
 mod timers;
 mod tools_ctl;
+mod updater_ctl;
 mod vault_ctl;
 mod weather_ctl;
 mod wheel;
@@ -94,6 +96,7 @@ pub(super) const WM_APP_PRIVACY: u32 = WM_APP + 19;
 pub(super) const WM_APP_OSD: u32 = WM_APP + 20;
 pub(super) const WM_APP_STEAM_DL: u32 = WM_APP + 21;
 pub(super) const WM_APP_VAULT: u32 = WM_APP + 22;
+pub(super) const WM_APP_MODAL_FOCUS: u32 = WM_APP + 23;
 
 pub(super) enum AsyncToast {
     Show {
@@ -118,6 +121,8 @@ pub(super) enum AsyncToast {
         thumbs: Vec<(i64, MediaArtwork)>,
     },
     WeatherCityResolved(Option<ailand_core::WeatherCity>),
+    UpdateCheckReady(std::result::Result<ailand_productivity::UpdateInfo, String>),
+    UpdateStaged(std::result::Result<(String, std::path::PathBuf), String>),
 }
 
 pub(super) struct AppState {
@@ -186,13 +191,11 @@ pub(super) struct AppState {
     pub(super) quick_ask_ai_rx: Option<Receiver<GeminiStreamEvent>>,
     pub(super) quick_ask_cancel: Option<Arc<GeminiCancel>>,
     pub(super) quick_ask_api_key: Option<String>,
-    pub(super) quick_ask_was_active: bool,
-    pub(super) quick_ask_opened_at: Option<Instant>,
+    pub(super) modal_focus: modal_focus::ModalFocusState,
     pub(super) quick_ask_esc_timer_active: bool,
     pub(super) quick_ask_esc_prev_down: bool,
     pub(super) quick_ask_esc_hotkey_ok: bool,
-    pub(super) gamebar_was_active: bool,
-    pub(super) gamebar_ignore_deactivate_until: Option<Instant>,
+    pub(super) gamebar_esc_hotkey_ok: bool,
     pub(super) screenshot_win: Option<ScreenshotWindow>,
     pub(super) screenshot_rx: Option<Receiver<ScreenshotEvent>>,
     pub(super) screenshot_tx: Option<mpsc::Sender<ScreenshotEvent>>,
@@ -201,6 +204,7 @@ pub(super) struct AppState {
     pub(super) zip_cancel: Arc<AtomicBool>,
     pub(super) zip_in_flight: Arc<AtomicBool>,
     pub(super) update_check_in_flight: Arc<AtomicBool>,
+    pub(super) updater_state: updater_ctl::UpdaterHostState,
     pub(super) imap_test_in_flight: Arc<AtomicBool>,
     pub(super) clip_capture_in_flight: Arc<AtomicBool>,
     pub(super) clip_capture_rx: Option<Receiver<Option<ailand_core::ClipboardItem>>>,
@@ -377,13 +381,11 @@ impl AppState {
             quick_ask_ai_rx: None,
             quick_ask_cancel: None,
             quick_ask_api_key: None,
-            quick_ask_was_active: false,
-            quick_ask_opened_at: None,
+            modal_focus: modal_focus::ModalFocusState::default(),
             quick_ask_esc_timer_active: false,
             quick_ask_esc_prev_down: false,
             quick_ask_esc_hotkey_ok: false,
-            gamebar_was_active: false,
-            gamebar_ignore_deactivate_until: None,
+            gamebar_esc_hotkey_ok: false,
             screenshot_win: None,
             screenshot_rx: None,
             screenshot_tx: None,
@@ -392,6 +394,7 @@ impl AppState {
             zip_cancel: Arc::new(AtomicBool::new(false)),
             zip_in_flight: Arc::new(AtomicBool::new(false)),
             update_check_in_flight: Arc::new(AtomicBool::new(false)),
+            updater_state: updater_ctl::UpdaterHostState::default(),
             imap_test_in_flight: Arc::new(AtomicBool::new(false)),
             clip_capture_in_flight: Arc::new(AtomicBool::new(false)),
             clip_capture_rx: None,

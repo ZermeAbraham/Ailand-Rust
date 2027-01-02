@@ -6,7 +6,7 @@ mod session;
 mod worker;
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -94,6 +94,8 @@ pub(super) fn run_smtc_loop(
     let mut last_wash: Option<MediaArtwork> = None;
     let mut last_lyrics_key = String::new();
     let mut last_playing = false;
+    let mut timeline_seq: u64 = 0;
+    let latest_duration_ms = Arc::new(AtomicU64::new(0));
 
     let mut refresh = |hooks: &mut Option<SessionHooks>, pinned: &mut Option<usize>| {
         if stop.load(Ordering::Acquire) {
@@ -150,22 +152,30 @@ pub(super) fn run_smtc_loop(
             last_wash = None;
             last_art_decode_at = None;
             late_art_attempts = 0;
+            latest_duration_ms.store(0, Ordering::Release);
+            timeline_seq = timeline_seq.wrapping_add(1).max(1);
             if last_playing {
                 last_playing = false;
                 on_playing(false);
             }
             if let Ok(mut g) = shared_snap.lock() {
-                *g = MediaSnapshot::default();
+                *g = MediaSnapshot { timeline_seq, ..Default::default() };
             }
             post_notify(hwnd_raw, notify_msg);
             return;
         };
 
-        let is_playing = sess
-            .GetPlaybackInfo()
-            .and_then(|p| p.PlaybackStatus())
+        let pb_info = sess.GetPlaybackInfo().ok();
+        let is_playing = pb_info
+            .as_ref()
+            .and_then(|p| p.PlaybackStatus().ok())
             .map(|st| st == PlaybackStatus::Playing)
             .unwrap_or(false);
+        let playback_rate = pb_info
+            .as_ref()
+            .and_then(|p| p.PlaybackRate().ok())
+            .and_then(|r| r.Value().ok())
+            .unwrap_or(1.0);
 
         let (position_ms, duration_ms) = sess
             .GetTimelineProperties()
@@ -206,6 +216,8 @@ pub(super) fn run_smtc_loop(
 
         let source_app_id = sess.SourceAppUserModelId().map(|s| s.to_string()).unwrap_or_default();
         let has_media = !title.trim().is_empty();
+        timeline_seq = timeline_seq.wrapping_add(1).max(1);
+        latest_duration_ms.store(duration_ms, Ordering::Release);
         let mut snap = MediaSnapshot {
             has_media,
             is_playing: has_media && is_playing,
@@ -215,6 +227,8 @@ pub(super) fn run_smtc_loop(
             source_app_id,
             position_ms,
             duration_ms,
+            timeline_seq,
+            playback_rate,
             session_count,
             active_session_idx,
             ..Default::default()
@@ -280,6 +294,7 @@ pub(super) fn run_smtc_loop(
                     snap.title.clone(),
                     snap.artist.clone(),
                     snap.duration_ms / 1000,
+                    Arc::clone(&latest_duration_ms),
                     move |k, lrc| {
                         let _ = tx_lyr.send(SmtcMsg::LyricsReady { track_key: k, lrc });
                     },

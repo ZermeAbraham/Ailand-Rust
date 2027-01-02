@@ -1,10 +1,9 @@
-//! Lazy Screenshot + WinRT OCR overlay controller and on-demand GitHub Releases updater check.
+//! Lazy Screenshot + WinRT OCR overlay controller.
 
 use std::sync::mpsc;
 
 use ailand_core::{HubTab, ToastKind};
 use ailand_gaming::write_clipboard_text_plain;
-use ailand_productivity::check_github_release;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, ShowWindow, SW_HIDE, SW_SHOWNOACTIVATE};
 
@@ -217,52 +216,6 @@ impl AppState {
                         });
                 }
             }
-        }
-    }
-
-    pub(super) fn spawn_check_updates(&self) {
-        if self
-            .update_check_in_flight
-            .compare_exchange(false, true, std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::Relaxed)
-            .is_err()
-        {
-            return;
-        }
-        let busy = std::sync::Arc::clone(&self.update_check_in_flight);
-        let busy_err = std::sync::Arc::clone(&self.update_check_in_flight);
-        let tx = self.async_tx.clone();
-        let hwnd_raw = self.hwnd.0 as isize;
-        let spawned = std::thread::Builder::new()
-            .name("ailand-updater".into())
-            .stack_size(256 * 1024)
-            .spawn(move || {
-                struct ResetGuard(std::sync::Arc<std::sync::atomic::AtomicBool>);
-                impl Drop for ResetGuard {
-                    fn drop(&mut self) {
-                        self.0.store(false, std::sync::atomic::Ordering::Release);
-                    }
-                }
-                let _g = ResetGuard(busy);
-                let (title, body) = match check_github_release() {
-                    Ok(info) if info.is_newer => (
-                        format!("Actualización {}", info.latest_version),
-                        format!("Actual: v{} · Disponible en GitHub Releases", info.current_version),
-                    ),
-                    Ok(info) => (
-                        "Al día".into(),
-                        format!("v{} (último release: {})", info.current_version, info.latest_version),
-                    ),
-                    Err(e) => ("Actualizaciones".into(), e),
-                };
-                let _ = tx.send(AsyncToast::Show { title, body, tv_state: None });
-                unsafe {
-                    let _ = PostMessageW(
-                        Some(HWND(hwnd_raw as *mut _)), WM_APP_ASYNC_TOAST, WPARAM(0), LPARAM(0),
-                    );
-                }
-            });
-        if spawned.is_err() {
-            busy_err.store(false, std::sync::atomic::Ordering::Release);
         }
     }
 }

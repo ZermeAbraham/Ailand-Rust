@@ -9,8 +9,8 @@ pub use layout::{hit_test_settings, settings_close_rect, settings_min_rect};
 pub(super) use layout::{
     appearance_theme_rect, display_profile_rects, displays_header_rects, general_row_rect,
     general_toggle_rect, hotkey_reset_rect, hotkey_row_rects, row_pill_rect, row_rect,
-    row_toggle_rect, settings_tab_rects, system_info_row_rect, system_row_rect,
-    system_toggle_rect, system_update_btn_rect, toggle_hit_rect,
+    row_toggle_rect, settings_tab_rects, system_info_row_rect, system_install_update_btn_rect,
+    system_row_rect, system_toggle_rect, system_update_btn_rect, toggle_hit_rect,
 };
 
 use ailand_core::{
@@ -34,6 +34,14 @@ pub const DISPLAYS_VISIBLE_PROFILES: usize = 4;
 pub const HOTKEY_VISIBLE_ROWS: usize = 6;
 pub const INTEGRATIONS_TOTAL_ROWS: usize = 22;
 pub const INTEGRATIONS_VISIBLE_ROWS: usize = 6;
+
+/// Non-secret snapshot of GitHub Releases auto-updater state rendered in Settings → System.
+#[derive(Debug, Clone, Default)]
+pub struct UpdateSettingsView {
+    pub available_version: Option<String>,
+    pub busy: bool,
+    pub status_hint: String,
+}
 
 /// Non-secret snapshot of Bitwarden / Vaultwarden configuration rendered in Settings.
 #[derive(Debug, Clone, Default)]
@@ -110,6 +118,7 @@ pub struct SettingsViewState<'a> {
     pub status_message: &'a str,
     pub hover_id: Option<SettingsAction>,
     pub vault: &'a VaultSettingsView,
+    pub update: &'a UpdateSettingsView,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -179,6 +188,7 @@ pub enum SettingsAction {
     ToggleStartWithWindows,
     ToggleEcoMode,
     CheckUpdates,
+    InstallUpdate,
 }
 
 pub(super) use crate::draw::{rounded_rect as rr, set_color as col, to_d2d_rect as d2d_r};

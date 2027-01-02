@@ -77,6 +77,7 @@ pub use media::{
     active_lyric_at, build_aura_wash, extract_aura_palette, extract_dominant_color,
     extract_json_string_field, format_duration_ms, parse_lrc, resolve_compact_lyric_text,
     sanitize_lyric_for_display, LyricLine, MediaArtwork, MediaCommand, MediaSnapshot,
+    PlaybackClock,
 };
 pub use motion::{
     ClipSpringSpec, Spring1D, SpringParams, SpringRect, SPRING_COLLAPSE, SPRING_EXPAND,

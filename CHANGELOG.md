@@ -1,5 +1,14 @@
 # Changelog
 
+## v5.2.0 — Reparación modular, sincronización de letras, mandos, foco modal y auto-updater end-to-end
+
+- **Auto-hide en juegos (`game_tracker`, `bridge_ctl`, `timers`, `stage`, `discord_ctl`):** añade `EVENT_OBJECT_SHOW` y `EVENT_OBJECT_LOCATIONCHANGE` (debounce `120 ms`, filtrado al HWND en primer plano) más `recheck_foreground()` para ocultar la isla incluso cuando Steam se cierra antes de que el juego pase a fullscreen.
+- **Mandos (`sony_hid`, `gamepad`, `raw_devices`, `gaming_ctl`):** cruza verificación con `SetupDiEnumDeviceInterfaces` y revalida el feature report BT `0x05`/`0x02` contra PDOs fantasma de DualSense; evita que un timeout de `haptics.stop_and_barrier()` (ahora `350 ms`) aborte el descubrimiento de GameSir; añade VID `0x3537` y fallback `HidD_GetProductString`; restaura el botón Home/Guide/PS en escritorio y en juegos manteniendo **0 timers** con 0 mandos conectados.
+- **Foco modal no reentrante (`host/modal_focus.rs`):** difiere `force_foreground_hwnd()` fuera del borrow de `RefCell` vía `WM_APP_MODAL_FOCUS`, registra `Esc` también en `GameBar` y garantiza el cierre automático al hacer clic fuera en `GameBar` y `QuickAsk`.
+- **Letras sincronizadas (`media/clock.rs`, `smtc`, `lyrics`):** nuevo `PlaybackClock` monotónico con `Instant` + `playback_rate`; separa `LyricsReady` con `timeline_seq` para no rebobinar la línea de tiempo; espera hasta `600 ms` por `duration_ms > 0` y valida duración antes de consultar/cachear en `lyrics_cache`.
+- **Auto-updater end-to-end (`updater.rs`, `host/updater_ctl.rs`, Ajustes → Sistema):** corrige `GITHUB_REPO` a `ZermeAbraham/Ailand-Rust` y añade el botón **Descargar e instalar** con verificación SHA-256 y reemplazo seguro en caliente. `ailand-guard` mantiene releases separados en `ZermeAbraham/ailand-guard`.
+- **Releases automáticos:** nuevo `.github/workflows/release.yml` para pruebas, `clippy -D warnings`, compilación release, `.sha256` sin BOM, tag y publicación en GitHub Releases.
+
 ## v5.1.0 — Bóveda nativa `ailand-vault` (Bitwarden / Vaultwarden + Windows Hello TPM)
 
 - **Nuevo crate `ailand-vault` (MIT clean-room, 0 crates externos nuevos):** protocolo Bitwarden/Vaultwarden sobre `WinHTTP` (TLS 1.2/1.3), Argon2id (RFC 9106) + BLAKE2b (RFC 7693), Windows CNG (`bcrypt.dll`) para AES-256-CBC/GCM, HMAC, PBKDF2, HKDF-Expand (RFC 5869) y CSPRNG, TOTP (RFC 6238 / Base32 / Steam Guard), edición básica y sobre sellado offline (`vault.sealed`).

@@ -8,7 +8,7 @@ use crate::layout::{
     RectF, StageMode, COMPACT_H, COMPACT_MEDIA_H, COMPACT_MEDIA_MAX_W, COMPACT_MEDIA_MIN_W,
     COMPACT_MEDIA_W, COMPACT_RADIUS, TOAST_H, TOAST_RADIUS, TOAST_W, TOP_PAD_NORMAL,
 };
-use crate::media::{resolve_compact_lyric_text, MediaSnapshot};
+use crate::media::{resolve_compact_lyric_text, MediaSnapshot, PlaybackClock};
 use crate::motion::{Spring1D, SpringParams, SpringRect, SPRING_COLLAPSE, SPRING_EXPAND, SPRING_LYRIC_GLIDE};
 use crate::productivity::{
     ClipboardFilter, ClipboardItem, ShelfItem, TempUnit, WeatherSnapshot, CLIPBOARD_VISIBLE_ROWS,
@@ -41,8 +41,7 @@ pub struct IslandModel {
     pub aura_bass: f32,
     pub aura_mid: f32,
     pub aura_high: f32,
-    pub playback_anchor_ms: u64,
-    pub playback_elapsed_sec: f32,
+    pub playback_clock: PlaybackClock,
     pub stage_w_dip: f32,
     pub stage_h_dip: f32,
     pub clock_text: String,
@@ -136,8 +135,7 @@ impl IslandModel {
             aura_bass: 0.0,
             aura_mid: 0.0,
             aura_high: 0.0,
-            playback_anchor_ms: 0,
-            playback_elapsed_sec: 0.0,
+            playback_clock: PlaybackClock::new(),
             stage_w_dip,
             stage_h_dip,
             clock_text: String::from("00:00"),
@@ -242,17 +240,7 @@ impl IslandModel {
         if !self.media.has_media {
             return 0;
         }
-        let extra = if self.media.is_playing {
-            (self.playback_elapsed_sec.max(0.0) * 1000.0) as u64
-        } else {
-            0
-        };
-        let pos = self.playback_anchor_ms.saturating_add(extra);
-        if self.media.duration_ms > 0 {
-            pos.min(self.media.duration_ms)
-        } else {
-            pos
-        }
+        self.playback_clock.position_ms(self.media.duration_ms)
     }
 
     /// Falls back to neutral `LiquidGlass` when `AlbumAura` is selected with no active media.
@@ -490,11 +478,23 @@ impl IslandModel {
     }
 
     /// Updates media state and widens/shrinks the compact pill smoothly on `has_media` changes.
+    /// Re-anchors the monotonic clock ONLY when `timeline_seq` advances (never on async `LyricsReady`).
     pub fn apply_media_snapshot(&mut self, snap: MediaSnapshot) {
         let had_media = self.media.has_media;
         let has_media = snap.has_media;
-        self.playback_anchor_ms = snap.position_ms;
-        self.playback_elapsed_sec = 0.0;
+        let should_reanchor = snap.timeline_seq != self.media.timeline_seq
+            || snap.timeline_seq == 0
+            || snap.has_media != self.media.has_media
+            || snap.is_playing != self.media.is_playing
+            || snap.track_key() != self.media.track_key();
+        if should_reanchor {
+            self.playback_clock.reanchor(
+                snap.position_ms,
+                snap.has_media && snap.is_playing,
+                snap.playback_rate,
+                std::time::Instant::now(),
+            );
+        }
         self.media = snap;
 
         if !has_media {
@@ -540,5 +540,31 @@ mod model_vault_tests {
 
         m.active_tab = HubTab::Vault;
         assert!(m.effective_modules().vault);
+    }
+
+    #[test]
+    fn lyrics_ready_with_same_timeline_seq_does_not_rewind_clock() {
+        let mut m = IslandModel::new();
+        let snap1 = MediaSnapshot {
+            has_media: true,
+            is_playing: true,
+            title: "Song".into(),
+            artist: "Artist".into(),
+            position_ms: 10_000,
+            duration_ms: 180_000,
+            timeline_seq: 5,
+            playback_rate: 1.0,
+            ..Default::default()
+        };
+        m.apply_media_snapshot(snap1.clone());
+        let future = std::time::Instant::now() + std::time::Duration::from_secs(4);
+        m.playback_clock.reanchor(14_000, true, 1.0, std::time::Instant::now());
+        let mut snap_lyrics = snap1;
+        snap_lyrics.position_ms = 10_000; // stale position carried by async LyricsReady
+        snap_lyrics.lyrics = crate::media::parse_lrc("[00:10.00]Hello");
+        snap_lyrics.lyrics_track_key = snap_lyrics.track_key();
+        m.apply_media_snapshot(snap_lyrics);
+        assert!(m.playback_clock.position_ms_at(180_000, future) >= 17_000);
+        assert_eq!(m.media.lyrics.len(), 1);
     }
 }

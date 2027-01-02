@@ -183,6 +183,18 @@ impl AppState {
                         self.active_discord_game = Some(norm);
                         self.notify_discord_game_started(&display_exe);
                     }
+                    let fg_is_game = self.game_tracker.as_ref().is_some_and(|gt| {
+                        matches!(gt.recheck_foreground(), ailand_gaming::ForegroundKind::Game(_))
+                    });
+                    let showing_discord_toast = self.model.state == ailand_core::IslandState::Toast
+                        && matches!(self.discord_toast_mode, 1 | 3);
+                    if fg_is_game
+                        && self.model.settings.game_mode_hide_island
+                        && self.model.state != ailand_core::IslandState::GameBar
+                        && !showing_discord_toast
+                    {
+                        self.hide_island_for_game();
+                    }
                 }
             }
             GuardEventKind::GameExit => {

@@ -278,7 +278,7 @@ impl HapticEngine {
                 })
                 .is_ok()
             {
-                return ack_rx.recv_timeout(Duration::from_millis(1500)).is_ok();
+                return ack_rx.recv_timeout(Duration::from_millis(350)).is_ok();
             }
         }
         true

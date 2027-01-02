@@ -51,6 +51,7 @@ impl AppState {
             initial_section,
             initial_integrations_scroll,
             vault: self.build_vault_settings_view(),
+            update: self.updater_state.to_settings_view(),
         }
     }
 

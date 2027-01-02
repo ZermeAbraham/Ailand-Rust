@@ -25,8 +25,8 @@ pub use crate::screenshot::{
 };
 pub use crate::settings::{
     hit_test_settings, settings_close_rect, settings_min_rect, SettingsAction, SettingsTextField,
-    SettingsViewState, VaultSettingsView, DISPLAYS_VISIBLE_PROFILES, HOTKEY_VISIBLE_ROWS,
-    INTEGRATIONS_TOTAL_ROWS, INTEGRATIONS_VISIBLE_ROWS,
+    SettingsViewState, UpdateSettingsView, VaultSettingsView, DISPLAYS_VISIBLE_PROFILES,
+    HOTKEY_VISIBLE_ROWS, INTEGRATIONS_TOTAL_ROWS, INTEGRATIONS_VISIBLE_ROWS,
 };
 pub use crate::views::{
     hit_test_gamebar_in_pill, hit_test_onboarding_in_pill, hit_test_quick_ask_in_pill,

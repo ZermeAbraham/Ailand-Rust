@@ -81,9 +81,11 @@ impl AppState {
     }
 
     pub(super) fn on_hotkey(&mut self, id: i32) {
-        if id == super::quick_ask_ctl::HOTKEY_QUICK_ASK_ESC {
-            if self.model.state == IslandState::QuickAsk {
-                self.close_quick_ask();
+        if id == super::modal_focus::HOTKEY_MODAL_ESC {
+            match self.model.state {
+                IslandState::QuickAsk => self.close_quick_ask(),
+                IslandState::GameBar => self.close_gamebar(),
+                _ => {}
             }
             return;
         }

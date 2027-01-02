@@ -14,7 +14,7 @@ pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 const GITHUB_API_HOST: &str = "api.github.com";
 const GITHUB_REPO: &str = match option_env!("AILAND_GITHUB_REPO") {
     Some(v) => v,
-    None => "ZermeAbraham/Ailand",
+    None => "ZermeAbraham/Ailand-Rust",
 };
 const RELEASE_PUBKEY_HEX: Option<&str> = option_env!("AILAND_RELEASE_PUBKEY_HEX");
 const MAX_JSON_BYTES: usize = 512 * 1024;

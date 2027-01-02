@@ -17,8 +17,9 @@ use super::{
     appearance_theme_rect, col, display_profile_rects, displays_header_rects, draw_btn_bg,
     draw_scrollbar, draw_sep, draw_toggle, general_row_rect, general_toggle_rect,
     hotkey_reset_rect, hotkey_row_rects, row_pill_rect, row_rect, row_toggle_rect, rr,
-    system_info_row_rect, system_row_rect, system_toggle_rect, system_update_btn_rect, text,
-    SettingsAction, SettingsViewState, DISPLAYS_VISIBLE_PROFILES, HOTKEY_VISIBLE_ROWS,
+    system_info_row_rect, system_install_update_btn_rect, system_row_rect, system_toggle_rect,
+    system_update_btn_rect, text, SettingsAction, SettingsViewState, DISPLAYS_VISIBLE_PROFILES,
+    HOTKEY_VISIBLE_ROWS,
 };
 
 #[allow(clippy::too_many_arguments)]
@@ -262,7 +263,42 @@ pub(super) fn paint_active_section(
             }
             let upd_btn = system_update_btn_rect();
             draw_btn_bg(dc, brush, upd_btn, 9.0, accent.with_alpha(0.30), hov(SettingsAction::CheckUpdates));
-            text(dc, scratch, brush, prim, "Buscar actualizaciones", &f.tiny, upd_btn, DWRITE_TEXT_ALIGNMENT_CENTER);
+            text(
+                dc,
+                scratch,
+                brush,
+                prim,
+                if st.update.busy { "Comprobando…" } else { "Buscar actualizaciones" },
+                &f.tiny,
+                upd_btn,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+            );
+            if let Some(ref ver) = st.update.available_version {
+                let inst_btn = system_install_update_btn_rect();
+                draw_btn_bg(dc, brush, inst_btn, 9.0, ColorRgba::from_hex(0x22C55E, 0.34), hov(SettingsAction::InstallUpdate));
+                let lbl = if st.update.busy {
+                    "Descargando…".to_string()
+                } else {
+                    format!("Descargar e instalar {ver}")
+                };
+                text(dc, scratch, brush, prim, &lbl, &f.tiny, inst_btn, DWRITE_TEXT_ALIGNMENT_CENTER);
+            } else {
+                let hint = if st.update.status_hint.is_empty() {
+                    "ailand-guard se actualiza por separado (ZermeAbraham/ailand-guard)"
+                } else {
+                    st.update.status_hint.as_str()
+                };
+                text(
+                    dc,
+                    scratch,
+                    brush,
+                    muted,
+                    hint,
+                    &f.tiny,
+                    RectF::new(208.0, upd_btn.y, SETTINGS_WIN_W - 232.0, upd_btn.h),
+                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                );
+            }
         }
     }
 }

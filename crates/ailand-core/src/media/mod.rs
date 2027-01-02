@@ -1,9 +1,11 @@
 //! Pure Rust media models, LRC lyrics parser, and dominant album-aura extractor.
 
 mod aura;
+mod clock;
 mod lyrics;
 
 pub use aura::{build_aura_wash, extract_aura_palette, extract_dominant_color};
+pub use clock::PlaybackClock;
 pub use lyrics::{
     active_lyric_at, format_duration_ms, parse_lrc, resolve_compact_lyric_text,
     sanitize_lyric_for_display, LyricLine,
@@ -44,6 +46,8 @@ pub struct MediaSnapshot {
     pub active_session_idx: usize,
     pub position_ms: u64,
     pub duration_ms: u64,
+    pub timeline_seq: u64,
+    pub playback_rate: f64,
     pub artwork: Option<MediaArtwork>,
     pub aura_color: Option<ColorRgba>,
     pub aura_palette: Option<[ColorRgba; 3]>,

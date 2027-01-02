@@ -395,16 +395,15 @@ impl AppState {
         let prev_state = self.model.state;
         let still_animating = self.model.step(dt);
         if prev_state == IslandState::Toast && self.model.state != IslandState::Toast {
-            let was_join = self.discord_toast_mode == 1 || self.discord_toast_mode == 3;
             self.discord_toast_mode = 0;
             self.pending_ram_suggest = None;
             self.active_magic_link = None;
             self.vault_state.quick_fill_item_idx = None;
             self.vault_state.quick_fill_target_hwnd = 0;
             self.stop_discord_topmost();
-            if was_join && self.model.settings.game_mode_hide_island {
+            if self.model.settings.game_mode_hide_island {
                 let in_game = self.game_tracker.as_ref().is_some_and(|gt| {
-                    matches!(gt.current_state(), ailand_gaming::ForegroundKind::Game(_))
+                    matches!(gt.recheck_foreground(), ailand_gaming::ForegroundKind::Game(_))
                 });
                 if in_game {
                     self.hide_island_for_game();

@@ -32,8 +32,31 @@ use crate::d2d::{AlignedFormat, D2dContext};
 
 pub const DISPLAYS_VISIBLE_PROFILES: usize = 4;
 pub const HOTKEY_VISIBLE_ROWS: usize = 6;
-pub const INTEGRATIONS_TOTAL_ROWS: usize = 18;
+pub const INTEGRATIONS_TOTAL_ROWS: usize = 22;
 pub const INTEGRATIONS_VISIBLE_ROWS: usize = 6;
+
+/// Non-secret snapshot of Bitwarden / Vaultwarden configuration rendered in Settings.
+#[derive(Debug, Clone, Default)]
+pub struct VaultSettingsView {
+    pub connected: bool,
+    pub unlocked: bool,
+    pub busy: bool,
+    pub server_url: String,
+    pub email: String,
+    pub master_pass_len: usize,
+    pub show_master_pass: bool,
+    pub two_factor_needed: bool,
+    pub new_device_needed: bool,
+    pub has_email_2fa: bool,
+    pub active_2fa_provider: u8,
+    pub two_factor_code: String,
+    pub api_client_id: String,
+    pub api_secret_set: bool,
+    pub hello_enrolled: bool,
+    pub item_count: usize,
+    pub status_text: String,
+    pub is_error: bool,
+}
 
 /// Editable inline text fields inside `SettingsSection::Integrations`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,6 +71,12 @@ pub enum SettingsTextField {
     DiscordTriggerGames,
     GeminiApiKey,
     WeatherCity,
+    VaultServerUrl,
+    VaultEmail,
+    VaultMasterPassword,
+    VaultTwoFactorCode,
+    VaultApiClientId,
+    VaultApiClientSecret,
 }
 
 /// Snapshot rendered by `paint_settings_frame`.
@@ -80,6 +109,7 @@ pub struct SettingsViewState<'a> {
     pub hotkey_statuses: &'a [(HotkeyAction, bool, String)],
     pub status_message: &'a str,
     pub hover_id: Option<SettingsAction>,
+    pub vault: &'a VaultSettingsView,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -106,6 +136,13 @@ pub enum SettingsAction {
     ToggleModGaming,
     ToggleModVault,
     CycleVaultAutolock,
+    CycleVaultServerPreset,
+    ToggleVaultShowPassword,
+    VaultConnect,
+    VaultSendEmail2fa,
+    VaultConnectApiKey,
+    VaultSyncNow,
+    VaultDisconnect,
     ToggleModOtp,
     ToggleOtpWindowsNotifications,
     ToggleSmoothAutoLite,

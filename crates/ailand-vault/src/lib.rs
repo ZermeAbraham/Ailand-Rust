@@ -12,6 +12,7 @@ pub mod bitwarden;
 mod blake2b;
 pub mod cipher;
 pub mod cng;
+mod cose;
 pub mod find;
 pub mod generator;
 mod http_client;
@@ -63,20 +64,30 @@ impl fmt::Display for VaultError {
 impl std::error::Error for VaultError {}
 
 pub use bitwarden::{
-    create_cipher, login, prelogin, refresh_access_token, soft_delete_cipher, sync_raw,
-    update_cipher, LoginOutcome, LoginResponse, LoginSecondStep, ServerEndpoints,
+    create_cipher, login, login_with_api_key, prelogin, refresh_access_token,
+    send_two_factor_email, soft_delete_cipher, sync_raw, update_cipher, ApiKeyLoginResponse,
+    LoginOutcome, LoginResponse, LoginSecondStep, ServerEndpoints,
 };
 pub use cipher::{
     decrypt_protected_symmetric_key, decrypt_string, derive_master_key,
     derive_master_password_hash, encrypt_string, stretch_master_key, CipherString, KdfConfig,
 };
 pub use cng::random_bytes;
-pub use find::{extract_host, extract_registrable_domain, is_browser_exe, known_app_domains, rank_items, ActiveContext};
+pub use find::{
+    extract_host, extract_registrable_domain, is_browser_exe, known_app_domains, rank_items,
+    ActiveContext, FocusedFieldKind,
+};
 pub use generator::{generate_password, PasswordOptions};
-pub use item::{decrypt_sync_ciphers, encrypt_draft_to_cipher_json, VaultDraft, VaultItem, VaultItemKind, VaultUri};
+pub use item::{
+    decrypt_sync_ciphers, encrypt_draft_to_cipher_json, extract_sync_profile_info,
+    SyncProfileInfo, VaultDraft, VaultItem, VaultItemKind, VaultUri,
+};
 pub use lock::{
     generate_device_id, unwrap_symmetric_key_with_tpm_sig, wrap_symmetric_key_with_tpm_sig,
-    HelloWrappedKey, SealedVaultRecord, VaultSession,
+    HelloWrappedKey, SealedVaultMeta, SealedVaultRecord, VaultSession,
 };
-pub use secret::{ct_eq, wipe, wipe_string, wipe_units, SecretBytes, SecretKey32, SecretString, SymmetricKey};
+pub use secret::{
+    ct_eq, wipe, wipe_string, wipe_units, SecretBytes, SecretKey32, SecretString, SymmetricKey,
+    SymmetricKeyKind,
+};
 pub use totp::{generate_totp, totp_remaining_secs, TotpCode};

@@ -40,7 +40,7 @@ pub(super) use crate::draw::{draw_text, rounded_rect, set_color, to_d2d_color, t
 pub use gamebar::{hit_test_gamebar_in_pill, GameBarHit};
 pub use onboarding::{hit_test_onboarding_in_pill, OnboardingHit};
 pub use quick_ask::{hit_test_quick_ask_in_pill, QuickAskHitAction};
-pub use toast::toast_action_btn_rect;
+pub use toast::{toast_action_btn_rect, toast_secondary_action_btn_rect};
 
 pub fn paint_frame(d2d: &mut D2dContext, model: &IslandModel) -> Result<()> {
     d2d.sync_artwork(model.media.artwork.as_ref());

@@ -2,6 +2,7 @@
 //! Protocol parsing lives in `protocol.rs`, IDLE loop in `idle.rs`.
 
 mod idle;
+mod magic_link;
 mod mime;
 mod mime_decode;
 mod protocol;
@@ -23,6 +24,7 @@ use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 use self::idle::run_idle_session;
 use self::protocol::sanitize_err;
+pub use self::magic_link::{extract_magic_link, validate_https_magic_url, MagicLinkCandidate};
 pub use self::protocol::{probe_imap_diagnostics, test_imap_connection};
 
 #[derive(Clone)]
@@ -52,9 +54,23 @@ impl fmt::Debug for ImapConfig {
 
 #[derive(Debug, Clone)]
 pub enum ImapEvent {
-    Status { text: String, connected: bool },
-    EmailArrived { source: String, subject: String, body: String },
-    CursorUpdated { uidvalidity: u64, last_uid: u64 },
+    Status {
+        text: String,
+        connected: bool,
+    },
+    EmailArrived {
+        uid: u32,
+        source: String,
+        subject: String,
+        body: String,
+        message_id: String,
+        is_seen: bool,
+        magic_link: Option<MagicLinkCandidate>,
+    },
+    CursorUpdated {
+        uidvalidity: u64,
+        last_uid: u64,
+    },
 }
 
 pub struct ImapOtpWatcher {

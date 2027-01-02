@@ -7,7 +7,9 @@ use crate::cng::{
     aes_256_cbc_decrypt, aes_256_cbc_encrypt, hkdf_expand_sha256_32, hmac_sha256_two,
     pbkdf2_hmac_sha256, random_bytes, sha256_bytes,
 };
-use crate::secret::{ct_eq, wipe, SecretBytes, SecretKey32, SecretString, SymmetricKey};
+use crate::secret::{
+    ct_eq, wipe, SecretBytes, SecretKey32, SecretString, SymmetricKey, SymmetricKeyKind,
+};
 use crate::VaultError;
 
 /// KDF parameters returned by Bitwarden/Vaultwarden `/identity/accounts/prelogin`.
@@ -114,13 +116,28 @@ impl CipherString {
                 let mac = base64::decode(parts[2]).ok_or(VaultError::Decrypt("Invalid MAC base64"))?;
                 Ok(Self { enc_type, iv, ct, mac: Some(mac) })
             }
-            _ => Err(VaultError::Decrypt("Unsupported CipherString type")),
+            7 => {
+                let ct = base64::decode(rest).ok_or(VaultError::Decrypt("Invalid COSE base64"))?;
+                Ok(Self {
+                    enc_type,
+                    iv: Vec::new(),
+                    ct,
+                    mac: None,
+                })
+            }
+            _ => Err(VaultError::AuthDetail(format!(
+                "Formato de clave Bitwarden no soportado (tipo {enc_type})"
+            ))),
         }
     }
 }
 
 /// Verifies HMAC-SHA256 (for type 2) in constant time and decrypts to wiped bytes.
+/// Also dispatches Bitwarden V2 type `7` (`COSE_Encrypt0`) CipherStrings.
 pub fn decrypt_to_bytes(cipher: &CipherString, key: &SymmetricKey) -> Result<SecretBytes, VaultError> {
+    if cipher.enc_type == 7 {
+        return crate::cose::decrypt_cose_encrypt0(&cipher.ct, key);
+    }
     if cipher.iv.len() != 16 {
         return Err(VaultError::Decrypt("CipherString IV must be 16 bytes"));
     }
@@ -151,8 +168,13 @@ pub fn decrypt_string(raw: &str, key: &SymmetricKey) -> Result<SecretString, Vau
         .ok_or(VaultError::Decrypt("Decrypted value is not valid UTF-8"))
 }
 
-/// Encrypts a UTF-8 plaintext into Bitwarden type 2 format (`2.<iv>|<ct>|<mac>`).
+/// Encrypts a UTF-8 plaintext using Bitwarden type `2` (`AES-256-CBC+HMAC`) for legacy keys
+/// or type `7` (`COSE_Encrypt0`) for V2 `XAES-256-GCM` / `AES-256-GCM` keys.
 pub fn encrypt_string(plain: &str, key: &SymmetricKey) -> Result<String, VaultError> {
+    if matches!(key.kind(), SymmetricKeyKind::XAes256Gcm | SymmetricKeyKind::Aes256Gcm) {
+        let cose_bytes = crate::cose::encrypt_cose_encrypt0_utf8(plain, key)?;
+        return Ok(format!("7.{}", base64::encode(&cose_bytes)));
+    }
     let mut iv = [0u8; 16];
     random_bytes(&mut iv)?;
     let ct = aes_256_cbc_encrypt(key.enc_key(), &iv, plain.as_bytes()).inspect_err(|_| wipe(&mut iv))?;
@@ -168,14 +190,30 @@ pub fn encrypt_string(plain: &str, key: &SymmetricKey) -> Result<String, VaultEr
 }
 
 /// Decrypts Bitwarden's `Key` (protected symmetric key) using the stretched master key.
+/// Supports V1 64-byte `AES-256-CBC+HMAC`, 32-byte `AES-256-CBC`, and V2 COSE-encoded keys.
 pub fn decrypt_protected_symmetric_key(
     protected_key: &str,
     stretched: &SymmetricKey,
 ) -> Result<SymmetricKey, VaultError> {
     let cs = CipherString::parse(protected_key)?;
     let bytes = decrypt_to_bytes(&cs, stretched)?;
-    SymmetricKey::from_64(bytes.expose())
-        .ok_or(VaultError::Decrypt("Protected symmetric key must be 64 bytes"))
+    match bytes.len() {
+        64 => crate::cose::parse_cose_symmetric_key(bytes.expose()).or_else(|_| {
+            SymmetricKey::from_64(bytes.expose())
+                .ok_or(VaultError::Decrypt("Invalid 64-byte symmetric key"))
+        }),
+        32 => {
+            let mut enc = [0u8; 32];
+            enc.copy_from_slice(bytes.expose());
+            let sym = SymmetricKey::aes_256_cbc(enc);
+            wipe(&mut enc);
+            Ok(sym)
+        }
+        len if len > 64 => crate::cose::parse_cose_symmetric_key(bytes.expose()),
+        len => Err(VaultError::AuthDetail(format!(
+            "Longitud de clave simétrica no soportada ({len} bytes)"
+        ))),
+    }
 }
 
 #[cfg(test)]
@@ -227,5 +265,22 @@ mod tests {
         let unwrapped = decrypt_protected_symmetric_key(&protected, &stretched).unwrap();
         assert_eq!(unwrapped.enc_key(), &[0xABu8; 32]);
         assert_eq!(unwrapped.mac_key(), &[0xCDu8; 32]);
+    }
+
+    #[test]
+    fn pbkdf2_matches_bitwarden_known_answer_vector() {
+        let pw = SecretString::from_str_copy("abcabc");
+        let mk = derive_master_key(
+            "Example@Example.com",
+            &pw,
+            KdfConfig::Pbkdf2Sha256 { iterations: 250_000 },
+        )
+        .unwrap();
+        assert_eq!(
+            base64::encode(mk.expose()),
+            "vVoH/o3Ki3zWTftk+iaKA4u4Vc01M6vdnqy4Ce7RWQM="
+        );
+        let hp = derive_master_password_hash(&mk, &pw).unwrap();
+        assert_eq!(hp.expose(), "EMHlu18ukn+1EGf9RpmLCNtWDH6knYMy2Cx+3imu4wU=");
     }
 }

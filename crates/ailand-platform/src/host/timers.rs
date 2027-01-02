@@ -40,6 +40,7 @@ const SHELL_PROGRESS_INTERVAL_MS: u32 = 500;
 const ANIM_INTERVAL_MS: u32 = 8;
 const ANIM_INTERVAL_ECO_MS: u32 = 16;
 const IDLE_TRIM_DELAY_MS: u32 = 45_000; // One-shot idle trim after 45 s of inactivity
+const IDLE_TRIM_MINUTE_DELAY_MS: u32 = 10_000; // Re-trim 10 s after minute clock redraw in idle
 const PEEK_DWELL_MS: u32 = ailand_core::AILAND_REACTIVE_CONFIG.dwell_time_ms as u32;
 const HOVER_OPEN_DELAY_MS: u32 = 260;
 const LEAVE_CLOSE_DELAY_MS: u32 = 240;
@@ -189,11 +190,15 @@ impl AppState {
         }
     }
 
-    pub(super) fn arm_idle_trim(&mut self) {
+    pub(super) fn arm_idle_trim_after(&mut self, delay_ms: u32) {
         unsafe {
-            let _ = SetTimer(Some(self.hwnd), TIMER_IDLE_TRIM, IDLE_TRIM_DELAY_MS, None);
+            let _ = SetTimer(Some(self.hwnd), TIMER_IDLE_TRIM, delay_ms, None);
         }
         self.idle_trim_armed = true;
+    }
+
+    pub(super) fn arm_idle_trim(&mut self) {
+        self.arm_idle_trim_after(IDLE_TRIM_DELAY_MS);
     }
 
     pub(super) fn cancel_idle_trim(&mut self) {
@@ -393,6 +398,9 @@ impl AppState {
             let was_join = self.discord_toast_mode == 1 || self.discord_toast_mode == 3;
             self.discord_toast_mode = 0;
             self.pending_ram_suggest = None;
+            self.active_magic_link = None;
+            self.vault_state.quick_fill_item_idx = None;
+            self.vault_state.quick_fill_target_hwnd = 0;
             self.stop_discord_topmost();
             if was_join && self.model.settings.game_mode_hide_island {
                 let in_game = self.game_tracker.as_ref().is_some_and(|gt| {
@@ -412,6 +420,13 @@ impl AppState {
                 }
             }
             self.refresh_telemetry();
+        }
+        self.render_now(true);
+        // Stop TIMER_ANIM on the exact tick all analytical springs settle.
+        self.sync_anim_timer();
+        self.sync_media_timer();
+        // Trim AFTER rendering so render_now(true) never immediately re-faults evicted pages.
+        if !still_animating {
             if self.pending_post_lazy_trim && !self.model.in_game_hidden {
                 let empty_ws = !(self.model.media.has_media && self.model.media.is_playing);
                 self.trim_idle_resources_with_ws(empty_ws);
@@ -421,10 +436,6 @@ impl AppState {
                 self.arm_idle_trim();
             }
         }
-        self.render_now(true);
-        // Stop TIMER_ANIM on the exact tick all analytical springs settle.
-        self.sync_anim_timer();
-        self.sync_media_timer();
     }
 
     pub(super) fn on_minute_tick(&mut self) {
@@ -444,6 +455,9 @@ impl AppState {
         if !self.model.in_game_hidden && clock_visible {
             self.refresh_telemetry();
             self.render_now(false);
+        }
+        if !self.model.in_game_hidden && self.can_compact_idle_now() {
+            self.arm_idle_trim_after(IDLE_TRIM_MINUTE_DELAY_MS);
         }
         unsafe { let _ = SetTimer(Some(self.hwnd), TIMER_MINUTE, ms, None); }
     }

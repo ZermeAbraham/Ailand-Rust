@@ -2,17 +2,27 @@
 //! Transfer-encoding and HTML decoding live in `mime_decode.rs`.
 
 use super::mime_decode::{
-    bytes_to_text_utf8_or_latin1, decode_base64, decode_mime_header, decode_quoted_printable,
-    strip_html_text, MAX_BODY_CHARS,
+    bytes_to_text_utf8_or_latin1, decode_base64, decode_charset_bytes, decode_mime_header,
+    decode_quoted_printable, strip_html_text, MAX_BODY_CHARS,
 };
+
+const MAX_HTML_BYTES: usize = 131_072;
 
 #[derive(Debug, Clone, Default)]
 pub struct ParsedHeaders {
     pub from: String,
     pub subject: String,
+    pub message_id: String,
     pub content_type: String,
     pub transfer_enc: String,
     pub internal_ts: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(super) struct DecodedEmailParts {
+    pub plain_text: String,
+    pub html_raw: Option<String>,
+    pub plain_raw: Option<String>,
 }
 
 #[cfg(test)]
@@ -158,30 +168,75 @@ fn push_bounded(dst: &mut String, piece: &str) {
     dst.push_str(if t.len() <= remain { t } else { &t[..t.floor_char_boundary(remain)] });
 }
 
-fn decode_mime_body(content_type: &str, transfer_enc: &str, raw_body: &str, depth: u8) -> String {
-    if depth > 3 { return String::new(); }
+fn extract_charset(content_type: &str) -> &str {
+    let lower = content_type.to_ascii_lowercase();
+    let Some(idx) = lower.find("charset=") else {
+        return "";
+    };
+    let rest = content_type[idx + 8..].trim_start();
+    if let Some(q) = rest.strip_prefix('"') {
+        q.split('"').next().unwrap_or("")
+    } else {
+        rest.split([';', ' ', '\t', '\r', '\n']).next().unwrap_or("")
+    }
+}
+
+fn truncate_utf8(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        s.to_owned()
+    } else {
+        s[..s.floor_char_boundary(max_bytes)].to_owned()
+    }
+}
+
+fn decode_mime_parts(
+    content_type: &str,
+    transfer_enc: &str,
+    raw_body: &str,
+    depth: u8,
+    out: &mut DecodedEmailParts,
+) {
+    if depth > 3 {
+        return;
+    }
     let ct_low = content_type.to_ascii_lowercase();
     let enc_low = transfer_enc.trim().to_ascii_lowercase();
     if ct_low.contains("multipart/") || raw_body.contains("\r\n--") {
         if let Some(boundary) = extract_boundary(content_type) {
             let marker = format!("--{boundary}");
-            let mut combined = String::new();
+            let mut found_part = false;
             for chunk in raw_body.split(&marker).skip(1) {
                 let c = chunk.trim_start_matches(['\r', '\n']);
-                if c.is_empty() || c.starts_with("--") { continue; }
+                if c.is_empty() || c.starts_with("--") {
+                    continue;
+                }
+                found_part = true;
                 let (ph_raw, pb_raw) = split_part_headers_body(c);
                 let ph = unfold_headers(ph_raw);
-                let sub_ct = ph.iter().find(|(k, _)| k == "content-type").map(|(_, v)| v.as_str()).unwrap_or("text/plain");
-                let sub_te = ph.iter().find(|(k, _)| k == "content-transfer-encoding").map(|(_, v)| v.as_str()).unwrap_or("7bit");
-                push_bounded(&mut combined, &decode_mime_body(sub_ct, sub_te, pb_raw, depth + 1));
+                let sub_ct = ph
+                    .iter()
+                    .find(|(k, _)| k == "content-type")
+                    .map(|(_, v)| v.as_str())
+                    .unwrap_or("text/plain");
+                let sub_te = ph
+                    .iter()
+                    .find(|(k, _)| k == "content-transfer-encoding")
+                    .map(|(_, v)| v.as_str())
+                    .unwrap_or("7bit");
+                decode_mime_parts(sub_ct, sub_te, pb_raw, depth + 1, out);
             }
-            if !combined.is_empty() { return combined; }
+            if found_part {
+                return;
+            }
         }
     }
-    if ct_low.starts_with("image/") || ct_low.starts_with("audio/") || ct_low.starts_with("video/")
-        || ct_low.starts_with("application/pdf") || ct_low.starts_with("application/octet-stream")
+    if ct_low.starts_with("image/")
+        || ct_low.starts_with("audio/")
+        || ct_low.starts_with("video/")
+        || ct_low.starts_with("application/pdf")
+        || ct_low.starts_with("application/octet-stream")
     {
-        return String::new();
+        return;
     }
     let decoded_bytes = if enc_low.contains("base64") {
         decode_base64(raw_body)
@@ -190,12 +245,34 @@ fn decode_mime_body(content_type: &str, transfer_enc: &str, raw_body: &str, dept
     } else {
         raw_body.as_bytes().to_vec()
     };
-    let text = bytes_to_text_utf8_or_latin1(&decoded_bytes);
+    let charset = extract_charset(content_type);
+    let text = if charset.is_empty() {
+        bytes_to_text_utf8_or_latin1(&decoded_bytes)
+    } else {
+        decode_charset_bytes(charset, &decoded_bytes)
+    };
     let looks_html = ct_low.contains("text/html") || {
         let low = text.to_ascii_lowercase();
         low.contains("<html") || low.contains("<div") || low.contains("<td") || low.contains("<p")
     };
-    if looks_html { strip_html_text(&text) } else { text }
+    if looks_html {
+        if out.html_raw.as_ref().is_none_or(|prev| text.len() > prev.len()) && !text.trim().is_empty() {
+            out.html_raw = Some(truncate_utf8(&text, MAX_HTML_BYTES));
+        }
+        push_bounded(&mut out.plain_text, &strip_html_text(&text));
+    } else {
+        if out.plain_raw.is_none() && !text.trim().is_empty() {
+            out.plain_raw = Some(truncate_utf8(&text, MAX_BODY_CHARS));
+        }
+        push_bounded(&mut out.plain_text, &text);
+    }
+}
+
+#[cfg(test)]
+fn decode_mime_body(content_type: &str, transfer_enc: &str, raw_body: &str, depth: u8) -> String {
+    let mut parts = DecodedEmailParts::default();
+    decode_mime_parts(content_type, transfer_enc, raw_body, depth, &mut parts);
+    parts.plain_text
 }
 
 fn headers_from_raw_block(hdr_raw: &str, internal_ts: Option<i64>) -> ParsedHeaders {
@@ -204,6 +281,7 @@ fn headers_from_raw_block(hdr_raw: &str, internal_ts: Option<i64>) -> ParsedHead
     ParsedHeaders {
         from: decode_mime_header(get("from")),
         subject: decode_mime_header(get("subject")),
+        message_id: get("message-id").trim().to_string(),
         content_type: { let ct = get("content-type"); if ct.is_empty() { "text/plain".into() } else { ct.to_string() } },
         transfer_enc: { let te = get("content-transfer-encoding"); if te.is_empty() { "7bit".into() } else { te.to_string() } },
         internal_ts,
@@ -232,7 +310,7 @@ pub fn parse_fetch_headers(raw_fetch: &[u8]) -> ParsedHeaders {
     }
 }
 
-pub fn parse_fetch_body_with_headers(raw_fetch: &[u8], hdrs: &ParsedHeaders) -> String {
+pub(super) fn parse_fetch_parts_with_headers(raw_fetch: &[u8], hdrs: &ParsedHeaders) -> DecodedEmailParts {
     let labeled = parse_imap_labeled_literals(raw_fetch);
     let (_, body_opt) = find_header_and_body(&labeled);
     let owned_fallback;
@@ -243,7 +321,14 @@ pub fn parse_fetch_body_with_headers(raw_fetch: &[u8], hdrs: &ParsedHeaders) -> 
             split_part_headers_body(&owned_fallback).1
         }
     };
-    decode_mime_body(&hdrs.content_type, &hdrs.transfer_enc, raw_body, 0)
+    let mut parts = DecodedEmailParts::default();
+    decode_mime_parts(&hdrs.content_type, &hdrs.transfer_enc, raw_body, 0, &mut parts);
+    parts
+}
+
+#[allow(dead_code)]
+pub fn parse_fetch_body_with_headers(raw_fetch: &[u8], hdrs: &ParsedHeaders) -> String {
+    parse_fetch_parts_with_headers(raw_fetch, hdrs).plain_text
 }
 
 #[cfg(test)]

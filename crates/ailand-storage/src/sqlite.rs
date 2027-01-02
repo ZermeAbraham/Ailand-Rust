@@ -242,7 +242,7 @@ impl WinSqlite {
             db,
             read_only: true,
         };
-        let _ = conn.exec_sql("PRAGMA query_only=ON; PRAGMA busy_timeout=1000;");
+        let _ = conn.exec_sql("PRAGMA query_only=ON; PRAGMA busy_timeout=1000; PRAGMA cache_size=-128;");
         Some(conn)
     }
 
@@ -274,7 +274,7 @@ impl WinSqlite {
             db,
             read_only: true,
         };
-        let _ = conn.exec_sql("PRAGMA query_only=ON; PRAGMA busy_timeout=1000;");
+        let _ = conn.exec_sql("PRAGMA query_only=ON; PRAGMA busy_timeout=1000; PRAGMA cache_size=-128;");
         Some(conn)
     }
 
@@ -314,7 +314,7 @@ impl WinSqlite {
             db,
             read_only: true,
         };
-        let _ = conn.exec_sql("PRAGMA query_only=ON; PRAGMA busy_timeout=100;");
+        let _ = conn.exec_sql("PRAGMA query_only=ON; PRAGMA busy_timeout=100; PRAGMA cache_size=-128;");
         Some(conn)
     }
 
@@ -419,6 +419,7 @@ impl Drop for WinSqlite {
             if !self.read_only {
                 let _ = self.exec_sql("PRAGMA wal_checkpoint(PASSIVE); PRAGMA optimize;");
             }
+            let _ = self.exec_sql("PRAGMA shrink_memory;");
             unsafe {
                 let _ = (self.api.close)(self.db);
             }

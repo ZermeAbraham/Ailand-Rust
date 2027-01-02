@@ -63,7 +63,7 @@ fn cp1252_char(b: u8) -> char {
     }
 }
 
-fn decode_charset_bytes(charset: &str, bytes: &[u8]) -> String {
+pub(super) fn decode_charset_bytes(charset: &str, bytes: &[u8]) -> String {
     let cs = charset.trim().to_ascii_lowercase();
     if cs == "iso-8859-1" || cs == "latin1" || cs == "latin-1" {
         return bytes.iter().map(|&b| char::from(b)).collect();
@@ -108,7 +108,7 @@ pub fn decode_mime_header(raw: &str) -> String {
     out.trim().to_string()
 }
 
-fn decode_html_entities(input: &str) -> String {
+pub(super) fn decode_html_entities(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut rest = input;
     while let Some(amp) = rest.find('&') {

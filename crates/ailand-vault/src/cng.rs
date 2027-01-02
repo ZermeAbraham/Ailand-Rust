@@ -11,8 +11,8 @@ use windows::Win32::Security::Cryptography::{
     BCryptGenerateSymmetricKey, BCryptHashData, BCryptOpenAlgorithmProvider, BCryptSetProperty,
     BCRYPT_AES_ALGORITHM, BCRYPT_ALG_HANDLE, BCRYPT_ALG_HANDLE_HMAC_FLAG,
     BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO, BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO_VERSION,
-    BCRYPT_BLOCK_PADDING, BCRYPT_CHAINING_MODE, BCRYPT_CHAIN_MODE_CBC, BCRYPT_CHAIN_MODE_GCM,
-    BCRYPT_FLAGS, BCRYPT_HANDLE, BCRYPT_HASH_HANDLE, BCRYPT_KEY_HANDLE,
+    BCRYPT_BLOCK_PADDING, BCRYPT_CHAINING_MODE, BCRYPT_CHAIN_MODE_CBC, BCRYPT_CHAIN_MODE_ECB,
+    BCRYPT_CHAIN_MODE_GCM, BCRYPT_FLAGS, BCRYPT_HANDLE, BCRYPT_HASH_HANDLE, BCRYPT_KEY_HANDLE,
     BCRYPT_OPEN_ALGORITHM_PROVIDER_FLAGS, BCRYPT_SHA1_ALGORITHM, BCRYPT_SHA256_ALGORITHM,
     BCRYPT_SHA512_ALGORITHM, BCRYPT_USE_SYSTEM_PREFERRED_RNG,
 };
@@ -369,6 +369,115 @@ pub fn aes_256_gcm_decrypt(
     Ok(SecretBytes::new(out))
 }
 
+/// Encrypts a single 16-byte block with AES-256-ECB (no padding).
+pub fn aes_256_ecb_block(key: &[u8; 32], block: &[u8; 16]) -> Result<[u8; 16], VaultError> {
+    let alg = open_aes_mode(BCRYPT_CHAIN_MODE_ECB)?;
+    let kh = gen_aes_key(&alg, key)?;
+    let mut out = [0u8; 16];
+    let mut written = 0u32;
+    let st = unsafe {
+        BCryptEncrypt(
+            kh.0,
+            Some(block),
+            None,
+            None,
+            Some(&mut out),
+            &mut written,
+            BCRYPT_FLAGS(0),
+        )
+    };
+    if st.is_err() || written != 16 {
+        wipe(&mut out);
+        return Err(VaultError::Crypto("CNG AES-ECB block encrypt failed"));
+    }
+    Ok(out)
+}
+
+fn gf128_double(block: &[u8; 16]) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    let mut carry = 0u8;
+    for i in (0..16).rev() {
+        let b = block[i];
+        out[i] = (b << 1) | carry;
+        carry = b >> 7;
+    }
+    if carry != 0 {
+        out[15] ^= 0x87;
+    }
+    out
+}
+
+/// Derives the per-nonce subkey `Kx` and 12-byte GCM nonce `N2` per C2SP XAES-256-GCM.
+fn derive_xaes_subkey(key: &[u8; 32], nonce: &[u8; 24]) -> Result<(SecretKey32, [u8; 12]), VaultError> {
+    let mut l = aes_256_ecb_block(key, &[0u8; 16])?;
+    let mut k1 = gf128_double(&l);
+    wipe(&mut l);
+
+    let mut m1 = [0u8; 16];
+    m1[0] = 0x00;
+    m1[1] = 0x01;
+    m1[2] = b'X';
+    m1[3] = 0x00;
+    m1[4..16].copy_from_slice(&nonce[0..12]);
+    let mut m2 = m1;
+    m2[1] = 0x02;
+    for i in 0..16 {
+        m1[i] ^= k1[i];
+        m2[i] ^= k1[i];
+    }
+    wipe(&mut k1);
+
+    let mut part1 = aes_256_ecb_block(key, &m1).inspect_err(|_| {
+        wipe(&mut m1);
+        wipe(&mut m2);
+    })?;
+    wipe(&mut m1);
+    let mut part2 = aes_256_ecb_block(key, &m2).inspect_err(|_| {
+        wipe(&mut m2);
+        wipe(&mut part1);
+    })?;
+    wipe(&mut m2);
+
+    let mut kx = [0u8; 32];
+    kx[0..16].copy_from_slice(&part1);
+    kx[16..32].copy_from_slice(&part2);
+    wipe(&mut part1);
+    wipe(&mut part2);
+
+    let mut n2 = [0u8; 12];
+    n2.copy_from_slice(&nonce[12..24]);
+    let subkey = SecretKey32::new(kx);
+    wipe(&mut kx);
+    Ok((subkey, n2))
+}
+
+/// C2SP XAES-256-GCM authenticated encryption returning `(ciphertext, 16-byte tag)`.
+pub fn xaes_256_gcm_encrypt(
+    key: &[u8; 32],
+    nonce: &[u8; 24],
+    aad: &[u8],
+    plaintext: &[u8],
+) -> Result<(Vec<u8>, [u8; 16]), VaultError> {
+    let (kx, mut n2) = derive_xaes_subkey(key, nonce)?;
+    let res = aes_256_gcm_encrypt(kx.expose(), &n2, aad, plaintext);
+    wipe(&mut n2);
+    res
+}
+
+/// C2SP XAES-256-GCM authenticated decryption; fails cleanly if tag or AAD verification fails.
+pub fn xaes_256_gcm_decrypt(
+    key: &[u8; 32],
+    nonce: &[u8; 24],
+    aad: &[u8],
+    ciphertext: &[u8],
+    tag: &[u8; 16],
+) -> Result<SecretBytes, VaultError> {
+    let (kx, mut n2) = derive_xaes_subkey(key, nonce)?;
+    let res = aes_256_gcm_decrypt(kx.expose(), &n2, aad, ciphertext, tag);
+    wipe(&mut n2);
+    res
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -425,5 +534,70 @@ mod tests {
         bad_tag[0] ^= 0x01;
         assert!(aes_256_gcm_decrypt(&key, &nonce, aad, &gcm_ct, &bad_tag).is_err());
         assert!(aes_256_gcm_decrypt(&key, &nonce, b"wrong-aad", &gcm_ct, &tag).is_err());
+    }
+
+    #[test]
+    fn xaes_256_gcm_matches_c2sp_vectors_and_rejects_tampering() {
+        let nonce_alpha: [u8; 24] = *b"ABCDEFGHIJKLMNOPQRSTUVWX";
+
+        let (ct1, tag1) = xaes_256_gcm_encrypt(&[0x01u8; 32], &nonce_alpha, b"", b"XAES-256-GCM").unwrap();
+        let mut combined1 = ct1.clone();
+        combined1.extend_from_slice(&tag1);
+        assert_eq!(hex(&combined1), "ce546ef63c9cc60765923609b33a9a1974e96e52daf2fcf7075e2271");
+        assert_eq!(
+            xaes_256_gcm_decrypt(&[0x01u8; 32], &nonce_alpha, b"", &ct1, &tag1).unwrap().expose(),
+            b"XAES-256-GCM"
+        );
+
+        let (ct2, tag2) = xaes_256_gcm_encrypt(
+            &[0x03u8; 32],
+            &nonce_alpha,
+            b"c2sp.org/XAES-256-GCM",
+            b"XAES-256-GCM",
+        )
+        .unwrap();
+        let mut combined2 = ct2.clone();
+        combined2.extend_from_slice(&tag2);
+        assert_eq!(hex(&combined2), "986ec1832593df5443a179437fd083bf3fdb41abd740a21f71eb769d");
+
+        let (ct3, tag3) = xaes_256_gcm_encrypt(&[0x42u8; 32], &[0x24u8; 24], b"aad", b"").unwrap();
+        let mut combined3 = ct3.clone();
+        combined3.extend_from_slice(&tag3);
+        assert_eq!(hex(&combined3), "18ef199c103f13f2e1ce85cf374b9997");
+        assert_eq!(
+            xaes_256_gcm_decrypt(&[0x42u8; 32], &[0x24u8; 24], b"aad", &ct3, &tag3).unwrap().expose(),
+            b""
+        );
+
+        let (ct4, tag4) = xaes_256_gcm_encrypt(&[0x42u8; 32], &[0x24u8; 24], b"", &[0x11u8; 17]).unwrap();
+        let mut combined4 = ct4.clone();
+        combined4.extend_from_slice(&tag4);
+        assert_eq!(
+            hex(&combined4),
+            "ad5c0f01a138cecf2105b59c272f9c753a9e5deb768d43176de5ad57ce51818a93"
+        );
+
+        let (ct5, tag5) = xaes_256_gcm_encrypt(
+            &[0x42u8; 32],
+            &[0x24u8; 24],
+            b"aad",
+            b"The quick brown fox jumps over the lazy dog",
+        )
+        .unwrap();
+        let mut combined5 = ct5.clone();
+        combined5.extend_from_slice(&tag5);
+        assert_eq!(
+            hex(&combined5),
+            "e8257b30c15cb6bd5b34c6ff5949e3444d3eb310e11eef91efd172b8bf2d73f6e8987bd472107d0c660e4ad8ab245fa9f6dca83a0ebfd854a7eb43"
+        );
+        assert_eq!(
+            xaes_256_gcm_decrypt(&[0x42u8; 32], &[0x24u8; 24], b"aad", &ct5, &tag5).unwrap().expose(),
+            b"The quick brown fox jumps over the lazy dog"
+        );
+
+        let mut bad_tag = tag5;
+        bad_tag[15] ^= 0x01;
+        assert!(xaes_256_gcm_decrypt(&[0x42u8; 32], &[0x24u8; 24], b"aad", &ct5, &bad_tag).is_err());
+        assert!(xaes_256_gcm_decrypt(&[0x42u8; 32], &[0x24u8; 24], b"bad", &ct5, &tag5).is_err());
     }
 }

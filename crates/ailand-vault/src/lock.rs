@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use ailand_core::base64;
-use ailand_core::json::{json_escape, parse_json, JsonValue};
+use ailand_core::json::{json_escape, parse_json};
 
 use crate::cipher::KdfConfig;
 use crate::cng::{
@@ -54,7 +54,7 @@ pub fn wrap_symmetric_key_with_tpm_sig(
     let mut nonce = [0u8; 12];
     random_bytes(&mut nonce)?;
     let aad = build_hello_aad(&challenge);
-    let plain = sym_key.to_64_wiped();
+    let plain = sym_key.to_sealed_bytes();
     let (ct, tag) = aes_256_gcm_encrypt(sealing_key.expose(), &nonce, &aad, plain.expose())?;
     let wrapped = HelloWrappedKey {
         challenge_b64: base64::encode(&challenge),
@@ -96,8 +96,17 @@ pub fn unwrap_symmetric_key_with_tpm_sig(
         .map_err(|_| VaultError::Hello("Windows Hello key mismatch — use master password"))?;
     wipe(&mut nonce);
     wipe(&mut tag);
-    SymmetricKey::from_64(plain.expose())
+    SymmetricKey::from_sealed_bytes(plain.expose())
         .ok_or(VaultError::Hello("Unwrapped symmetric key length invalid"))
+}
+
+/// Lightweight metadata from `vault.sealed` held in RAM when locked (excludes 500+ KB `sync_json`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SealedVaultMeta {
+    pub server_url: String,
+    pub email: String,
+    pub hello_enrolled: bool,
+    pub api_secret_set: bool,
 }
 
 /// On-disk sealed vault envelope. NEVER stores plaintext passwords, master password, or TOTP seeds.
@@ -115,12 +124,61 @@ pub struct SealedVaultRecord {
     pub hello_wrapped_key: Option<HelloWrappedKey>,
     /// Optional DPAPI-protected refresh token (`dpapi:<base64>`).
     pub dpapi_refresh_token: Option<String>,
+    /// Optional DPAPI-protected Personal API Key client_id (`dpapi:<base64>`).
+    pub dpapi_api_client_id: Option<String>,
+    /// Optional DPAPI-protected Personal API Key client_secret (`dpapi:<base64>`).
+    pub dpapi_api_client_secret: Option<String>,
 }
 
 impl SealedVaultRecord {
     pub fn default_path() -> Option<PathBuf> {
         let base = std::env::var_os("LOCALAPPDATA")?;
         Some(PathBuf::from(base).join("AilandNative").join("vault.sealed"))
+    }
+
+    /// Returns lightweight metadata without cloning the encrypted sync JSON payload.
+    pub fn meta(&self) -> SealedVaultMeta {
+        SealedVaultMeta {
+            server_url: self.server_url.clone(),
+            email: self.email.clone(),
+            hello_enrolled: self.hello_wrapped_key.is_some(),
+            api_secret_set: self.dpapi_api_client_secret.is_some(),
+        }
+    }
+
+    /// Parses only lightweight metadata fields from `vault.sealed`, skipping `sync_json` with zero allocation.
+    pub fn parse_meta_json(raw: &str) -> Option<SealedVaultMeta> {
+        let mut server_url = None;
+        let mut email = None;
+        let mut hello_enrolled = false;
+        let mut api_secret_set = false;
+        let ok = scan_top_level_object_fields(raw, |key_raw, val_raw| {
+            match key_raw {
+                "server_url" => server_url = parse_json_str_token(val_raw),
+                "email" => email = parse_json_str_token(val_raw),
+                "hello" => hello_enrolled = val_raw.starts_with('{'),
+                "api_secret" => {
+                    api_secret_set = val_raw.starts_with('"') && val_raw != "\"\"";
+                }
+                _ => {}
+            }
+            true
+        });
+        if !ok {
+            return None;
+        }
+        Some(SealedVaultMeta {
+            server_url: server_url?,
+            email: email?,
+            hello_enrolled,
+            api_secret_set,
+        })
+    }
+
+    /// Reads only lightweight metadata from disk without retaining `sync_json` in memory.
+    pub fn load_meta_from_path(path: &Path) -> Option<SealedVaultMeta> {
+        let raw = std::fs::read_to_string(path).ok()?;
+        Self::parse_meta_json(&raw)
     }
 
     pub fn set_refresh_token(&mut self, token: &SecretString) {
@@ -136,6 +194,28 @@ impl SealedVaultRecord {
         let raw = self.dpapi_refresh_token.as_deref()?;
         let enc = raw.strip_prefix("dpapi:")?;
         ailand_storage::dpapi_unprotect_base64(enc).map(SecretString::new)
+    }
+
+    pub fn set_api_credentials(&mut self, client_id: &str, client_secret: &SecretString) {
+        let cid = client_id.trim();
+        if cid.is_empty() || client_secret.is_empty() {
+            self.dpapi_api_client_id = None;
+            self.dpapi_api_client_secret = None;
+        } else {
+            self.dpapi_api_client_id = ailand_storage::dpapi_protect_base64(cid)
+                .map(|enc| format!("dpapi:{enc}"));
+            self.dpapi_api_client_secret =
+                ailand_storage::dpapi_protect_base64(client_secret.expose())
+                    .map(|enc| format!("dpapi:{enc}"));
+        }
+    }
+
+    pub fn get_api_credentials(&self) -> Option<(String, SecretString)> {
+        let raw_id = self.dpapi_api_client_id.as_deref()?.strip_prefix("dpapi:")?;
+        let raw_sec = self.dpapi_api_client_secret.as_deref()?.strip_prefix("dpapi:")?;
+        let cid = ailand_storage::dpapi_unprotect_base64(raw_id)?;
+        let csec = ailand_storage::dpapi_unprotect_base64(raw_sec)?;
+        Some((cid, SecretString::new(csec)))
     }
 
     pub fn to_json(&self) -> String {
@@ -159,8 +239,16 @@ impl SealedVaultRecord {
             Some(r) => format!("\"{}\"", json_escape(r)),
             None => String::from("null"),
         };
+        let api_id_json = match &self.dpapi_api_client_id {
+            Some(r) => format!("\"{}\"", json_escape(r)),
+            None => String::from("null"),
+        };
+        let api_sec_json = match &self.dpapi_api_client_secret {
+            Some(r) => format!("\"{}\"", json_escape(r)),
+            None => String::from("null"),
+        };
         format!(
-            r#"{{"v":1,"server_url":"{}","email":"{}","device_id":"{}","kdf_type":{kdf_type},"kdf_iter":{kdf_iter},"kdf_mem":{kdf_mem},"kdf_par":{kdf_par},"protected_key":"{}","sync_json":"{}","hello":{hello_json},"refresh":{refresh_json}}}"#,
+            r#"{{"v":1,"server_url":"{}","email":"{}","device_id":"{}","kdf_type":{kdf_type},"kdf_iter":{kdf_iter},"kdf_mem":{kdf_mem},"kdf_par":{kdf_par},"protected_key":"{}","sync_json":"{}","hello":{hello_json},"refresh":{refresh_json},"api_id":{api_id_json},"api_secret":{api_sec_json}}}"#,
             json_escape(&self.server_url),
             json_escape(&self.email),
             json_escape(&self.device_id),
@@ -170,41 +258,92 @@ impl SealedVaultRecord {
     }
 
     pub fn from_json(raw: &str) -> Option<Self> {
-        let v = parse_json(raw)?;
-        let server_url = v.get("server_url")?.as_str()?.to_string();
-        let email = v.get("email")?.as_str()?.to_string();
-        let device_id = v.get("device_id")?.as_str()?.to_string();
-        let protected_key = v.get("protected_key")?.as_str()?.to_string();
-        let encrypted_sync_json = v.get("sync_json").and_then(JsonValue::as_str).unwrap_or("").to_string();
-        let kdf_type = v.get("kdf_type").and_then(JsonValue::as_i64).unwrap_or(0);
-        let kdf_iter = v.get("kdf_iter").and_then(JsonValue::as_i64).unwrap_or(600_000).max(1) as u32;
+        let mut server_url: Option<String> = None;
+        let mut email: Option<String> = None;
+        let mut device_id: Option<String> = None;
+        let mut protected_key: Option<String> = None;
+        let mut encrypted_sync_json = String::new();
+        let mut kdf_type: i64 = 0;
+        let mut kdf_iter: i64 = 600_000;
+        let mut kdf_mem: i64 = 64;
+        let mut kdf_par: i64 = 4;
+        let mut hello_wrapped_key: Option<HelloWrappedKey> = None;
+        let mut dpapi_refresh_token: Option<String> = None;
+        let mut dpapi_api_client_id: Option<String> = None;
+        let mut dpapi_api_client_secret: Option<String> = None;
+
+        let ok = scan_top_level_object_fields(raw, |key_raw, val_raw| {
+            match key_raw {
+                "server_url" => server_url = parse_json_str_token(val_raw),
+                "email" => email = parse_json_str_token(val_raw),
+                "device_id" => device_id = parse_json_str_token(val_raw),
+                "protected_key" => protected_key = parse_json_str_token(val_raw),
+                "sync_json" => {
+                    if let Some(s) = parse_json_str_token(val_raw) {
+                        encrypted_sync_json = s;
+                    }
+                }
+                "kdf_type" => {
+                    if let Ok(n) = val_raw.parse::<i64>() {
+                        kdf_type = n;
+                    }
+                }
+                "kdf_iter" => {
+                    if let Ok(n) = val_raw.parse::<i64>() {
+                        kdf_iter = n;
+                    }
+                }
+                "kdf_mem" => {
+                    if let Ok(n) = val_raw.parse::<i64>() {
+                        kdf_mem = n;
+                    }
+                }
+                "kdf_par" => {
+                    if let Ok(n) = val_raw.parse::<i64>() {
+                        kdf_par = n;
+                    }
+                }
+                "hello" if val_raw.starts_with('{') => {
+                    hello_wrapped_key = parse_json(val_raw).and_then(|h| {
+                        Some(HelloWrappedKey {
+                            challenge_b64: h.get("challenge")?.as_str()?.to_string(),
+                            nonce_b64: h.get("nonce")?.as_str()?.to_string(),
+                            ciphertext_b64: h.get("ct")?.as_str()?.to_string(),
+                            tag_b64: h.get("tag")?.as_str()?.to_string(),
+                        })
+                    });
+                }
+                "refresh" => dpapi_refresh_token = parse_json_str_token(val_raw),
+                "api_id" => dpapi_api_client_id = parse_json_str_token(val_raw),
+                "api_secret" => dpapi_api_client_secret = parse_json_str_token(val_raw),
+                _ => {}
+            }
+            true
+        });
+        if !ok {
+            return None;
+        }
+        let kdf_iter_u32 = kdf_iter.max(1) as u32;
         let kdf = if kdf_type == 1 {
             KdfConfig::Argon2id {
-                iterations: kdf_iter,
-                memory_mb: v.get("kdf_mem").and_then(JsonValue::as_i64).unwrap_or(64).clamp(15, 1024) as u32,
-                parallelism: v.get("kdf_par").and_then(JsonValue::as_i64).unwrap_or(4).clamp(1, 16) as u32,
+                iterations: kdf_iter_u32,
+                memory_mb: kdf_mem.clamp(15, 1024) as u32,
+                parallelism: kdf_par.clamp(1, 16) as u32,
             }
         } else {
-            KdfConfig::Pbkdf2Sha256 { iterations: kdf_iter }
+            KdfConfig::Pbkdf2Sha256 { iterations: kdf_iter_u32 }
         };
-        let hello_wrapped_key = v.get("hello").and_then(|h| {
-            Some(HelloWrappedKey {
-                challenge_b64: h.get("challenge")?.as_str()?.to_string(),
-                nonce_b64: h.get("nonce")?.as_str()?.to_string(),
-                ciphertext_b64: h.get("ct")?.as_str()?.to_string(),
-                tag_b64: h.get("tag")?.as_str()?.to_string(),
-            })
-        });
-        let dpapi_refresh_token = v.get("refresh").and_then(JsonValue::as_str).map(String::from);
         Some(Self {
-            server_url,
-            email,
-            device_id,
+            server_url: server_url?,
+            email: email?,
+            device_id: device_id?,
             kdf,
-            protected_key,
+            protected_key: protected_key?,
             encrypted_sync_json,
             hello_wrapped_key,
             dpapi_refresh_token,
+            dpapi_api_client_id,
+            dpapi_api_client_secret,
         })
     }
 
@@ -228,6 +367,179 @@ impl SealedVaultRecord {
     pub fn delete_file(path: &Path) {
         let _ = std::fs::remove_file(path);
     }
+}
+
+fn skip_ws(bytes: &[u8], mut pos: usize) -> usize {
+    while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t' | b'\r' | b'\n') {
+        pos += 1;
+    }
+    pos
+}
+
+/// Advances past a double-quoted JSON string starting at `pos` (`bytes[pos] == b'"'`),
+/// returning the index immediately after the closing `"`.
+fn skip_json_string(bytes: &[u8], start: usize) -> Option<usize> {
+    if bytes.get(start) != Some(&b'"') {
+        return None;
+    }
+    let mut i = start + 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i = i.checked_add(2)?,
+            b'"' => return Some(i + 1),
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+/// Advances past any JSON value starting at `start` without allocating.
+fn skip_json_value(bytes: &[u8], start: usize) -> Option<usize> {
+    let pos = skip_ws(bytes, start);
+    let first = *bytes.get(pos)?;
+    match first {
+        b'"' => skip_json_string(bytes, pos),
+        b'{' | b'[' => {
+            let mut depth = 0usize;
+            let mut i = pos;
+            while i < bytes.len() {
+                match bytes[i] {
+                    b'"' => i = skip_json_string(bytes, i)?,
+                    b'{' | b'[' => {
+                        depth += 1;
+                        i += 1;
+                    }
+                    b'}' | b']' => {
+                        depth = depth.checked_sub(1)?;
+                        i += 1;
+                        if depth == 0 {
+                            return Some(i);
+                        }
+                    }
+                    _ => i += 1,
+                }
+            }
+            None
+        }
+        _ => {
+            let mut i = pos;
+            while i < bytes.len() && !matches!(bytes[i], b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n') {
+                i += 1;
+            }
+            (i > pos).then_some(i)
+        }
+    }
+}
+
+/// Scans top-level fields of a JSON object without building a `JsonValue` AST.
+/// Passes raw unquoted key slice (for simple ASCII keys without escapes) and raw trimmed value slice.
+pub(crate) fn scan_top_level_object_fields<'a>(
+    raw: &'a str,
+    mut on_field: impl FnMut(&str, &'a str) -> bool,
+) -> bool {
+    let bytes = raw.as_bytes();
+    let mut pos = skip_ws(bytes, 0);
+    if bytes.get(pos) != Some(&b'{') {
+        return false;
+    }
+    pos = skip_ws(bytes, pos + 1);
+    if bytes.get(pos) == Some(&b'}') {
+        return true;
+    }
+    loop {
+        if bytes.get(pos) != Some(&b'"') {
+            return false;
+        }
+        let key_end = match skip_json_string(bytes, pos) {
+            Some(e) => e,
+            None => return false,
+        };
+        let key_inner = &raw[pos + 1..key_end - 1];
+        pos = skip_ws(bytes, key_end);
+        if bytes.get(pos) != Some(&b':') {
+            return false;
+        }
+        let val_start = skip_ws(bytes, pos + 1);
+        let val_end = match skip_json_value(bytes, val_start) {
+            Some(e) => e,
+            None => return false,
+        };
+        let val_slice = &raw[val_start..val_end];
+        if !on_field(key_inner, val_slice) {
+            return true;
+        }
+        pos = skip_ws(bytes, val_end);
+        match bytes.get(pos) {
+            Some(b',') => pos = skip_ws(bytes, pos + 1),
+            Some(b'}') => return true,
+            _ => return false,
+        }
+    }
+}
+
+fn parse_hex4(bytes: &[u8], i: usize) -> Option<u16> {
+    let slice = bytes.get(i..i + 4)?;
+    let s = std::str::from_utf8(slice).ok()?;
+    u16::from_str_radix(s, 16).ok()
+}
+
+fn parse_json_str_token(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    if bytes.len() < 2 || bytes[0] != b'"' || bytes[bytes.len() - 1] != b'"' {
+        return None;
+    }
+    let inner = &bytes[1..bytes.len() - 1];
+    if !inner.contains(&b'\\') {
+        return std::str::from_utf8(inner).ok().map(String::from);
+    }
+    let mut out = String::with_capacity(inner.len());
+    let mut i = 0usize;
+    let mut run_start = 0usize;
+    while i < inner.len() {
+        if inner[i] != b'\\' {
+            i += 1;
+            continue;
+        }
+        if i > run_start {
+            out.push_str(std::str::from_utf8(&inner[run_start..i]).ok()?);
+        }
+        let esc = *inner.get(i + 1)?;
+        i += 2;
+        match esc {
+            b'"' => out.push('"'),
+            b'\\' => out.push('\\'),
+            b'/' => out.push('/'),
+            b'b' => out.push('\u{0008}'),
+            b'f' => out.push('\u{000C}'),
+            b'n' => out.push('\n'),
+            b'r' => out.push('\r'),
+            b't' => out.push('\t'),
+            b'u' => {
+                let code = parse_hex4(inner, i)?;
+                i += 4;
+                if (0xD800..=0xDBFF).contains(&code) {
+                    if inner.get(i..i + 2) != Some(b"\\u") {
+                        return None;
+                    }
+                    let low = parse_hex4(inner, i + 2)?;
+                    if !(0xDC00..=0xDFFF).contains(&low) {
+                        return None;
+                    }
+                    i += 6;
+                    let scalar = 0x10000 + (((code as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
+                    out.push(char::from_u32(scalar)?);
+                } else {
+                    out.push(char::from_u32(code as u32)?);
+                }
+            }
+            _ => return None,
+        }
+        run_start = i;
+    }
+    if run_start < inner.len() {
+        out.push_str(std::str::from_utf8(&inner[run_start..]).ok()?);
+    }
+    Some(out)
 }
 
 /// Generates a random RFC 4122 v4 UUID string for Bitwarden `deviceIdentifier`.
@@ -292,6 +604,14 @@ mod tests {
         let mut bad_wrap = wrapped.clone();
         bad_wrap.challenge_b64 = base64::encode(&[0x5Bu8; 32]);
         assert!(unwrap_symmetric_key_with_tpm_sig(&bad_wrap, tpm_sig).is_err());
+
+        // V2 COSE XAES-256-GCM symmetric key also round-trips cleanly.
+        let v2_sym = SymmetricKey::xaes_256_gcm([0x33u8; 32], [0x44u8; 16]);
+        let v2_wrap = wrap_symmetric_key_with_tpm_sig(&v2_sym, challenge, tpm_sig).unwrap();
+        let v2_unwrap = unwrap_symmetric_key_with_tpm_sig(&v2_wrap, tpm_sig).unwrap();
+        assert_eq!(v2_unwrap.kind(), crate::secret::SymmetricKeyKind::XAes256Gcm);
+        assert_eq!(v2_unwrap.enc_key(), v2_sym.enc_key());
+        assert_eq!(v2_unwrap.key_id(), v2_sym.key_id());
     }
 
     #[test]
@@ -305,10 +625,14 @@ mod tests {
             encrypted_sync_json: r#"{"ciphers":[]}"#.into(),
             hello_wrapped_key: None,
             dpapi_refresh_token: None,
+            dpapi_api_client_id: None,
+            dpapi_api_client_secret: None,
         };
         rec.set_refresh_token(&SecretString::from_str_copy("rt-super-secret-value"));
+        rec.set_api_credentials("user.1234", &SecretString::from_str_copy("api-super-secret-value"));
         let json = rec.to_json();
         assert!(!json.contains("rt-super-secret-value"));
+        assert!(!json.contains("api-super-secret-value"));
 
         let parsed = SealedVaultRecord::from_json(&json).unwrap();
         assert_eq!(parsed.email, "alice@example.com");
@@ -317,5 +641,57 @@ mod tests {
             parsed.get_refresh_token().unwrap().expose(),
             "rt-super-secret-value"
         );
+        let (cid, csec) = parsed.get_api_credentials().unwrap();
+        assert_eq!(cid, "user.1234");
+        assert_eq!(csec.expose(), "api-super-secret-value");
+    }
+
+    #[test]
+    fn parse_meta_and_streaming_from_json_skip_large_sync_json() {
+        let big_sync = format!(
+            r#"{{"profile":{{"email":"a@b.com"}},"ciphers":[{{"id":"1","name":"x\"{{}}y","emoji":"{}"}}]}}"#,
+            "\u{1F510}".repeat(64)
+        );
+        let rec = SealedVaultRecord {
+            server_url: "https://vault.bitwarden.eu".into(),
+            email: "meta@example.com".into(),
+            device_id: "dev-123".into(),
+            kdf: KdfConfig::Pbkdf2Sha256 { iterations: 600_000 },
+            protected_key: "2.a|b|c".into(),
+            encrypted_sync_json: big_sync.clone(),
+            hello_wrapped_key: Some(HelloWrappedKey {
+                challenge_b64: "Y2g=".into(),
+                nonce_b64: "bm8=".into(),
+                ciphertext_b64: "Y3Q=".into(),
+                tag_b64: "dGc=".into(),
+            }),
+            dpapi_refresh_token: Some("dpapi:rt".into()),
+            dpapi_api_client_id: Some("dpapi:cid".into()),
+            dpapi_api_client_secret: Some("dpapi:csec".into()),
+        };
+        let raw = rec.to_json();
+        let meta = SealedVaultRecord::parse_meta_json(&raw).expect("meta parsed");
+        assert_eq!(meta.server_url, "https://vault.bitwarden.eu");
+        assert_eq!(meta.email, "meta@example.com");
+        assert!(meta.hello_enrolled);
+        assert!(meta.api_secret_set);
+
+        let decoded = SealedVaultRecord::from_json(&raw).expect("record parsed");
+        assert_eq!(decoded.encrypted_sync_json, big_sync);
+        assert_eq!(decoded.kdf, KdfConfig::Pbkdf2Sha256 { iterations: 600_000 });
+        assert_eq!(decoded.hello_wrapped_key, rec.hello_wrapped_key);
+        assert_eq!(decoded.dpapi_refresh_token.as_deref(), Some("dpapi:rt"));
+        assert_eq!(decoded.dpapi_api_client_id.as_deref(), Some("dpapi:cid"));
+        assert_eq!(decoded.dpapi_api_client_secret.as_deref(), Some("dpapi:csec"));
+
+        // Ensure null hello & missing api_secret report false.
+        let bare = SealedVaultRecord {
+            hello_wrapped_key: None,
+            dpapi_api_client_secret: None,
+            ..rec
+        };
+        let bare_meta = SealedVaultRecord::parse_meta_json(&bare.to_json()).expect("bare meta");
+        assert!(!bare_meta.hello_enrolled);
+        assert!(!bare_meta.api_secret_set);
     }
 }

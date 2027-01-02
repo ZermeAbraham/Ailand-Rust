@@ -36,6 +36,8 @@ pub enum ToastKind {
     #[default]
     Info,
     Otp,
+    MagicLink,
+    VaultFill,
     Gamepad,
     Power,
     Download,
@@ -55,6 +57,7 @@ pub struct ToastData {
     pub accent: Option<ColorRgba>,
     pub action_path: Option<String>,
     pub action_label: Option<String>,
+    pub secondary_action_label: Option<String>,
     pub swatch: Option<ColorRgba>,
 }
 
@@ -81,12 +84,18 @@ impl ToastData {
             accent,
             action_path,
             action_label: None,
+            secondary_action_label: None,
             swatch: None,
         }
     }
 
     pub fn with_action_label(mut self, label: impl Into<String>) -> Self {
         self.action_label = Some(label.into());
+        self
+    }
+
+    pub fn with_secondary_action_label(mut self, label: impl Into<String>) -> Self {
+        self.secondary_action_label = Some(label.into());
         self
     }
 

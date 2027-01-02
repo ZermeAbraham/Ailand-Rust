@@ -6,8 +6,8 @@ use std::path::PathBuf;
 
 use ailand_core::{GameBarTab, HubTab, ThemeId};
 use ailand_platform::{
-    append_error_log, attach_parent_console, show_fatal_error_dialog, IslandApp, RenderBackend,
-    RunOptions,
+    append_error_log, attach_parent_console, run_context_probe_cli, run_vault_hello_cli,
+    show_fatal_error_dialog, IslandApp, RenderBackend, RunOptions,
 };
 
 fn parse_report_path(args: &[String]) -> Option<PathBuf> {
@@ -134,6 +134,30 @@ fn install_panic_hook() {
 fn main() {
     install_panic_hook();
     let args: Vec<String> = env::args().skip(1).collect();
+    // Headless ephemeral helpers: MUST run before attach_parent_console() and single-instance mutex
+    // so UIA / WinRT Windows Hello DLLs never stay loaded in the resident process.
+    if let Some(pos) = args.iter().position(|a| a == "--probe-context") {
+        let hwnd_raw = args
+            .get(pos + 1)
+            .and_then(|s| s.parse::<isize>().ok())
+            .unwrap_or(0);
+        let is_browser = args.get(pos + 2).is_some_and(|s| s == "1");
+        println!("{}", run_context_probe_cli(hwnd_raw, is_browser));
+        return;
+    }
+    if let Some(pos) = args.iter().position(|a| a == "--vault-hello") {
+        let op = args.get(pos + 1).map(String::as_str).unwrap_or("");
+        match run_vault_hello_cli(op) {
+            Ok(out) => {
+                println!("{out}");
+            }
+            Err(err) => {
+                eprintln!("{err}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     let is_cli = args.iter().any(|a| {
         matches!(
             a.as_str(),

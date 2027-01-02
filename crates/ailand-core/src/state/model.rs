@@ -6,7 +6,7 @@ use crate::gaming::GameBarModel;
 use crate::layout::{
     compute_target_pill_with_compact_w, stage_size_for_mode, ExpandedAction, HubTab, PillGeometry,
     RectF, StageMode, COMPACT_H, COMPACT_MEDIA_H, COMPACT_MEDIA_MAX_W, COMPACT_MEDIA_MIN_W,
-    COMPACT_MEDIA_W, COMPACT_RADIUS, TOP_PAD_NORMAL,
+    COMPACT_MEDIA_W, COMPACT_RADIUS, TOAST_H, TOAST_RADIUS, TOAST_W, TOP_PAD_NORMAL,
 };
 use crate::media::{resolve_compact_lyric_text, MediaSnapshot};
 use crate::motion::{Spring1D, SpringParams, SpringRect, SPRING_COLLAPSE, SPRING_EXPAND, SPRING_LYRIC_GLIDE};
@@ -306,6 +306,9 @@ impl IslandModel {
             m.clipboard = false;
             m.weather = false;
         }
+        if self.active_tab != HubTab::Vault && self.vault.is_none() {
+            m.vault = false;
+        }
         m
     }
 
@@ -414,6 +417,19 @@ impl IslandModel {
     /// Computes the resting pill geometry for `state`, widening idle Compact when privacy,
     /// a Live Activity, or an Express Timer is active.
     pub fn target_pill_for(&self, state: IslandState) -> PillGeometry {
+        if state == IslandState::Toast
+            && self
+                .toast
+                .as_ref()
+                .is_some_and(|t| t.secondary_action_label.is_some())
+        {
+            let pw = 444.0_f32.min(self.stage_w_dip - 16.0).max(TOAST_W);
+            let x = ((self.stage_w_dip - pw) * 0.5).max(0.0);
+            return PillGeometry {
+                rect: RectF::new(x, TOP_PAD_NORMAL, pw, TOAST_H),
+                radius: TOAST_RADIUS,
+            };
+        }
         if state == IslandState::Compact && (self.live_activity.is_some() || self.express_timer.is_some()) {
             let pw = crate::live_activity::COMPACT_ACTIVITY_W;
             let ph = COMPACT_H;
@@ -507,5 +523,22 @@ impl IslandModel {
                 self.pill_spring.set_target(target);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod model_vault_tests {
+    use super::*;
+
+    #[test]
+    fn effective_modules_hides_vault_when_inactive() {
+        let mut m = IslandModel::new();
+        m.settings.mod_vault = true;
+        m.active_tab = HubTab::Home;
+        m.vault = None;
+        assert!(!m.effective_modules().vault);
+
+        m.active_tab = HubTab::Vault;
+        assert!(m.effective_modules().vault);
     }
 }

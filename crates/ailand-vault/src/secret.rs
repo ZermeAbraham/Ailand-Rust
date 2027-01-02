@@ -209,16 +209,59 @@ impl Drop for SecretKey32 {
     }
 }
 
-/// Bitwarden 64-byte symmetric key pair (AES-256-CBC key + HMAC-SHA256 key), wiped on drop.
-/// Intentionally does NOT implement `Debug` or `Display`.
+/// Algorithm kind carried by a Bitwarden `SymmetricKey`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SymmetricKeyKind {
+    Aes256CbcHmac = 0,
+    XAes256Gcm = 1,
+    Aes256Gcm = 2,
+    Aes256Cbc = 3,
+}
+
+/// Bitwarden symmetric key (V1 64-byte AES-256-CBC+HMAC, 32-byte AES-256-CBC, or
+/// V2 COSE XAES-256-GCM / AES-256-GCM with 16-byte key ID stored in `mac_key[..16]`),
+/// wiped on drop. Intentionally does NOT implement `Debug` or `Display`.
 pub struct SymmetricKey {
+    kind: SymmetricKeyKind,
     enc_key: [u8; 32],
     mac_key: [u8; 32],
 }
 
 impl SymmetricKey {
     pub fn new(enc_key: [u8; 32], mac_key: [u8; 32]) -> Self {
-        Self { enc_key, mac_key }
+        Self {
+            kind: SymmetricKeyKind::Aes256CbcHmac,
+            enc_key,
+            mac_key,
+        }
+    }
+
+    pub fn xaes_256_gcm(enc_key: [u8; 32], key_id: [u8; 16]) -> Self {
+        let mut mac_key = [0u8; 32];
+        mac_key[..16].copy_from_slice(&key_id);
+        Self {
+            kind: SymmetricKeyKind::XAes256Gcm,
+            enc_key,
+            mac_key,
+        }
+    }
+
+    pub fn aes_256_gcm(enc_key: [u8; 32], key_id: [u8; 16]) -> Self {
+        let mut mac_key = [0u8; 32];
+        mac_key[..16].copy_from_slice(&key_id);
+        Self {
+            kind: SymmetricKeyKind::Aes256Gcm,
+            enc_key,
+            mac_key,
+        }
+    }
+
+    pub fn aes_256_cbc(enc_key: [u8; 32]) -> Self {
+        Self {
+            kind: SymmetricKeyKind::Aes256Cbc,
+            enc_key,
+            mac_key: [0u8; 32],
+        }
     }
 
     pub fn from_64(bytes: &[u8]) -> Option<Self> {
@@ -229,7 +272,16 @@ impl SymmetricKey {
         let mut mac_key = [0u8; 32];
         enc_key.copy_from_slice(&bytes[..32]);
         mac_key.copy_from_slice(&bytes[32..64]);
-        Some(Self { enc_key, mac_key })
+        Some(Self {
+            kind: SymmetricKeyKind::Aes256CbcHmac,
+            enc_key,
+            mac_key,
+        })
+    }
+
+    #[inline]
+    pub fn kind(&self) -> SymmetricKeyKind {
+        self.kind
     }
 
     #[inline]
@@ -242,11 +294,83 @@ impl SymmetricKey {
         &self.mac_key
     }
 
+    #[inline]
+    pub fn key_id(&self) -> Option<&[u8; 16]> {
+        match self.kind {
+            SymmetricKeyKind::XAes256Gcm | SymmetricKeyKind::Aes256Gcm => {
+                self.mac_key[..16].try_into().ok()
+            }
+            SymmetricKeyKind::Aes256CbcHmac | SymmetricKeyKind::Aes256Cbc => None,
+        }
+    }
+
+    pub fn clone_secret(&self) -> Self {
+        Self {
+            kind: self.kind,
+            enc_key: self.enc_key,
+            mac_key: self.mac_key,
+        }
+    }
+
     pub fn to_64_wiped(&self) -> SecretBytes {
         let mut buf = Vec::with_capacity(64);
         buf.extend_from_slice(&self.enc_key);
         buf.extend_from_slice(&self.mac_key);
         SecretBytes::new(buf)
+    }
+
+    /// Serializes this key for sealed TPM/Hello wrapping (`64B` preserves legacy CBC+HMAC format).
+    pub fn to_sealed_bytes(&self) -> SecretBytes {
+        match self.kind {
+            SymmetricKeyKind::Aes256CbcHmac => self.to_64_wiped(),
+            SymmetricKeyKind::XAes256Gcm => {
+                let mut buf = Vec::with_capacity(49);
+                buf.push(SymmetricKeyKind::XAes256Gcm as u8);
+                buf.extend_from_slice(&self.enc_key);
+                buf.extend_from_slice(&self.mac_key[..16]);
+                SecretBytes::new(buf)
+            }
+            SymmetricKeyKind::Aes256Gcm => {
+                let mut buf = Vec::with_capacity(49);
+                buf.push(SymmetricKeyKind::Aes256Gcm as u8);
+                buf.extend_from_slice(&self.enc_key);
+                buf.extend_from_slice(&self.mac_key[..16]);
+                SecretBytes::new(buf)
+            }
+            SymmetricKeyKind::Aes256Cbc => {
+                let mut buf = Vec::with_capacity(33);
+                buf.push(SymmetricKeyKind::Aes256Cbc as u8);
+                buf.extend_from_slice(&self.enc_key);
+                SecretBytes::new(buf)
+            }
+        }
+    }
+
+    /// Deserializes a key produced by `to_sealed_bytes` (including legacy 64-byte envelopes).
+    pub fn from_sealed_bytes(bytes: &[u8]) -> Option<Self> {
+        match bytes.len() {
+            64 => Self::from_64(bytes),
+            49 if bytes[0] == SymmetricKeyKind::XAes256Gcm as u8 => {
+                let mut enc = [0u8; 32];
+                let mut kid = [0u8; 16];
+                enc.copy_from_slice(&bytes[1..33]);
+                kid.copy_from_slice(&bytes[33..49]);
+                Some(Self::xaes_256_gcm(enc, kid))
+            }
+            49 if bytes[0] == SymmetricKeyKind::Aes256Gcm as u8 => {
+                let mut enc = [0u8; 32];
+                let mut kid = [0u8; 16];
+                enc.copy_from_slice(&bytes[1..33]);
+                kid.copy_from_slice(&bytes[33..49]);
+                Some(Self::aes_256_gcm(enc, kid))
+            }
+            33 if bytes[0] == SymmetricKeyKind::Aes256Cbc as u8 => {
+                let mut enc = [0u8; 32];
+                enc.copy_from_slice(&bytes[1..33]);
+                Some(Self::aes_256_cbc(enc))
+            }
+            _ => None,
+        }
     }
 }
 

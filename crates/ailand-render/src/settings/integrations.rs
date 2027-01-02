@@ -20,7 +20,8 @@ use super::integrations_layout::{
     integ_discord_cred_rects, integ_discord_voice_rects, integ_gemini_rects,
     integ_imap_host_port_rects, integ_imap_mail_rect, integ_imap_pass_rects, integ_imap_prov_rect,
     integ_notif_recheck_rect, integ_otp_test_rect, integ_playnite_btn_rect,
-    integ_vault_autolock_rect, integ_weather_city_rect,
+    integ_vault_api_rects, integ_vault_auth_rects, integ_vault_autolock_rect,
+    integ_vault_cred_rects, integ_vault_server_rects, integ_weather_city_rect,
 };
 use super::{
     col, d2d_r, draw_btn_bg, draw_scrollbar, draw_sep, draw_toggle, row_rect, row_toggle_rect, rr,
@@ -282,12 +283,164 @@ pub(super) fn paint_integrations_section(
                 draw_toggle(dc, brush, tog, st.settings.battery_alerts, accent, hov(SettingsAction::ToggleBatteryAlerts));
             }
             17 => {
+                let v = st.vault;
+                let (sub_txt, sub_col) = if !v.status_text.is_empty() {
+                    let c = if v.is_error {
+                        ColorRgba::from_hex(0xF87171, 0.96)
+                    } else if v.connected {
+                        ColorRgba::from_hex(0x4ADE80, 0.94)
+                    } else {
+                        sec
+                    };
+                    (v.status_text.clone(), c)
+                } else if v.connected {
+                    let hello_tag = if v.hello_enrolled { " · Hello TPM" } else { "" };
+                    (
+                        format!("Conectada: {} · {} entradas{hello_tag}", v.email, v.item_count),
+                        ColorRgba::from_hex(0x4ADE80, 0.94),
+                    )
+                } else {
+                    ("Desconectada · Vincula tu cuenta abajo (0 claves en disco)".to_string(), muted)
+                };
                 text(dc, scratch, brush, prim, "Bóveda Bitwarden / Vaultwarden", &f.label, RectF::new(r.x, r.y + 4.0, r.w - 156.0, 20.0), DWRITE_TEXT_ALIGNMENT_LEADING);
-                text(dc, scratch, brush, muted, "Windows Hello TPM + detección contextual Nivel A (Ctrl+Alt+K)", &f.sub, RectF::new(r.x, r.y + 23.0, r.w - 156.0, 18.0), DWRITE_TEXT_ALIGNMENT_LEADING);
+                text(dc, scratch, brush, sub_col, &sub_txt, &f.sub, RectF::new(r.x, r.y + 23.0, r.w - 156.0, 18.0), DWRITE_TEXT_ALIGNMENT_LEADING);
                 let lock_btn = integ_vault_autolock_rect(vis);
                 draw_btn_bg(dc, brush, lock_btn, 8.0, ColorRgba::new(1.0, 1.0, 1.0, 0.10), hov(SettingsAction::CycleVaultAutolock));
                 text(dc, scratch, brush, prim, &format!("Auto {}m", st.settings.vault_autolock_mins), &f.tiny, lock_btn, DWRITE_TEXT_ALIGNMENT_CENTER);
                 draw_toggle(dc, brush, tog, st.settings.mod_vault, accent, hov(SettingsAction::ToggleModVault));
+            }
+            18 => {
+                text(dc, scratch, brush, prim, "Servidor Bitwarden", &f.label, RectF::new(r.x, r.y + 4.0, 196.0, 38.0), DWRITE_TEXT_ALIGNMENT_LEADING);
+                let (preset_r, url_r) = integ_vault_server_rects(vis);
+                let low = st.vault.server_url.trim().to_ascii_lowercase();
+                let preset_lbl = if low.contains("bitwarden.eu") {
+                    "EU .eu"
+                } else if low.is_empty() || low.contains("bitwarden.com") {
+                    "US .com"
+                } else {
+                    "Custom"
+                };
+                draw_btn_bg(dc, brush, preset_r, 8.0, ColorRgba::new(1.0, 1.0, 1.0, 0.10), hov(SettingsAction::CycleVaultServerPreset));
+                text(dc, scratch, brush, prim, preset_lbl, &f.tiny, preset_r, DWRITE_TEXT_ALIGNMENT_CENTER);
+                let u_val = field_value(st, SettingsTextField::VaultServerUrl, &st.vault.server_url);
+                draw_input_box(
+                    dc, dwrite, scratch, brush, &f.tiny, &f.tiny_untrimmed, url_r,
+                    if u_val.is_empty() { "https://vault.bitwarden.com" } else { &u_val },
+                    st.editing_field == Some(SettingsTextField::VaultServerUrl),
+                    hov(SettingsAction::FocusTextField(SettingsTextField::VaultServerUrl)),
+                    st.vault.server_url.is_empty(), accent, prim, muted,
+                );
+            }
+            19 => {
+                text(dc, scratch, brush, prim, "Cuenta y clave maestra", &f.label, RectF::new(r.x, r.y + 4.0, 196.0, 38.0), DWRITE_TEXT_ALIGNMENT_LEADING);
+                let (email_r, pass_r, eye_r) = integ_vault_cred_rects(vis);
+                let m_val = field_value(st, SettingsTextField::VaultEmail, &st.vault.email);
+                draw_input_box(
+                    dc, dwrite, scratch, brush, &f.tiny, &f.tiny_untrimmed, email_r,
+                    if m_val.is_empty() { "Correo Bitwarden…" } else { &m_val },
+                    st.editing_field == Some(SettingsTextField::VaultEmail),
+                    hov(SettingsAction::FocusTextField(SettingsTextField::VaultEmail)),
+                    st.vault.email.is_empty(), accent, prim, muted,
+                );
+                let pw_editing = st.editing_field == Some(SettingsTextField::VaultMasterPassword);
+                let pw_disp = if pw_editing {
+                    if st.vault.show_master_pass {
+                        format!("{}▏", st.edit_buffer)
+                    } else {
+                        format!("{}▏", "•".repeat(st.edit_buffer.chars().count()))
+                    }
+                } else if st.vault.master_pass_len > 0 {
+                    format!("•••• ({} en RAM)", st.vault.master_pass_len)
+                } else {
+                    "Clave maestra (RAM)…".into()
+                };
+                draw_input_box(
+                    dc, dwrite, scratch, brush, &f.tiny, &f.tiny_untrimmed, pass_r,
+                    &pw_disp, pw_editing,
+                    hov(SettingsAction::FocusTextField(SettingsTextField::VaultMasterPassword)),
+                    st.vault.master_pass_len == 0 && !pw_editing, accent, prim, muted,
+                );
+                let eye_bg = if st.vault.show_master_pass {
+                    accent.with_alpha(0.32)
+                } else {
+                    ColorRgba::new(1.0, 1.0, 1.0, 0.10)
+                };
+                draw_btn_bg(dc, brush, eye_r, 7.0, eye_bg, hov(SettingsAction::ToggleVaultShowPassword));
+                text(
+                    dc, scratch, brush, prim,
+                    if st.vault.show_master_pass { "Ocu" } else { "Ver" },
+                    &f.tiny, eye_r, DWRITE_TEXT_ALIGNMENT_CENTER,
+                );
+            }
+            20 => {
+                text(dc, scratch, brush, prim, "2FA / Verificación", &f.label, RectF::new(r.x, r.y + 4.0, 196.0, 38.0), DWRITE_TEXT_ALIGNMENT_LEADING);
+                let (code_r, email_btn, connect_btn, out_btn) = integ_vault_auth_rects(vis);
+                let c_ph = if st.vault.new_device_needed {
+                    "Código Email"
+                } else if st.vault.two_factor_needed {
+                    "Código 2FA"
+                } else {
+                    "2FA (opc.)"
+                };
+                let c_val = field_value(st, SettingsTextField::VaultTwoFactorCode, &st.vault.two_factor_code);
+                draw_input_box(
+                    dc, dwrite, scratch, brush, &f.tiny, &f.tiny_untrimmed, code_r,
+                    if c_val.is_empty() { c_ph } else { &c_val },
+                    st.editing_field == Some(SettingsTextField::VaultTwoFactorCode),
+                    hov(SettingsAction::FocusTextField(SettingsTextField::VaultTwoFactorCode)),
+                    st.vault.two_factor_code.is_empty(), accent, prim, muted,
+                );
+                let email_bg = if st.vault.has_email_2fa || st.vault.two_factor_needed {
+                    accent.with_alpha(0.24)
+                } else {
+                    ColorRgba::new(1.0, 1.0, 1.0, 0.10)
+                };
+                draw_btn_bg(dc, brush, email_btn, 8.0, email_bg, hov(SettingsAction::VaultSendEmail2fa));
+                text(dc, scratch, brush, prim, "Email 2FA", &f.tiny, email_btn, DWRITE_TEXT_ALIGNMENT_CENTER);
+                let conn_lbl = if st.vault.busy {
+                    "Conectando…"
+                } else if st.vault.connected {
+                    "Sincronizar"
+                } else {
+                    "Conectar"
+                };
+                draw_btn_bg(dc, brush, connect_btn, 8.0, accent.with_alpha(0.36), hov(SettingsAction::VaultConnect));
+                text(dc, scratch, brush, prim, conn_lbl, &f.tiny, connect_btn, DWRITE_TEXT_ALIGNMENT_CENTER);
+                draw_btn_bg(
+                    dc, brush, out_btn, 8.0,
+                    ColorRgba::from_hex(0xEF4444, if st.vault.connected { 0.30 } else { 0.14 }),
+                    hov(SettingsAction::VaultDisconnect),
+                );
+                text(dc, scratch, brush, prim, "Salir", &f.tiny, out_btn, DWRITE_TEXT_ALIGNMENT_CENTER);
+            }
+            21 => {
+                text(dc, scratch, brush, prim, "API Key (opcional)", &f.label, RectF::new(r.x, r.y + 4.0, 196.0, 20.0), DWRITE_TEXT_ALIGNMENT_LEADING);
+                text(dc, scratch, brush, muted, "Evita Captcha/Passkey (usa clave maestra)", &f.tiny, RectF::new(r.x, r.y + 24.0, 196.0, 16.0), DWRITE_TEXT_ALIGNMENT_LEADING);
+                let (id_r, sec_r, btn_r) = integ_vault_api_rects(vis);
+                let id_val = field_value(st, SettingsTextField::VaultApiClientId, &st.vault.api_client_id);
+                draw_input_box(
+                    dc, dwrite, scratch, brush, &f.tiny, &f.tiny_untrimmed, id_r,
+                    if id_val.is_empty() { "client_id…" } else { &id_val },
+                    st.editing_field == Some(SettingsTextField::VaultApiClientId),
+                    hov(SettingsAction::FocusTextField(SettingsTextField::VaultApiClientId)),
+                    st.vault.api_client_id.is_empty(), accent, prim, muted,
+                );
+                let sec_editing = st.editing_field == Some(SettingsTextField::VaultApiClientSecret);
+                let sec_disp = if sec_editing {
+                    format!("{}▏", "•".repeat(st.edit_buffer.chars().count()))
+                } else if st.vault.api_secret_set {
+                    "•••• (listo)".into()
+                } else {
+                    "client_secret…".into()
+                };
+                draw_input_box(
+                    dc, dwrite, scratch, brush, &f.tiny, &f.tiny_untrimmed, sec_r,
+                    &sec_disp, sec_editing,
+                    hov(SettingsAction::FocusTextField(SettingsTextField::VaultApiClientSecret)),
+                    !st.vault.api_secret_set && !sec_editing, accent, prim, muted,
+                );
+                draw_btn_bg(dc, brush, btn_r, 8.0, accent.with_alpha(0.32), hov(SettingsAction::VaultConnectApiKey));
+                text(dc, scratch, brush, prim, "Conectar API", &f.tiny, btn_r, DWRITE_TEXT_ALIGNMENT_CENTER);
             }
             _ => {}
         }

@@ -78,7 +78,11 @@ fn draw_chip_btn(
 }
 
 fn masked_dots(len: usize, focused: bool) -> String {
-    let dots = "•".repeat(len.min(36));
+    let dots = if len > 32 {
+        format!("{} ({len})", "•".repeat(32))
+    } else {
+        "•".repeat(len)
+    };
     if focused {
         format!("{dots}▏")
     } else {
@@ -121,68 +125,58 @@ pub(super) fn paint_tab_vault_boxless(
 
     match vm.screen {
         VaultUiScreen::Setup => {
-            let srv_foc = vm.active_field == Some(0);
-            let mail_foc = vm.active_field == Some(1);
-            let pw_foc = vm.active_field == Some(2);
-            let tf_foc = vm.active_field == Some(3);
-
-            let srv_txt = if vm.server_input.is_empty() && !srv_foc {
-                "https://vault.bitwarden.com".to_string()
-            } else if srv_foc {
-                format!("{}▏", vm.server_input)
-            } else {
-                vm.server_input.clone()
-            };
-            let mail_txt = if vm.email_input.is_empty() && !mail_foc {
-                "Correo Bitwarden / Vaultwarden".to_string()
-            } else if mail_foc {
-                format!("{}▏", vm.email_input)
-            } else {
-                vm.email_input.clone()
-            };
-            let pw_txt = if vm.master_pass_len == 0 && !pw_foc {
-                "Contraseña maestra".to_string()
-            } else {
-                masked_dots(vm.master_pass_len, pw_foc)
-            };
-            let tf_txt = if vm.two_factor_input.is_empty() && !tf_foc {
-                if vm.two_factor_needed { "Código 2FA/Email" } else { "2FA (opc.)" }.to_string()
-            } else if tf_foc {
-                format!("{}▏", vm.two_factor_input)
-            } else {
-                vm.two_factor_input.clone()
-            };
-
-            draw_input(dc, brush, scratch, formats, layout.setup_server, &srv_txt, vm.server_input.is_empty(), srv_foc, accent_col, prim_col, sec_col, alpha)?;
-            draw_input(dc, brush, scratch, formats, layout.setup_email, &mail_txt, vm.email_input.is_empty(), mail_foc, accent_col, prim_col, sec_col, alpha)?;
-            draw_input(dc, brush, scratch, formats, layout.setup_password, &pw_txt, vm.master_pass_len == 0, pw_foc, accent_col, prim_col, sec_col, alpha)?;
-            draw_input(dc, brush, scratch, formats, layout.setup_2fa, &tf_txt, vm.two_factor_input.is_empty(), tf_foc, accent_col, prim_col, sec_col, alpha)?;
-
-            let submit_bg = accent_col.with_alpha(if hov(ExpandedAction::VaultSubmit) { 0.48 } else { 0.34 } * alpha);
-            draw_chip_btn(dc, brush, scratch, formats, layout.setup_submit, if vm.busy { "Conectando…" } else { "Conectar" }, submit_bg, prim_col, 10.0)?;
-
-            let foot_msg = if !vm.error_text.is_empty() {
-                vm.error_text.as_str()
-            } else if !vm.status_hint.is_empty() {
-                vm.status_hint.as_str()
-            } else {
-                "Tab cambia campo · Enter conecta · Sin clave en disco"
-            };
-            let foot_col = if !vm.error_text.is_empty() {
-                ColorRgba::from_hex(0xF87171, 0.95 * alpha)
-            } else {
-                sec_col
-            };
             draw_text(
-                dc, scratch, brush, foot_col, translucent, foot_msg, &formats.tiny,
-                RectF::new(pill.x + 18.0, pill.y + 124.0, layout.setup_submit.x - 10.0 - (pill.x + 18.0), 22.0),
-                DWRITE_TEXT_ALIGNMENT_LEADING,
+                dc,
+                scratch,
+                brush,
+                prim_col,
+                translucent,
+                "Bóveda Bitwarden / Vaultwarden",
+                &formats.sub,
+                RectF::new(pill.x + 18.0, pill.y + 54.0, pill.w - 36.0, 22.0),
+                DWRITE_TEXT_ALIGNMENT_CENTER,
             )?;
             draw_text(
-                dc, scratch, brush, sec_col.with_alpha(0.65 * alpha), translucent,
-                "Solo HTTPS + WinHTTP + Argon2id/PBKDF2 local en RAM", &formats.tiny,
-                RectF::new(pill.x + 18.0, pill.y + 158.0, pill.w - 36.0, 18.0),
-                DWRITE_TEXT_ALIGNMENT_LEADING,
+                dc,
+                scratch,
+                brush,
+                sec_col,
+                translucent,
+                "Vincula tu cuenta de forma segura en Configuración → Integraciones",
+                &formats.tiny,
+                RectF::new(pill.x + 18.0, pill.y + 78.0, pill.w - 36.0, 20.0),
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+            )?;
+
+            let cta_bg = accent_col.with_alpha(
+                if hov(ExpandedAction::VaultOpenSettings) {
+                    0.48
+                } else {
+                    0.34
+                } * alpha,
+            );
+            draw_chip_btn(
+                dc,
+                brush,
+                scratch,
+                formats,
+                layout.setup_open_settings_btn,
+                "Configurar en Ajustes →",
+                cta_bg,
+                prim_col,
+                10.0,
+            )?;
+
+            draw_text(
+                dc,
+                scratch,
+                brush,
+                sec_col.with_alpha(0.68 * alpha),
+                translucent,
+                "Tu contraseña maestra nunca se guarda en disco · Windows Hello TPM",
+                &formats.tiny,
+                RectF::new(pill.x + 18.0, pill.y + 150.0, pill.w - 36.0, 20.0),
+                DWRITE_TEXT_ALIGNMENT_CENTER,
             )?;
         }
         VaultUiScreen::Locked => {

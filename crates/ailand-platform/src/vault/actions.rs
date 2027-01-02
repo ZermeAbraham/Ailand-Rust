@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use ailand_vault::wipe_units;
+use ailand_vault::{wipe_units, ActiveContext, FocusedFieldKind};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::System::DataExchange::GetClipboardSequenceNumber;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -65,6 +65,50 @@ fn unicode_input(unit: u16, up: bool) -> INPUT {
                 dwExtraInfo: 0,
             },
         },
+    }
+}
+
+/// What `auto_type_with_mode` should type based on focused field and available credentials.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AutoFillMode {
+    Both,
+    UsernameOnly,
+    PasswordOnly,
+}
+
+/// Chooses whether to type username only (2-step step 1), password only (focused password field),
+/// or `username + TAB + password`.
+pub fn decide_autofill_mode(
+    ctx: Option<&ActiveContext>,
+    has_user: bool,
+    has_pass: bool,
+) -> AutoFillMode {
+    if !has_user && has_pass {
+        return AutoFillMode::PasswordOnly;
+    }
+    if has_user && !has_pass {
+        return AutoFillMode::UsernameOnly;
+    }
+    match ctx.map(|c| (c.focused_field, c.has_password_field)) {
+        Some((FocusedFieldKind::Password, _)) => AutoFillMode::PasswordOnly,
+        Some((FocusedFieldKind::Username, false)) => AutoFillMode::UsernameOnly,
+        _ => AutoFillMode::Both,
+    }
+}
+
+/// Returns focus to `target_hwnd`, verifies it actually holds foreground focus, and types
+/// according to `mode` using `KEYEVENTF_UNICODE`. Wipes UTF-16 buffers immediately.
+pub fn auto_type_with_mode(
+    island_hwnd: HWND,
+    target_hwnd: isize,
+    username: &str,
+    password: &str,
+    mode: AutoFillMode,
+) -> bool {
+    match mode {
+        AutoFillMode::PasswordOnly => auto_type_credentials(island_hwnd, target_hwnd, "", password),
+        AutoFillMode::UsernameOnly => auto_type_credentials(island_hwnd, target_hwnd, username, ""),
+        AutoFillMode::Both => auto_type_credentials(island_hwnd, target_hwnd, username, password),
     }
 }
 

@@ -105,6 +105,7 @@ pub enum ExpandedAction {
     DiscordCloseApp,
     DiscordRefresh,
     // Vault (lazy Bitwarden / Vaultwarden + Windows Hello TPM)
+    VaultOpenSettings,
     VaultFocusField(u8),
     VaultSubmit,
     VaultHelloUnlock,

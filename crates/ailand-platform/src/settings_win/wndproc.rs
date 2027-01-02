@@ -5,9 +5,10 @@ use std::cell::RefCell;
 use ailand_core::{HotkeyAction, SettingsSection, SETTINGS_WIN_H, SETTINGS_WIN_W};
 use ailand_gaming::{find_playnite_exe, is_discord_ipc_available, list_displays, read_clipboard_text_win32};
 use ailand_render::{
-    hit_test_settings, SettingsAction, DISPLAYS_VISIBLE_PROFILES, HOTKEY_VISIBLE_ROWS,
-    INTEGRATIONS_TOTAL_ROWS, INTEGRATIONS_VISIBLE_ROWS,
+    hit_test_settings, SettingsAction, SettingsTextField, DISPLAYS_VISIBLE_PROFILES,
+    HOTKEY_VISIBLE_ROWS, INTEGRATIONS_TOTAL_ROWS, INTEGRATIONS_VISIBLE_ROWS,
 };
+use ailand_vault::wipe_string;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_CONTROL,
@@ -24,6 +25,7 @@ use super::{SettingsEvent, SettingsWinState};
 const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
 
 const VK_ESCAPE: usize = 0x1B;
+const VK_TAB: usize = 0x09;
 const VK_BACK: usize = 0x08;
 const VK_RETURN: usize = 0x0D;
 const VK_A: usize = 0x41;
@@ -191,6 +193,9 @@ pub(super) unsafe extern "system" fn settings_wnd_proc(
                                     st.seed_field_buffer(field);
                                 }
                             }
+                            SettingsAction::ToggleVaultShowPassword => {
+                                st.post_event(SettingsEvent::Action(SettingsAction::ToggleVaultShowPassword));
+                            }
                             other => {
                                 st.commit_editing_field();
                                 st.capturing_hotkey = None;
@@ -229,11 +234,27 @@ pub(super) unsafe extern "system" fn settings_wnd_proc(
                         match wparam.0 {
                             VK_ESCAPE => {
                                 st.editing_field = None;
-                                st.edit_buffer.clear();
+                                wipe_string(&mut st.edit_buffer);
                                 st.edit_dirty = false;
                                 st.edit_replace_on_input = false;
                                 st.status_message = String::from("Edición cancelada");
                                 st.redraw();
+                            }
+                            VK_TAB => {
+                                let cur = st.editing_field;
+                                let next = match cur {
+                                    Some(SettingsTextField::VaultServerUrl) => Some(SettingsTextField::VaultEmail),
+                                    Some(SettingsTextField::VaultEmail) => Some(SettingsTextField::VaultMasterPassword),
+                                    Some(SettingsTextField::VaultMasterPassword) => Some(SettingsTextField::VaultTwoFactorCode),
+                                    Some(SettingsTextField::VaultTwoFactorCode) => Some(SettingsTextField::VaultServerUrl),
+                                    Some(SettingsTextField::VaultApiClientId) => Some(SettingsTextField::VaultApiClientSecret),
+                                    Some(SettingsTextField::VaultApiClientSecret) => Some(SettingsTextField::VaultApiClientId),
+                                    _ => None,
+                                };
+                                if let Some(nf) = next {
+                                    st.commit_editing_field();
+                                    st.seed_field_buffer(nf);
+                                }
                             }
                             VK_A if ctrl => {
                                 st.edit_replace_on_input = true;
@@ -242,7 +263,7 @@ pub(super) unsafe extern "system" fn settings_wnd_proc(
                             }
                             VK_BACK => {
                                 if st.edit_replace_on_input {
-                                    st.edit_buffer.clear();
+                                    wipe_string(&mut st.edit_buffer);
                                     st.edit_replace_on_input = false;
                                 } else {
                                     st.edit_buffer.pop();
@@ -251,21 +272,27 @@ pub(super) unsafe extern "system" fn settings_wnd_proc(
                                 st.redraw();
                             }
                             VK_V if ctrl => {
-                                if let Some(txt) = read_clipboard_text_win32(hwnd) {
+                                if let Some(mut txt) = read_clipboard_text_win32(hwnd) {
                                     if st.edit_replace_on_input {
-                                        st.edit_buffer.clear();
+                                        wipe_string(&mut st.edit_buffer);
                                         st.edit_replace_on_input = false;
                                     }
                                     let room = MAX_FIELD_CHARS.saturating_sub(st.edit_buffer.chars().count());
-                                    let clean: String = txt.chars().filter(|c| !c.is_control()).take(room).collect();
+                                    let mut clean: String = txt.chars().filter(|c| !c.is_control()).take(room).collect();
+                                    wipe_string(&mut txt);
                                     st.edit_buffer.push_str(&clean);
+                                    wipe_string(&mut clean);
                                     st.edit_dirty = true;
                                     st.redraw();
                                 }
                             }
                             VK_RETURN => {
+                                let was_2fa = st.editing_field == Some(SettingsTextField::VaultTwoFactorCode);
                                 st.edit_dirty = true;
                                 st.commit_editing_field();
+                                if was_2fa && !st.vault.connected {
+                                    st.post_event(SettingsEvent::Action(SettingsAction::VaultConnect));
+                                }
                             }
                             _ => {}
                         }

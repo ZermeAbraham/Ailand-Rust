@@ -97,6 +97,42 @@ pub(super) fn integ_vault_autolock_rect(vis: usize) -> RectF {
 }
 
 #[inline]
+pub(super) fn integ_vault_server_rects(vis: usize) -> (RectF, RectF) {
+    let r = row_rect(vis);
+    let preset_r = RectF::new(r.right() - 350.0, r.center_y() - 13.0, 96.0, 26.0);
+    let url_r = RectF::new(r.right() - 248.0, r.center_y() - 13.0, 248.0, 26.0);
+    (preset_r, url_r)
+}
+
+#[inline]
+pub(super) fn integ_vault_cred_rects(vis: usize) -> (RectF, RectF, RectF) {
+    let r = row_rect(vis);
+    let email_r = RectF::new(r.right() - 356.0, r.center_y() - 13.0, 172.0, 26.0);
+    let pass_r = RectF::new(r.right() - 178.0, r.center_y() - 13.0, 140.0, 26.0);
+    let eye_r = RectF::new(r.right() - 32.0, r.center_y() - 13.0, 32.0, 26.0);
+    (email_r, pass_r, eye_r)
+}
+
+#[inline]
+pub(super) fn integ_vault_auth_rects(vis: usize) -> (RectF, RectF, RectF, RectF) {
+    let r = row_rect(vis);
+    let code_r = RectF::new(r.right() - 352.0, r.center_y() - 13.0, 122.0, 26.0);
+    let email_btn = RectF::new(r.right() - 224.0, r.center_y() - 13.0, 74.0, 26.0);
+    let connect_btn = RectF::new(r.right() - 144.0, r.center_y() - 13.0, 82.0, 26.0);
+    let out_btn = RectF::new(r.right() - 56.0, r.center_y() - 13.0, 56.0, 26.0);
+    (code_r, email_btn, connect_btn, out_btn)
+}
+
+#[inline]
+pub(super) fn integ_vault_api_rects(vis: usize) -> (RectF, RectF, RectF) {
+    let r = row_rect(vis);
+    let id_r = RectF::new(r.right() - 356.0, r.center_y() - 13.0, 132.0, 26.0);
+    let sec_r = RectF::new(r.right() - 218.0, r.center_y() - 13.0, 124.0, 26.0);
+    let btn_r = RectF::new(r.right() - 88.0, r.center_y() - 13.0, 88.0, 26.0);
+    (id_r, sec_r, btn_r)
+}
+
+#[inline]
 pub(super) fn integ_weather_city_rect(vis: usize) -> RectF {
     let r = row_rect(vis);
     RectF::new(r.right() - 284.0, r.center_y() - 13.0, 282.0, 26.0)
@@ -214,6 +250,54 @@ pub(super) fn hit_test_integrations(scroll: usize, px: f32, py: f32) -> Option<S
                     Some(SettingsAction::CycleVaultAutolock)
                 } else if tog_hit.contains(px, py) {
                     Some(SettingsAction::ToggleModVault)
+                } else {
+                    None
+                }
+            }
+            18 => {
+                let (preset_r, url_r) = integ_vault_server_rects(vis);
+                if preset_r.contains(px, py) {
+                    Some(SettingsAction::CycleVaultServerPreset)
+                } else if url_r.contains(px, py) {
+                    Some(SettingsAction::FocusTextField(SettingsTextField::VaultServerUrl))
+                } else {
+                    None
+                }
+            }
+            19 => {
+                let (email_r, pass_r, eye_r) = integ_vault_cred_rects(vis);
+                if email_r.contains(px, py) {
+                    Some(SettingsAction::FocusTextField(SettingsTextField::VaultEmail))
+                } else if pass_r.contains(px, py) {
+                    Some(SettingsAction::FocusTextField(SettingsTextField::VaultMasterPassword))
+                } else if eye_r.contains(px, py) {
+                    Some(SettingsAction::ToggleVaultShowPassword)
+                } else {
+                    None
+                }
+            }
+            20 => {
+                let (code_r, email_btn, connect_btn, out_btn) = integ_vault_auth_rects(vis);
+                if code_r.contains(px, py) {
+                    Some(SettingsAction::FocusTextField(SettingsTextField::VaultTwoFactorCode))
+                } else if email_btn.contains(px, py) {
+                    Some(SettingsAction::VaultSendEmail2fa)
+                } else if connect_btn.contains(px, py) {
+                    Some(SettingsAction::VaultConnect)
+                } else if out_btn.contains(px, py) {
+                    Some(SettingsAction::VaultDisconnect)
+                } else {
+                    None
+                }
+            }
+            21 => {
+                let (id_r, sec_r, btn_r) = integ_vault_api_rects(vis);
+                if id_r.contains(px, py) {
+                    Some(SettingsAction::FocusTextField(SettingsTextField::VaultApiClientId))
+                } else if sec_r.contains(px, py) {
+                    Some(SettingsAction::FocusTextField(SettingsTextField::VaultApiClientSecret))
+                } else if btn_r.contains(px, py) {
+                    Some(SettingsAction::VaultConnectApiKey)
                 } else {
                     None
                 }

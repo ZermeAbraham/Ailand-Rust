@@ -55,6 +55,18 @@ impl AppState {
                 let kind = self.model.toast.as_ref().map(|t| t.kind);
                 if kind == Some(ailand_core::ToastKind::Otp) {
                     self.paste_active_otp_now();
+                } else if kind == Some(ailand_core::ToastKind::VaultFill) {
+                    if ailand_render::toast_secondary_action_btn_rect(pill.rect).contains(px, py) {
+                        self.open_vault_expanded_from_quick_fill();
+                    } else {
+                        self.paste_active_vault_quick_fill_now();
+                    }
+                } else if kind == Some(ailand_core::ToastKind::MagicLink) {
+                    if ailand_render::toast_action_btn_rect(pill.rect).contains(px, py) {
+                        self.open_active_magic_link_now();
+                    } else if ailand_render::toast_secondary_action_btn_rect(pill.rect).contains(px, py) {
+                        self.copy_active_magic_link_now();
+                    }
                 } else if kind == Some(ailand_core::ToastKind::Osd) {
                     self.handle_osd_click();
                 } else if kind == Some(ailand_core::ToastKind::SmartClip) {
@@ -169,6 +181,7 @@ impl AppState {
                     self.refresh_telemetry();
                     self.render_now(true);
                     self.sync_anim_timer();
+                } else if self.model.active_tab == HubTab::Vault {
                 } else {
                     let back = self.idle_return_state();
                     self.transition_to(back);
@@ -246,7 +259,8 @@ impl AppState {
             ExpandedAction::TimerTogglePause => self.toggle_express_timer_pause(),
             ExpandedAction::TimerAddMinute => self.add_express_timer_minute(),
             ExpandedAction::TimerStop => self.cancel_express_timer(),
-            ExpandedAction::VaultFocusField(_)
+            ExpandedAction::VaultOpenSettings
+            | ExpandedAction::VaultFocusField(_)
             | ExpandedAction::VaultSubmit
             | ExpandedAction::VaultHelloUnlock
             | ExpandedAction::VaultToggleSearch

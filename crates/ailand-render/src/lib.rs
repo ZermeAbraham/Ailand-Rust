@@ -25,12 +25,13 @@ pub use crate::screenshot::{
 };
 pub use crate::settings::{
     hit_test_settings, settings_close_rect, settings_min_rect, SettingsAction, SettingsTextField,
-    SettingsViewState, DISPLAYS_VISIBLE_PROFILES, HOTKEY_VISIBLE_ROWS, INTEGRATIONS_TOTAL_ROWS,
-    INTEGRATIONS_VISIBLE_ROWS,
+    SettingsViewState, VaultSettingsView, DISPLAYS_VISIBLE_PROFILES, HOTKEY_VISIBLE_ROWS,
+    INTEGRATIONS_TOTAL_ROWS, INTEGRATIONS_VISIBLE_ROWS,
 };
 pub use crate::views::{
     hit_test_gamebar_in_pill, hit_test_onboarding_in_pill, hit_test_quick_ask_in_pill,
-    toast_action_btn_rect, GameBarHit, OnboardingHit, QuickAskHitAction,
+    toast_action_btn_rect, toast_secondary_action_btn_rect, GameBarHit, OnboardingHit,
+    QuickAskHitAction,
 };
 
 /// Owns the Direct3D/Direct2D swapchain and Windows.UI.Composition visual tree for one HWND.

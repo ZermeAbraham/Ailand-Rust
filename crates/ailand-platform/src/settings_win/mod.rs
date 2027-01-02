@@ -12,7 +12,11 @@ use ailand_core::{
     HK_MOD_CONTROL, HK_MOD_SHIFT, HK_MOD_WIN, SETTINGS_WIN_H, SETTINGS_WIN_W,
 };
 use ailand_gaming::{find_playnite_exe, is_discord_ipc_available, list_displays};
-use ailand_render::{RenderEngine, SettingsAction, SettingsTextField, SettingsViewState, SharedGraphics};
+use ailand_render::{
+    RenderEngine, SettingsAction, SettingsTextField, SettingsViewState, SharedGraphics,
+    VaultSettingsView, INTEGRATIONS_TOTAL_ROWS, INTEGRATIONS_VISIBLE_ROWS,
+};
+use ailand_vault::wipe_string;
 use windows::core::{w, BOOL, Result};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_HOSTBACKDROPBRUSH};
@@ -49,6 +53,8 @@ pub struct SettingsInitData {
     pub smooth_lite_active: bool,
     pub hotkey_statuses: Vec<(HotkeyAction, bool, String)>,
     pub initial_section: SettingsSection,
+    pub initial_integrations_scroll: usize,
+    pub vault: VaultSettingsView,
 }
 
 pub(super) struct SettingsWinState {
@@ -85,6 +91,24 @@ pub(super) struct SettingsWinState {
     pub(super) status_message: String,
     pub(super) hover_id: Option<SettingsAction>,
     pub(super) tracking_leave: bool,
+    pub(super) vault: VaultSettingsView,
+}
+
+impl Drop for SettingsWinState {
+    fn drop(&mut self) {
+        wipe_string(&mut self.edit_buffer);
+    }
+}
+
+fn is_secret_field(f: SettingsTextField) -> bool {
+    matches!(
+        f,
+        SettingsTextField::ImapPassword
+            | SettingsTextField::DiscordSecret
+            | SettingsTextField::GeminiApiKey
+            | SettingsTextField::VaultMasterPassword
+            | SettingsTextField::VaultApiClientSecret
+    )
 }
 
 impl SettingsWinState {
@@ -120,6 +144,7 @@ impl SettingsWinState {
             hotkey_statuses: &self.hotkey_statuses,
             status_message: &self.status_message,
             hover_id: self.hover_id,
+            vault: &self.vault,
         };
         let _ = self.render.render_settings(&st, false);
     }
@@ -132,6 +157,7 @@ impl SettingsWinState {
     }
 
     pub(super) fn seed_field_buffer(&mut self, field: SettingsTextField) {
+        wipe_string(&mut self.edit_buffer);
         self.editing_field = Some(field);
         self.capturing_hotkey = None;
         self.edit_buffer = match field {
@@ -145,10 +171,20 @@ impl SettingsWinState {
             SettingsTextField::DiscordTriggerGames => self.settings.discord_trigger_games.clone(),
             SettingsTextField::GeminiApiKey => String::new(),
             SettingsTextField::WeatherCity => String::new(),
+            SettingsTextField::VaultServerUrl => self.vault.server_url.clone(),
+            SettingsTextField::VaultEmail => self.vault.email.clone(),
+            SettingsTextField::VaultMasterPassword => String::new(),
+            SettingsTextField::VaultTwoFactorCode => self.vault.two_factor_code.clone(),
+            SettingsTextField::VaultApiClientId => self.vault.api_client_id.clone(),
+            SettingsTextField::VaultApiClientSecret => String::new(),
         };
         self.edit_replace_on_input = !self.edit_buffer.is_empty();
         self.edit_dirty = false;
-        self.status_message = String::from("Escribe o Ctrl+V (reemplaza) · Enter o clic fuera guarda · Esc cancela");
+        self.status_message = if is_secret_field(field) {
+            String::from("Campo sensible (solo RAM) · Ctrl+V pega · Enter guarda · Esc cancela")
+        } else {
+            String::from("Escribe o Ctrl+V (reemplaza) · Enter o clic fuera guarda · Esc cancela")
+        };
         self.redraw();
     }
 
@@ -158,9 +194,12 @@ impl SettingsWinState {
         };
         self.edit_replace_on_input = false;
         let dirty = std::mem::take(&mut self.edit_dirty);
-        let val = std::mem::take(&mut self.edit_buffer);
+        let mut val = std::mem::take(&mut self.edit_buffer);
+        wipe_string(&mut self.edit_buffer);
         if dirty {
             self.post_event(SettingsEvent::CommitField(field, val));
+        } else {
+            wipe_string(&mut val);
         }
     }
 
@@ -299,7 +338,9 @@ impl SettingsWindow {
             smooth_lite_active: init.smooth_lite_active,
             displays_scroll: 0,
             hotkey_scroll: 0,
-            integrations_scroll: 0,
+            integrations_scroll: init
+                .initial_integrations_scroll
+                .min(INTEGRATIONS_TOTAL_ROWS.saturating_sub(INTEGRATIONS_VISIBLE_ROWS)),
             editing_field: None,
             edit_buffer: String::new(),
             edit_replace_on_input: false,
@@ -309,6 +350,7 @@ impl SettingsWindow {
             status_message: String::new(),
             hover_id: None,
             tracking_leave: false,
+            vault: init.vault,
         };
         st.redraw();
         let raw: *mut RefCell<SettingsWinState> = Box::into_raw(Box::new(RefCell::new(st)));
@@ -345,10 +387,30 @@ impl SettingsWindow {
                 st.system_battery_saver = data.system_battery_saver;
                 st.smooth_lite_active = data.smooth_lite_active;
                 st.hotkey_statuses = data.hotkey_statuses;
+                st.vault = data.vault;
                 st.status_message = status_message;
                 st.redraw();
             }
         }
+    }
+
+    pub fn focus_section(&self, section: SettingsSection, integrations_scroll: usize) {
+        if !unsafe { IsWindow(Some(self.hwnd)).as_bool() } {
+            return;
+        }
+        let ptr = unsafe { GetWindowLongPtrW(self.hwnd, GWLP_USERDATA) } as *const RefCell<SettingsWinState>;
+        if !ptr.is_null() {
+            if let Ok(mut st) = unsafe { (*ptr).try_borrow_mut() } {
+                st.commit_editing_field();
+                st.section = section;
+                if section == SettingsSection::Integrations {
+                    st.integrations_scroll = integrations_scroll
+                        .min(INTEGRATIONS_TOTAL_ROWS.saturating_sub(INTEGRATIONS_VISIBLE_ROWS));
+                }
+                st.redraw();
+            }
+        }
+        self.focus();
     }
 
     pub fn recreate_graphics(&self, shared: &SharedGraphics, theme: ailand_core::ThemeId) {

@@ -18,3 +18,4 @@ pub use host::{
     append_error_log, attach_parent_console, show_fatal_error_dialog, IslandApp, RunOptions,
 };
 pub use services::send_live_activity_cli;
+pub use vault::{run_context_probe_cli, run_vault_hello_cli};

@@ -3,6 +3,15 @@
 
 use crate::item::VaultItem;
 
+/// Kind of input control focused when the Vault was invoked (on-demand UIAutomation).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FocusedFieldKind {
+    #[default]
+    Unknown,
+    Username,
+    Password,
+}
+
 /// Snapshot of the previously active window captured once when invoking the Vault.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ActiveContext {
@@ -12,6 +21,8 @@ pub struct ActiveContext {
     pub browser_url: Option<String>,
     pub extracted_domain: Option<String>,
     pub is_browser: bool,
+    pub focused_field: FocusedFieldKind,
+    pub has_password_field: bool,
 }
 
 impl ActiveContext {
@@ -78,8 +89,68 @@ pub fn known_app_domains(exe_name: &str) -> &'static [&'static str] {
         "whatsapp" => &["whatsapp.com", "whatsapp"],
         "obs64" | "twitch" => &["twitch.tv", "twitch"],
         "code" => &["github.com", "vscode.dev"],
+        "plutonium" | "plutonium-launcher-win32" | "plutonium-bootstrapper-win32" | "plutonium_launcher" => {
+            &["plutonium.pw", "plutonium"]
+        }
+        "prismlauncher" => &["prismlauncher.org", "minecraft.net", "prism"],
+        "modrinth" | "modrinth app" => &["modrinth.com", "modrinth"],
+        "parsec" | "parsecd" => &["parsec.app", "parsec"],
+        "rockstarlauncher" | "launcherpatcher" => &["rockstargames.com", "rockstar"],
+        "minecraftlauncher" => &["minecraft.net", "microsoft.com", "minecraft"],
         _ => &[],
     }
+}
+
+const APP_NOISE_TOKENS: &[&str] = &[
+    "exe", "win32", "win64", "x64", "x86", "amd64", "arm64", "launcher", "bootstrapper",
+    "client", "desktop", "app", "helper", "updater", "service", "services", "shipping", "game",
+    "setup", "bin", "ui", "ux", "cef", "webview", "electron", "login", "sign", "signin",
+    "window", "beta", "release",
+];
+
+fn app_tokens(raw: &str) -> Vec<String> {
+    raw.split(|c: char| !c.is_ascii_alphanumeric())
+        .filter_map(|part| {
+            let low = part.to_ascii_lowercase();
+            (low.len() >= 4 && !APP_NOISE_TOKENS.contains(&low.as_str())).then_some(low)
+        })
+        .collect()
+}
+
+fn has_whole_word(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return false;
+    }
+    let bytes = haystack.as_bytes();
+    let mut start = 0usize;
+    while let Some(rel) = haystack[start..].find(needle) {
+        let idx = start + rel;
+        let end = idx + needle.len();
+        let left_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
+        let right_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
+}
+
+fn item_uri_primary_labels(item: &VaultItem) -> Vec<String> {
+    let mut out = Vec::new();
+    for u in &item.uris {
+        if u.match_mode == Some(5) {
+            continue;
+        }
+        if let Some(dom) = extract_registrable_domain(&u.uri) {
+            if let Some(first) = dom.split('.').next() {
+                if first.len() >= 3 {
+                    out.push(first.to_ascii_lowercase());
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Extracts the normalized lowercase host (without scheme, credentials, port, or path).
@@ -245,11 +316,29 @@ fn context_score(item: &VaultItem, ctx: &ActiveContext) -> (u32, bool) {
             }
         }
         let stem = exe_stem(&ctx.exe_name);
-        if best == 0 && stem.len() >= 3 && !ctx.is_browser {
-            if name_l == stem {
-                best = 900;
-            } else if name_l.contains(&stem) {
-                best = 820;
+        if !ctx.is_browser {
+            let uri_labels = item_uri_primary_labels(item);
+            if best < 920
+                && stem.len() >= 3
+                && (name_l == stem || uri_labels.iter().any(|l| l == &stem))
+            {
+                best = best.max(920);
+            }
+            for tok in app_tokens(&stem) {
+                if uri_labels.iter().any(|l| l == &tok) {
+                    best = best.max(910);
+                } else if name_l == tok || has_whole_word(&name_l, &tok) {
+                    best = best.max(860);
+                }
+            }
+            if best < 800 && !ctx.window_title.is_empty() {
+                for tok in app_tokens(&ctx.window_title) {
+                    if uri_labels.iter().any(|l| l == &tok) {
+                        best = best.max(850);
+                    } else if (name_l.len() >= 4 && name_l == tok) || has_whole_word(&name_l, &tok) {
+                        best = best.max(830);
+                    }
+                }
             }
         }
     }
@@ -376,6 +465,8 @@ mod tests {
             browser_url: Some("https://github.com/login".into()),
             extracted_domain: Some("github.com".into()),
             is_browser: true,
+            focused_field: FocusedFieldKind::Unknown,
+            has_password_field: false,
         };
         let ranked = rank_items(&items, Some(&browser_ctx), "");
         assert_eq!(items[ranked[0].0].name, "GitHub Main");
@@ -391,6 +482,8 @@ mod tests {
             browser_url: None,
             extracted_domain: None,
             is_browser: false,
+            focused_field: FocusedFieldKind::Unknown,
+            has_password_field: false,
         };
         let ranked_steam = rank_items(&items, Some(&steam_ctx), "");
         assert_eq!(items[ranked_steam[0].0].name, "Steam Alt");
@@ -403,9 +496,53 @@ mod tests {
             browser_url: None,
             extracted_domain: None,
             is_browser: false,
+            focused_field: FocusedFieldKind::Unknown,
+            has_password_field: false,
         };
         let ranked_dc = rank_items(&items, Some(&discord_ctx), "");
         assert_eq!(items[ranked_dc[0].0].name, "Discord Work");
         assert!(ranked_dc[0].2);
+    }
+
+    #[test]
+    fn matches_plutonium_and_generic_desktop_launchers_without_noise_fps() {
+        let items = vec![
+            make_item("Plutonium Forum", "gamer", "https://forum.plutonium.pw", None, false),
+            make_item("MyGame", "player", "https://mygame.io/login", None, false),
+            make_item("Epic Launcher", "e@x", "https://launcher.epic.example", None, false),
+        ];
+
+        let pluto_ctx = ActiveContext {
+            hwnd: 10,
+            exe_name: "plutonium-launcher-win32.exe".into(),
+            window_title: "Plutonium".into(),
+            is_browser: false,
+            ..Default::default()
+        };
+        let ranked_pluto = rank_items(&items, Some(&pluto_ctx), "");
+        assert_eq!(items[ranked_pluto[0].0].name, "Plutonium Forum");
+        assert!(ranked_pluto[0].2);
+
+        let custom_ctx = ActiveContext {
+            hwnd: 11,
+            exe_name: "custom-mygame-launcher-win64.exe".into(),
+            window_title: "Login".into(),
+            is_browser: false,
+            ..Default::default()
+        };
+        let ranked_custom = rank_items(&items, Some(&custom_ctx), "");
+        assert_eq!(items[ranked_custom[0].0].name, "MyGame");
+        assert!(ranked_custom[0].2);
+
+        // Noise tokens like "launcher" / "win32" must never produce false-positive exact matches.
+        let noise_ctx = ActiveContext {
+            hwnd: 12,
+            exe_name: "some-launcher-win32.exe".into(),
+            window_title: "App Window".into(),
+            is_browser: false,
+            ..Default::default()
+        };
+        let ranked_noise = rank_items(&items, Some(&noise_ctx), "");
+        assert!(!ranked_noise.iter().any(|r| r.2));
     }
 }

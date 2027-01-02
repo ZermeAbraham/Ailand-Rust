@@ -22,7 +22,8 @@ pub use gemini::{
     probe_gemini_once, spawn_gemini_sse, spawn_gemini_sse_turns, GeminiCancel, GeminiStreamEvent,
 };
 pub use imap::{
-    probe_imap_diagnostics, test_imap_connection, ImapConfig, ImapEvent, ImapOtpWatcher,
+    extract_magic_link, probe_imap_diagnostics, test_imap_connection, validate_https_magic_url,
+    ImapConfig, ImapEvent, ImapOtpWatcher, MagicLinkCandidate,
 };
 pub use local_search::{search_local_shortcuts, spawn_prefetch_local_index, LocalSearchHit};
 pub use shelf::ShelfService;

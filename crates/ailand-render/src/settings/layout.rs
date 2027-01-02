@@ -322,4 +322,61 @@ mod tests {
         let last_info = system_info_row_rect(4);
         assert!(last_info.bottom() < system_update_btn_rect().y);
     }
+
+    #[test]
+    fn integrations_scroll_hits_vault_setup_rows() {
+        let sc = 16; // rows 16..=21 visible as vis 0..=5
+        let (preset_r, url_r) = integrations_layout::integ_vault_server_rects(2);
+        assert_eq!(
+            hit_test_settings(SettingsSection::Integrations, 0, 0, 0, sc, preset_r.center_x(), preset_r.center_y()),
+            Some(SettingsAction::CycleVaultServerPreset)
+        );
+        assert_eq!(
+            hit_test_settings(SettingsSection::Integrations, 0, 0, 0, sc, url_r.center_x(), url_r.center_y()),
+            Some(SettingsAction::FocusTextField(super::super::SettingsTextField::VaultServerUrl))
+        );
+        let (email_r, pass_r, eye_r) = integrations_layout::integ_vault_cred_rects(3);
+        assert_eq!(
+            hit_test_settings(SettingsSection::Integrations, 0, 0, 0, sc, email_r.center_x(), email_r.center_y()),
+            Some(SettingsAction::FocusTextField(super::super::SettingsTextField::VaultEmail))
+        );
+        assert_eq!(
+            hit_test_settings(SettingsSection::Integrations, 0, 0, 0, sc, pass_r.center_x(), pass_r.center_y()),
+            Some(SettingsAction::FocusTextField(super::super::SettingsTextField::VaultMasterPassword))
+        );
+        assert_eq!(
+            hit_test_settings(SettingsSection::Integrations, 0, 0, 0, sc, eye_r.center_x(), eye_r.center_y()),
+            Some(SettingsAction::ToggleVaultShowPassword)
+        );
+        let (code_r, email_btn, connect_btn, out_btn) = integrations_layout::integ_vault_auth_rects(4);
+        assert_eq!(
+            hit_test_settings(SettingsSection::Integrations, 0, 0, 0, sc, code_r.center_x(), code_r.center_y()),
+            Some(SettingsAction::FocusTextField(super::super::SettingsTextField::VaultTwoFactorCode))
+        );
+        assert_eq!(
+            hit_test_settings(SettingsSection::Integrations, 0, 0, 0, sc, email_btn.center_x(), email_btn.center_y()),
+            Some(SettingsAction::VaultSendEmail2fa)
+        );
+        assert_eq!(
+            hit_test_settings(SettingsSection::Integrations, 0, 0, 0, sc, connect_btn.center_x(), connect_btn.center_y()),
+            Some(SettingsAction::VaultConnect)
+        );
+        assert_eq!(
+            hit_test_settings(SettingsSection::Integrations, 0, 0, 0, sc, out_btn.center_x(), out_btn.center_y()),
+            Some(SettingsAction::VaultDisconnect)
+        );
+        let (id_r, sec_r, btn_r) = integrations_layout::integ_vault_api_rects(5);
+        assert_eq!(
+            hit_test_settings(SettingsSection::Integrations, 0, 0, 0, sc, id_r.center_x(), id_r.center_y()),
+            Some(SettingsAction::FocusTextField(super::super::SettingsTextField::VaultApiClientId))
+        );
+        assert_eq!(
+            hit_test_settings(SettingsSection::Integrations, 0, 0, 0, sc, sec_r.center_x(), sec_r.center_y()),
+            Some(SettingsAction::FocusTextField(super::super::SettingsTextField::VaultApiClientSecret))
+        );
+        assert_eq!(
+            hit_test_settings(SettingsSection::Integrations, 0, 0, 0, sc, btn_r.center_x(), btn_r.center_y()),
+            Some(SettingsAction::VaultConnectApiKey)
+        );
+    }
 }

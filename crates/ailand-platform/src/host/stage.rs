@@ -128,6 +128,7 @@ impl AppState {
             }
             if self.model.active_tab == HubTab::Vault {
                 self.on_leave_vault_tab();
+                self.model.active_tab = HubTab::Home;
             }
         }
     }

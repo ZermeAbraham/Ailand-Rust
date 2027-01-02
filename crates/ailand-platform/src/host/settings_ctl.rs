@@ -6,6 +6,7 @@ use std::sync::mpsc;
 use ailand_core::{is_imap_provider_available, SettingsSection};
 use ailand_productivity::{search_city_geocoding, test_imap_connection, ImapConfig};
 use ailand_render::SettingsTextField;
+use ailand_vault::{wipe_string, SecretString};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
@@ -18,7 +19,12 @@ use super::{AppState, AsyncToast, WM_APP_ASYNC_TOAST, WM_APP_SETTINGS};
 pub(super) const SECRET_DISCORD_SECRET: &str = "discord_client_secret";
 
 impl AppState {
-    fn build_settings_init(&mut self, initial_section: SettingsSection) -> SettingsInitData {
+    fn build_settings_init(
+        &mut self,
+        initial_section: SettingsSection,
+        initial_integrations_scroll: usize,
+    ) -> SettingsInitData {
+        self.refresh_vault_meta();
         let (gemini_ok, imap_ok, discord_ok) = if let Some(db) = self.ensure_storage() {
             (
                 db.has_secret(SECRET_GEMINI_KEY),
@@ -43,6 +49,8 @@ impl AppState {
             smooth_lite_active: self.model.smooth_lite_active,
             hotkey_statuses: self.hotkey_statuses.clone(),
             initial_section,
+            initial_integrations_scroll,
+            vault: self.build_vault_settings_view(),
         }
     }
 
@@ -50,7 +58,7 @@ impl AppState {
         if self.settings_win.is_none() {
             return;
         }
-        let data = self.build_settings_init(SettingsSection::General);
+        let data = self.build_settings_init(SettingsSection::General, 0);
         if let Some(ref sw) = self.settings_win {
             sw.update_state(data, status);
         }
@@ -60,12 +68,20 @@ impl AppState {
         self.open_settings_section(SettingsSection::General);
     }
 
+    pub(super) fn open_settings_vault(&mut self) {
+        self.open_settings_section_scrolled(SettingsSection::Integrations, 16);
+    }
+
     pub(super) fn open_settings_section(&mut self, section: SettingsSection) {
+        self.open_settings_section_scrolled(section, 0);
+    }
+
+    fn open_settings_section_scrolled(&mut self, section: SettingsSection, integrations_scroll: usize) {
         if let Some(ref sw) = self.settings_win {
-            sw.focus();
+            sw.focus_section(section, integrations_scroll);
             return;
         }
-        let data = self.build_settings_init(section);
+        let data = self.build_settings_init(section, integrations_scroll);
         let (tx, rx) = mpsc::channel();
         let shared_gpu = self.render.shared_graphics();
         if let Ok(sw) = SettingsWindow::open(
@@ -86,6 +102,11 @@ impl AppState {
                 SettingsEvent::Closed => {
                     self.settings_win = None;
                     self.settings_rx = None;
+                    self.vault_state.clear_settings_setup_secrets();
+                    if self.vault_state.session.is_none() {
+                        self.vault_state.meta = None;
+                        self.vault_state.last_context = None;
+                    }
                     if !self.anim_timer_active {
                         let empty_ws = !(self.model.media.has_media && self.model.media.is_playing);
                         self.trim_idle_resources_with_ws(empty_ws);
@@ -100,11 +121,38 @@ impl AppState {
         }
     }
 
-    fn handle_settings_field(&mut self, field: SettingsTextField, raw: String) {
-        let val = raw.trim();
+    fn handle_settings_field(&mut self, field: SettingsTextField, mut raw: String) {
         let mut status = String::new();
         let mut persist = false;
         let mut sync_imap = false;
+        match field {
+            SettingsTextField::VaultMasterPassword => {
+                self.vault_state.master_pass_input = SecretString::from_str_copy(&raw);
+                wipe_string(&mut raw);
+                let len = self.vault_state.master_pass_input.char_count();
+                status = if len > 0 {
+                    format!("Clave maestra lista en RAM ({len} caracteres · no se guarda en disco)")
+                } else {
+                    "Clave maestra vaciada".into()
+                };
+                self.push_settings_update(status);
+                return;
+            }
+            SettingsTextField::VaultApiClientSecret => {
+                let trimmed = raw.trim();
+                self.vault_state.api_client_secret_input = SecretString::from_str_copy(trimmed);
+                wipe_string(&mut raw);
+                status = if !self.vault_state.api_client_secret_input.is_empty() {
+                    "client_secret listo en RAM (se cifrará con DPAPI al conectar)".into()
+                } else {
+                    "client_secret vaciado".into()
+                };
+                self.push_settings_update(status);
+                return;
+            }
+            _ => {}
+        }
+        let val = raw.trim();
         match field {
             SettingsTextField::ImapHost => {
                 if let Err(e) = is_imap_provider_available("custom", val) {
@@ -193,6 +241,32 @@ impl AppState {
                     status = format!("Buscando «{val}» en Open-Meteo…");
                 }
             }
+            SettingsTextField::VaultServerUrl => {
+                self.vault_state.server_input = if val.is_empty() {
+                    String::from("https://vault.bitwarden.com")
+                } else {
+                    val.to_string()
+                };
+                status = format!("Servidor Bitwarden: {}", self.vault_state.server_input);
+            }
+            SettingsTextField::VaultEmail => {
+                self.vault_state.email_input = val.to_string();
+                status = "Correo Bitwarden actualizado".into();
+            }
+            SettingsTextField::VaultTwoFactorCode => {
+                self.vault_state.two_factor_input =
+                    val.chars().filter(|c| !c.is_whitespace()).collect();
+                status = if self.vault_state.two_factor_input.is_empty() {
+                    "Código 2FA vaciado".into()
+                } else {
+                    "Código 2FA listo · pulsa Conectar o Enter".into()
+                };
+            }
+            SettingsTextField::VaultApiClientId => {
+                self.vault_state.api_client_id_input = val.to_string();
+                status = "API client_id actualizado".into();
+            }
+            SettingsTextField::VaultMasterPassword | SettingsTextField::VaultApiClientSecret => {}
         }
         if persist {
             self.persist_settings();

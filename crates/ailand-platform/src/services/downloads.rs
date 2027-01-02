@@ -33,7 +33,7 @@ use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 use super::downloads_chromium::{
     check_chromium_completed, discover_chromium_dirs, query_active_chromium_download,
-    ActiveChromiumDownload,
+    query_active_chromium_download_in_dir, ActiveChromiumDownload,
 };
 
 const DEDUP_WINDOW: Duration = Duration::from_secs(5);
@@ -281,6 +281,7 @@ fn run_watch_loop(hwnd_raw: isize, notify_msg: u32, stop_event: HANDLE, tx: Send
     let mut active_chromium: Option<ActiveChromiumDownload> =
         query_active_chromium_download(&profile_dirs);
     let mut pending_history_retries: u8 = 0;
+    let mut pending_history_dir: Option<PathBuf> = None;
 
     if let Some(ref cr) = active_chromium {
         let _ = tx.send(DownloadEvent::Progress {
@@ -294,7 +295,7 @@ fn run_watch_loop(hwnd_raw: isize, notify_msg: u32, stop_event: HANDLE, tx: Send
     loop {
         let has_active = !active_partials.is_empty() || active_chromium.is_some();
         let wait_ms = if pending_history_retries > 0 && active_chromium.is_none() {
-            250
+            350
         } else if has_active {
             ACTIVE_SAMPLE_MS
         } else {
@@ -327,9 +328,10 @@ fn run_watch_loop(hwnd_raw: isize, notify_msg: u32, stop_event: HANDLE, tx: Send
                 });
                 if hist_touched {
                     let prev_target = active_chromium.as_ref().map(|c| c.target_path.clone());
-                    let next_cr = query_active_chromium_download(&profile_dirs);
+                    let next_cr = query_active_chromium_download_in_dir(&dir_path);
                     if let Some(ref cr) = next_cr {
                         pending_history_retries = 0;
+                        pending_history_dir = None;
                         let _ = tx.send(DownloadEvent::Progress {
                             file_name: cr.file_name.clone(),
                             bytes: cr.received_bytes,
@@ -338,6 +340,7 @@ fn run_watch_loop(hwnd_raw: isize, notify_msg: u32, stop_event: HANDLE, tx: Send
                         post_notify(hwnd_raw, notify_msg);
                     } else if let Some(prev_t) = prev_target {
                         pending_history_retries = 0;
+                        pending_history_dir = None;
                         if let Some(done) = check_chromium_completed(&profile_dirs, &prev_t) {
                             let key = done.target_path.to_ascii_lowercase();
                             if recent_done.insert(key, now).is_none() {
@@ -352,8 +355,9 @@ fn run_watch_loop(hwnd_raw: isize, notify_msg: u32, stop_event: HANDLE, tx: Send
                         }
                         post_notify(hwnd_raw, notify_msg);
                     } else {
-                        // History-journal often fires before SQLite commits; retry briefly (max 1 s).
-                        pending_history_retries = 4;
+                        // Single delayed retry on the touched profile only (History-journal may flush right after).
+                        pending_history_retries = 1;
+                        pending_history_dir = Some(dir_path.clone());
                     }
                     active_chromium = next_cr;
                 }
@@ -408,10 +412,16 @@ fn run_watch_loop(hwnd_raw: isize, notify_msg: u32, stop_event: HANDLE, tx: Send
                 }
             }
         } else {
-            // WAIT_TIMEOUT: sample active downloads or finish short History-journal retry burst.
+            // WAIT_TIMEOUT: sample active downloads or finish single History-journal retry.
             if active_chromium.is_none() && (pending_history_retries > 0 || !active_partials.is_empty()) {
+                let retry_dir = pending_history_dir.take();
                 pending_history_retries = pending_history_retries.saturating_sub(1);
-                if let Some(cr) = query_active_chromium_download(&profile_dirs) {
+                let found = if let Some(ref dir) = retry_dir {
+                    query_active_chromium_download_in_dir(dir)
+                } else {
+                    query_active_chromium_download(&profile_dirs)
+                };
+                if let Some(cr) = found {
                     pending_history_retries = 0;
                     let _ = tx.send(DownloadEvent::Progress {
                         file_name: cr.file_name.clone(),

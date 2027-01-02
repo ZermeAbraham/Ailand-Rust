@@ -4,9 +4,20 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ailand_core::{diagnose_otp_extraction, extract_otp_code, is_imap_provider_available};
 
-use super::mime::{parse_fetch_body_with_headers, parse_fetch_headers};
+use super::magic_link::{extract_magic_link, MagicLinkCandidate};
+use super::mime::{parse_fetch_headers, parse_fetch_parts_with_headers};
 use super::tls::SchannelStream;
 use super::ImapConfig;
+
+pub(super) struct ParsedFetchEmail {
+    pub uid: u32,
+    pub source: String,
+    pub subject: String,
+    pub body: String,
+    pub message_id: String,
+    pub is_seen: bool,
+    pub magic_link: Option<MagicLinkCandidate>,
+}
 
 pub(super) const FETCH_BODY_LIMIT_BYTES: usize = 131_072;
 const READ_TAG_MAX_BYTES: usize = 384 * 1024;
@@ -103,6 +114,9 @@ pub(super) fn read_until_tag_bytes(
     let deadline = Instant::now() + Duration::from_secs(max_wait_s);
     loop {
         if let Some(end) = find_complete_tag_line_end(buf, tag) {
+            if end == buf.len() {
+                return Ok(std::mem::take(buf));
+            }
             return Ok(buf.drain(..end).collect());
         }
         if Instant::now() >= deadline {
@@ -364,11 +378,47 @@ pub(super) fn parse_fetch_uid_from_block(block: &[u8]) -> Option<u32> {
     found
 }
 
-fn parse_single_fetch_block(
+/// Literal-aware scan for `\Seen` inside `FLAGS (...)` in a single `* <n> FETCH (...)` record.
+pub(super) fn parse_fetch_is_seen(block: &[u8]) -> bool {
+    let mut pos = 0usize;
+    while pos < block.len() {
+        let rel_nl = block[pos..].iter().position(|&b| b == b'\n');
+        let line_end = rel_nl.map_or(block.len(), |r| pos + r + 1);
+        let line_no_lf = match rel_nl {
+            Some(r) => &block[pos..pos + r],
+            None => &block[pos..],
+        };
+        let line_no_eol = line_no_lf.strip_suffix(b"\r").unwrap_or(line_no_lf);
+        let line_s = String::from_utf8_lossy(line_no_eol).to_ascii_uppercase();
+        if let Some(idx) = line_s.find("FLAGS (") {
+            let rest = &line_s[idx + 7..];
+            if let Some(end) = rest.find(')') {
+                if rest[..end].split_whitespace().any(|f| f == "\\SEEN") {
+                    return true;
+                }
+            }
+        }
+        if let Some(lit_len) = parse_trailing_literal_len(line_no_eol) {
+            let Some(next_pos) = line_end.checked_add(lit_len) else {
+                break;
+            };
+            if next_pos > block.len() {
+                break;
+            }
+            pos = next_pos;
+        } else {
+            pos = line_end;
+        }
+    }
+    false
+}
+
+pub(super) fn parse_single_fetch_block(
     block: &[u8],
     max_age_sec: Option<i64>,
-) -> Option<(u32, String, String, String)> {
+) -> Option<ParsedFetchEmail> {
     let uid = parse_fetch_uid_from_block(block).unwrap_or(0);
+    let is_seen = parse_fetch_is_seen(block);
     let hdrs = parse_fetch_headers(block);
     if let Some(max_age) = max_age_sec {
         match hdrs.internal_ts {
@@ -376,10 +426,18 @@ fn parse_single_fetch_block(
             _ => return None,
         }
     }
-    let body = if extract_otp_code("imap_email", &hdrs.subject).is_some() {
-        String::new()
+    let (body, magic_link) = if extract_otp_code("imap_email", &hdrs.subject).is_some() {
+        (String::new(), None)
     } else {
-        parse_fetch_body_with_headers(block, &hdrs)
+        let parts = parse_fetch_parts_with_headers(block, &hdrs);
+        let has_otp = extract_otp_code("imap_email", &format!("{} {}", hdrs.subject, parts.plain_text)).is_some();
+        let ml = if !has_otp && !is_seen {
+            let fallback_plain = parts.plain_raw.as_deref().unwrap_or(&parts.plain_text);
+            extract_magic_link(&hdrs.from, &hdrs.subject, parts.html_raw.as_deref(), fallback_plain)
+        } else {
+            None
+        };
+        (parts.plain_text, ml)
     };
     if hdrs.subject.is_empty() && body.is_empty() {
         return None;
@@ -389,7 +447,15 @@ fn parse_single_fetch_block(
     } else {
         format!("imap_email:{}", hdrs.from)
     };
-    Some((uid, src, hdrs.subject, body))
+    Some(ParsedFetchEmail {
+        uid,
+        source: src,
+        subject: hdrs.subject,
+        body,
+        message_id: hdrs.message_id,
+        is_seen,
+        magic_link,
+    })
 }
 
 /// Single-RTT combined FETCH by sequence number range (skips `UID SEARCH` entirely after `* N EXISTS`).
@@ -399,7 +465,7 @@ pub(super) fn fetch_seq_range_combined(
     seq: &mut u32,
     start_seq: u32,
     end_seq: u32,
-) -> Result<Vec<(u32, String, String, String)>, String> {
+) -> Result<Vec<ParsedFetchEmail>, String> {
     if start_seq == 0 || end_seq < start_seq {
         return Ok(Vec::new());
     }
@@ -411,7 +477,7 @@ pub(super) fn fetch_seq_range_combined(
         format!("{start_seq}:{end_seq}")
     };
     let fcmd = format!(
-        "{ft} FETCH {range} (UID INTERNALDATE BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE CONTENT-TYPE CONTENT-TRANSFER-ENCODING MIME-VERSION)] BODY.PEEK[TEXT]<0.{FETCH_BODY_LIMIT_BYTES}>)\r\n"
+        "{ft} FETCH {range} (UID FLAGS INTERNALDATE BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE MESSAGE-ID CONTENT-TYPE CONTENT-TRANSFER-ENCODING MIME-VERSION)] BODY.PEEK[TEXT]<0.{FETCH_BODY_LIMIT_BYTES}>)\r\n"
     );
     stream.write_all(fcmd.as_bytes())?;
     let resp = read_until_tag_bytes(stream, &ft, buf, 10)?;
@@ -425,22 +491,22 @@ pub(super) fn fetch_seq_range_combined(
     Ok(out)
 }
 
-/// Single-RTT combined fetch (INTERNALDATE + selected headers + up to 32 KB body).
+/// Single-RTT combined fetch (INTERNALDATE + selected headers + up to 128 KB body).
 pub(super) fn fetch_uid_combined(
     stream: &mut SchannelStream,
     buf: &mut Vec<u8>,
     seq: &mut u32,
     uid: u32,
     max_age_sec: Option<i64>,
-) -> Result<Option<(String, String, String)>, String> {
+) -> Result<Option<ParsedFetchEmail>, String> {
     *seq = seq.wrapping_add(1);
     let ft = format!("F{seq}");
     let fcmd = format!(
-        "{ft} UID FETCH {uid} (INTERNALDATE BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE CONTENT-TYPE CONTENT-TRANSFER-ENCODING MIME-VERSION)] BODY.PEEK[TEXT]<0.{FETCH_BODY_LIMIT_BYTES}>)\r\n"
+        "{ft} UID FETCH {uid} (UID FLAGS INTERNALDATE BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE MESSAGE-ID CONTENT-TYPE CONTENT-TRANSFER-ENCODING MIME-VERSION)] BODY.PEEK[TEXT]<0.{FETCH_BODY_LIMIT_BYTES}>)\r\n"
     );
     stream.write_all(fcmd.as_bytes())?;
     let resp = read_until_tag_bytes(stream, &ft, buf, 10)?;
-    Ok(parse_single_fetch_block(&resp, max_age_sec).map(|(_, src, subj, body)| (src, subj, body)))
+    Ok(parse_single_fetch_block(&resp, max_age_sec))
 }
 
 pub fn test_imap_connection(cfg: &ImapConfig) -> Result<String, String> {
@@ -475,9 +541,9 @@ pub fn probe_imap_diagnostics(cfg: &ImapConfig) -> Result<String, String> {
     let last_uid = mb.uidnext.saturating_sub(1);
     if last_uid > 0 {
         let mut seq = 20u32;
-        if let Ok(Some((_, subj, body))) = fetch_uid_combined(&mut stream, &mut buf, &mut seq, last_uid, None) {
-            let (code, reason) = diagnose_otp_extraction("imap_email", &format!("{subj} {body}"), false);
-            last_diag = format!(" · LAST_UID_BODY_LEN={} · LAST_UID_OTP_FOUND={} · LAST_UID_REASON={reason}", body.len(), code.is_some());
+        if let Ok(Some(mail)) = fetch_uid_combined(&mut stream, &mut buf, &mut seq, last_uid, None) {
+            let (code, reason) = diagnose_otp_extraction("imap_email", &format!("{} {}", mail.subject, mail.body), false);
+            last_diag = format!(" · LAST_UID_BODY_LEN={} · LAST_UID_OTP_FOUND={} · LAST_UID_REASON={reason}", mail.body.len(), code.is_some());
         } else {
             last_diag = " · LAST_UID_BODY_LEN=0 · LAST_UID_OTP_FOUND=false".into();
         }

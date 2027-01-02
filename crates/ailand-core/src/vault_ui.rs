@@ -90,12 +90,8 @@ pub struct VaultRowRects {
 /// Single-source layout geometry shared by `hit_test` and `ailand-render/src/views/vault.rs`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct VaultLayout {
-    // Setup screen
-    pub setup_server: RectF,
-    pub setup_email: RectF,
-    pub setup_password: RectF,
-    pub setup_2fa: RectF,
-    pub setup_submit: RectF,
+    // Setup screen (redirects to Configuración → Integraciones; no credential inputs in island)
+    pub setup_open_settings_btn: RectF,
     // Locked screen
     pub locked_hello_btn: RectF,
     pub locked_password: RectF,
@@ -124,12 +120,14 @@ impl VaultLayout {
         let inner_w = pill.w - pad_x * 2.0;
         let x0 = pill.x + pad_x;
 
-        // Setup (4 fields + submit)
-        let setup_server = RectF::new(x0, pill.y + 48.0, inner_w * 0.50 - 3.0, 26.0);
-        let setup_email = RectF::new(setup_server.right() + 6.0, pill.y + 48.0, inner_w * 0.50 - 3.0, 26.0);
-        let setup_password = RectF::new(x0, pill.y + 82.0, inner_w - 110.0, 26.0);
-        let setup_2fa = RectF::new(setup_password.right() + 6.0, pill.y + 82.0, 104.0, 26.0);
-        let setup_submit = RectF::new(pill.right() - pad_x - 120.0, pill.y + 120.0, 120.0, 28.0);
+        // Setup (CTA button redirecting to Settings)
+        let cta_w = 210.0;
+        let setup_open_settings_btn = RectF::new(
+            pill.x + (pill.w - cta_w) * 0.5,
+            pill.y + 108.0,
+            cta_w,
+            30.0,
+        );
 
         // Locked
         let locked_hello_btn = RectF::new(x0, pill.y + 78.0, inner_w - 86.0, 28.0);
@@ -179,11 +177,7 @@ impl VaultLayout {
         let edit_cancel_btn = RectF::new(edit_save_btn.x - 6.0 - 78.0, pill.y + 152.0, 78.0, 26.0);
 
         Self {
-            setup_server,
-            setup_email,
-            setup_password,
-            setup_2fa,
-            setup_submit,
+            setup_open_settings_btn,
             locked_hello_btn,
             locked_password,
             locked_unlock_btn,
@@ -215,20 +209,8 @@ pub fn hit_test_vault_tab(
     let layout = VaultLayout::for_pill(pill);
     match vm.screen {
         VaultUiScreen::Setup => {
-            if rounded_rect_contains(layout.setup_submit, 10.0, px, py) {
-                return Some(ExpandedAction::VaultSubmit);
-            }
-            if layout.setup_server.contains(px, py) {
-                return Some(ExpandedAction::VaultFocusField(0));
-            }
-            if layout.setup_email.contains(px, py) {
-                return Some(ExpandedAction::VaultFocusField(1));
-            }
-            if layout.setup_password.contains(px, py) {
-                return Some(ExpandedAction::VaultFocusField(2));
-            }
-            if layout.setup_2fa.contains(px, py) {
-                return Some(ExpandedAction::VaultFocusField(3));
+            if rounded_rect_contains(layout.setup_open_settings_btn, 10.0, px, py) {
+                return Some(ExpandedAction::VaultOpenSettings);
             }
         }
         VaultUiScreen::Locked => {
@@ -347,5 +329,16 @@ mod tests {
         vm.hello_enrolled = true;
         assert_eq!(hit_test_vault_tab(pill, &vm, vl.locked_hello_btn.center_x(), vl.locked_hello_btn.center_y()), Some(ExpandedAction::VaultHelloUnlock));
         assert_eq!(hit_test_vault_tab(pill, &vm, vl.locked_unlock_btn.center_x(), vl.locked_unlock_btn.center_y()), Some(ExpandedAction::VaultSubmit));
+
+        vm.screen = VaultUiScreen::Setup;
+        assert_eq!(
+            hit_test_vault_tab(
+                pill,
+                &vm,
+                vl.setup_open_settings_btn.center_x(),
+                vl.setup_open_settings_btn.center_y()
+            ),
+            Some(ExpandedAction::VaultOpenSettings)
+        );
     }
 }

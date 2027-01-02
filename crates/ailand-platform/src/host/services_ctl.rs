@@ -7,8 +7,18 @@ use ailand_core::{
     diagnose_otp_extraction, is_mail_or_bridge_app, sha256_hex, text_has_otp_anchor, IslandState,
     ToastData, ToastKind,
 };
-use ailand_gaming::{capture_foreground_hwnd, paste_otp_into_window};
-use ailand_productivity::{ImapConfig, ImapEvent, ImapOtpWatcher};
+use ailand_gaming::{capture_foreground_hwnd, copy_otp_excluded, paste_otp_into_window};
+use ailand_productivity::{
+    validate_https_magic_url, ImapConfig, ImapEvent, ImapOtpWatcher, MagicLinkCandidate,
+};
+use windows::core::{w, PCWSTR, PWSTR};
+use windows::Win32::Foundation::{CloseHandle, HWND};
+use windows::Win32::System::Threading::{
+    CreateProcessW, OpenProcess, QueryFullProcessImageNameW, PROCESS_CREATION_FLAGS,
+    PROCESS_INFORMATION, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, STARTUPINFOW,
+};
+use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::WindowsAndMessaging::{GetWindowThreadProcessId, SW_SHOWNORMAL};
 
 use crate::services::{NotificationEvent, NotificationService};
 use crate::telemetry::local_time_hhmm;
@@ -18,7 +28,111 @@ use super::{AppState, WM_APP_IMAP, WM_APP_NOTIFICATION};
 const OTP_TTL: Duration = Duration::from_secs(30);
 const OTP_DEDUP_TTL: Duration = Duration::from_secs(60);
 const OTP_DEDUP_CAP: usize = 64;
+const MAGIC_LINK_TTL: Duration = Duration::from_secs(50);
+const MAGIC_DEDUP_TTL: Duration = Duration::from_secs(600);
+const MAGIC_DEDUP_CAP: usize = 32;
+const SUPPORTED_BROWSER_EXES: &[&str] = &["chrome.exe", "brave.exe", "msedge.exe", "firefox.exe"];
 pub(super) const SECRET_IMAP_PASS: &str = "otp_imap_password";
+
+fn wipe_u16(buf: &mut [u16]) {
+    for u in buf.iter_mut() {
+        unsafe { std::ptr::write_volatile(u, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+fn foreground_browser_exe_path(target_hwnd: isize) -> Option<String> {
+    let hwnd = if target_hwnd != 0 {
+        HWND(target_hwnd as *mut _)
+    } else {
+        let fg = capture_foreground_hwnd();
+        if fg == 0 {
+            return None;
+        }
+        HWND(fg as *mut _)
+    };
+    let mut pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 {
+            return None;
+        }
+        let proc_h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut path_buf = [0u16; 512];
+        let mut len = path_buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(
+            proc_h,
+            PROCESS_NAME_WIN32,
+            PWSTR(path_buf.as_mut_ptr()),
+            &mut len,
+        )
+        .is_ok();
+        let _ = CloseHandle(proc_h);
+        if !ok || len == 0 {
+            return None;
+        }
+        let full = String::from_utf16_lossy(&path_buf[..len as usize]);
+        let base = full.rsplit('\\').next()?.to_ascii_lowercase();
+        SUPPORTED_BROWSER_EXES.contains(&base.as_str()).then_some(full)
+    }
+}
+
+/// Opens a validated HTTPS URL without any shell (`cmd.exe` is never invoked).
+/// Prefers direct `CreateProcessW` when a supported browser was in foreground, else `ShellExecuteW`.
+fn open_magic_link_safely(url: &str, target_hwnd: isize) -> bool {
+    if validate_https_magic_url(url).is_none() {
+        return false;
+    }
+    if let Some(browser_exe) = foreground_browser_exe_path(target_hwnd) {
+        let mut exe_w: Vec<u16> = browser_exe.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut cmd_w: Vec<u16> = format!("\"{browser_exe}\" \"{url}\"")
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let si = STARTUPINFOW {
+            cb: std::mem::size_of::<STARTUPINFOW>() as u32,
+            ..Default::default()
+        };
+        let mut pi = PROCESS_INFORMATION::default();
+        let ok = unsafe {
+            CreateProcessW(
+                PCWSTR(exe_w.as_ptr()),
+                Some(PWSTR(cmd_w.as_mut_ptr())),
+                None,
+                None,
+                false,
+                PROCESS_CREATION_FLAGS(0),
+                None,
+                None,
+                &si,
+                &mut pi,
+            )
+            .is_ok()
+        };
+        wipe_u16(&mut cmd_w);
+        wipe_u16(&mut exe_w);
+        if ok {
+            unsafe {
+                let _ = CloseHandle(pi.hThread);
+                let _ = CloseHandle(pi.hProcess);
+            }
+            return true;
+        }
+    }
+    let mut url_w: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
+    let res = unsafe {
+        ShellExecuteW(
+            None,
+            w!("open"),
+            PCWSTR(url_w.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    wipe_u16(&mut url_w);
+    res.0 as isize > 32
+}
 
 fn imap_cursor_key(host: &str, email: &str) -> String {
     let digest = sha256_hex(format!("{}:{}", host.trim().to_ascii_lowercase(), email.trim().to_ascii_lowercase()).as_bytes());
@@ -41,6 +155,12 @@ pub(crate) struct ActiveOtp {
     pub(super) detected_at: Instant,
 }
 
+pub(crate) struct ActiveMagicLink {
+    pub(super) candidate: MagicLinkCandidate,
+    pub(super) target_hwnd: isize,
+    pub(super) detected_at: Instant,
+}
+
 impl AppState {
     pub(super) fn start_phase_c_services(&mut self) {
         self.sync_app_launch_hook();
@@ -57,6 +177,7 @@ impl AppState {
         ailand_gaming::set_foreground_wake_event(0);
         self.imap_watcher = None;
         self.active_otp = None;
+        self.active_magic_link = None;
     }
 
     pub(super) fn sync_notification_service(&mut self) {
@@ -290,6 +411,125 @@ impl AppState {
         }
     }
 
+    fn show_interactive_magic_link_banner(&mut self, link: MagicLinkCandidate, target_hwnd: isize) {
+        let title = format!("{} · {}", link.action_title, link.sender_name);
+        let subtitle = link.domain.clone();
+        self.active_magic_link = Some(ActiveMagicLink {
+            candidate: link,
+            target_hwnd,
+            detected_at: Instant::now(),
+        });
+        if self.model.in_game_hidden || self.model.state == IslandState::GameBar {
+            return;
+        }
+        self.leave_active_modal_state(IslandState::Toast);
+        self.cancel_hover_timers();
+        self.ensure_stage_mode(ailand_core::StageMode::FullStage);
+        if !matches!(self.model.state, IslandState::Toast | IslandState::AppLaunch) {
+            self.model.return_state = self.model.state;
+        }
+        self.model.app_launch = None;
+        self.model.toast = Some(
+            ToastData::with_kind(
+                title,
+                subtitle,
+                MAGIC_LINK_TTL.as_secs_f32(),
+                ToastKind::MagicLink,
+                None,
+                None,
+            )
+            .with_action_label("Abrir")
+            .with_secondary_action_label("Copiar"),
+        );
+        self.model.transition_to(IslandState::Toast);
+        self.render_now(true);
+        self.sync_anim_timer();
+        self.refresh_click_through_at_cursor();
+    }
+
+    pub(super) fn open_active_magic_link_now(&mut self) {
+        let Some(active) = self.active_magic_link.take() else {
+            return;
+        };
+        if active.detected_at.elapsed() <= MAGIC_LINK_TTL {
+            let domain = active.candidate.domain.clone();
+            let opened = open_magic_link_safely(&active.candidate.url, active.target_hwnd);
+            drop(active);
+            if opened {
+                let back = self.idle_return_state();
+                self.transition_to(back);
+                self.render_now(true);
+                self.sync_anim_timer();
+            } else {
+                self.trigger_toast_kind(
+                    "Enlace bloqueado",
+                    &format!("No se pudo abrir {domain}"),
+                    2.6,
+                    ToastKind::MagicLink,
+                    None,
+                    None,
+                );
+            }
+        }
+    }
+
+    pub(super) fn copy_active_magic_link_now(&mut self) {
+        let Some(active) = self.active_magic_link.take() else {
+            return;
+        };
+        if active.detected_at.elapsed() <= MAGIC_LINK_TTL {
+            let domain = active.candidate.domain.clone();
+            let copied = copy_otp_excluded(self.hwnd, &active.candidate.url);
+            drop(active);
+            let (t, s) = if copied {
+                ("Enlace copiado", format!("{domain} · Fuera del historial Win+V"))
+            } else {
+                ("No se pudo copiar", domain)
+            };
+            self.trigger_toast_kind(t, &s, 2.4, ToastKind::MagicLink, None, None);
+        }
+    }
+
+    fn process_magic_link_candidate(
+        &mut self,
+        uid: u32,
+        message_id: &str,
+        display_src: &str,
+        link: MagicLinkCandidate,
+    ) {
+        if !self.model.settings.mod_otp {
+            return;
+        }
+        let now = Instant::now();
+        self.recent_magic_hashes
+            .retain(|(_, t)| now.duration_since(*t) < MAGIC_DEDUP_TTL);
+        let dedup_raw = if !message_id.trim().is_empty() {
+            format!("ailand-ml-mid:{}", message_id.trim())
+        } else if uid > 0 {
+            format!("ailand-ml-uid:{uid}")
+        } else {
+            format!("ailand-ml-url:{}", link.url)
+        };
+        let digest = sha256_hex(dedup_raw.as_bytes());
+        if self.recent_magic_hashes.iter().any(|(h, _)| h == &digest) {
+            return;
+        }
+        if self.recent_magic_hashes.len() >= MAGIC_DEDUP_CAP {
+            self.recent_magic_hashes.remove(0);
+        }
+        self.recent_magic_hashes.push((digest, now));
+
+        self.otp_diag.channel = "imap".into();
+        self.otp_diag.source_app = display_src.chars().take(48).collect();
+        self.otp_diag.allowed_source = Some(true);
+        self.otp_diag.outcome = format!("Enlace detectado ({})", link.domain);
+        self.otp_diag.timestamp = local_time_hhmm().0;
+
+        let fg = capture_foreground_hwnd();
+        self.show_interactive_magic_link_banner(link, fg);
+        self.refresh_otp_diag_in_settings();
+    }
+
     pub(super) fn on_imap_events(&mut self) {
         let events = match self.imap_watcher.as_ref() {
             Some(w) => w.drain(),
@@ -303,9 +543,23 @@ impl AppState {
                         self.push_settings_update(text);
                     }
                 }
-                ImapEvent::EmailArrived { source, subject, body } => {
+                ImapEvent::EmailArrived {
+                    uid,
+                    source,
+                    subject,
+                    body,
+                    message_id,
+                    is_seen,
+                    magic_link,
+                } => {
                     let display_src = source.strip_prefix("imap_email:").unwrap_or("Correo IMAP");
-                    let _ = self.process_otp_candidate("imap", "imap_email", display_src, &subject, &body);
+                    let otp_emitted =
+                        self.process_otp_candidate("imap", "imap_email", display_src, &subject, &body);
+                    if !otp_emitted && !is_seen {
+                        if let Some(link) = magic_link {
+                            self.process_magic_link_candidate(uid, &message_id, display_src, link);
+                        }
+                    }
                 }
                 ImapEvent::CursorUpdated { uidvalidity, last_uid } => {
                     let key = imap_cursor_key(&self.model.settings.imap_host, &self.model.settings.imap_email);

@@ -137,6 +137,55 @@ impl AppState {
                 self.sync_vault_timers();
                 status = format!("Auto-bloqueo Vault: {} min", self.model.settings.vault_autolock_mins);
             }
+            SettingsAction::CycleVaultServerPreset => {
+                persist = false;
+                let low = self.vault_state.server_input.trim().to_ascii_lowercase();
+                self.vault_state.server_input = if low.contains("bitwarden.com") || low.is_empty() {
+                    String::from("https://vault.bitwarden.eu")
+                } else {
+                    String::from("https://vault.bitwarden.com")
+                };
+                status = format!("Servidor Bitwarden: {}", self.vault_state.server_input);
+            }
+            SettingsAction::ToggleVaultShowPassword => {
+                persist = false;
+                self.vault_state.show_master_pass = !self.vault_state.show_master_pass;
+                status = if self.vault_state.show_master_pass {
+                    "Mostrando clave maestra mientras editas".into()
+                } else {
+                    "Clave maestra oculta".into()
+                };
+            }
+            SettingsAction::VaultConnect => {
+                persist = false;
+                if self.vault_state.meta.is_some() {
+                    self.spawn_vault_sync();
+                    status = self.vault_state.settings_status.clone();
+                } else {
+                    self.spawn_vault_setup_login();
+                    status = self.vault_state.settings_status.clone();
+                }
+            }
+            SettingsAction::VaultSendEmail2fa => {
+                persist = false;
+                self.spawn_vault_send_email_2fa();
+                status = self.vault_state.settings_status.clone();
+            }
+            SettingsAction::VaultConnectApiKey => {
+                persist = false;
+                self.spawn_vault_api_key_login();
+                status = self.vault_state.settings_status.clone();
+            }
+            SettingsAction::VaultSyncNow => {
+                persist = false;
+                self.spawn_vault_sync();
+                status = self.vault_state.settings_status.clone();
+            }
+            SettingsAction::VaultDisconnect => {
+                persist = false;
+                self.sign_out_vault();
+                status = "Cuenta Bitwarden desvinculada".into();
+            }
             SettingsAction::ToggleModOtp => {
                 self.model.settings.mod_otp = !self.model.settings.mod_otp;
                 self.sync_notification_service();

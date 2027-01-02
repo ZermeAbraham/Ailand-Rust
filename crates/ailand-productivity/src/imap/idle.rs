@@ -31,6 +31,12 @@ const IDLE_LOGIN_SEC: u64 = 2;
 const LOOKBACK_UIDS: u32 = 10;
 const LOOKBACK_MAX_AGE_SEC: i64 = 600;
 
+fn maybe_shrink_buf(buf: &mut Vec<u8>) {
+    if buf.is_empty() && buf.capacity() > 16_384 {
+        buf.shrink_to(8_192);
+    }
+}
+
 const BROWSER_EXES: &[&str] = &[
     "brave.exe", "chrome.exe", "msedge.exe", "firefox.exe", "opera.exe", "vivaldi.exe", "arc.exe",
 ];
@@ -190,10 +196,18 @@ pub(super) fn run_idle_session(
         for uid in gap_uids.into_iter().skip(skip) {
             last_uid = last_uid.max(uid);
             seen_uids.insert(uid);
-            if let Ok(Some((source, subject, body))) =
+            if let Ok(Some(mail)) =
                 fetch_uid_combined(&mut stream, &mut buf, &mut seq, uid, Some(LOOKBACK_MAX_AGE_SEC))
             {
-                let _ = tx.send(ImapEvent::EmailArrived { source, subject, body });
+                let _ = tx.send(ImapEvent::EmailArrived {
+                    uid: if mail.uid > 0 { mail.uid } else { uid },
+                    source: mail.source,
+                    subject: mail.subject,
+                    body: mail.body,
+                    message_id: mail.message_id,
+                    is_seen: mail.is_seen,
+                    magic_link: mail.magic_link,
+                });
                 post_notify(hwnd_raw, notify_msg);
             }
         }
@@ -205,10 +219,18 @@ pub(super) fn run_idle_session(
             let skip = existing.len().saturating_sub(5);
             for uid in existing.into_iter().skip(skip) {
                 seen_uids.insert(uid);
-                if let Ok(Some((source, subject, body))) =
+                if let Ok(Some(mail)) =
                     fetch_uid_combined(&mut stream, &mut buf, &mut seq, uid, Some(LOOKBACK_MAX_AGE_SEC))
                 {
-                    let _ = tx.send(ImapEvent::EmailArrived { source, subject, body });
+                    let _ = tx.send(ImapEvent::EmailArrived {
+                        uid: if mail.uid > 0 { mail.uid } else { uid },
+                        source: mail.source,
+                        subject: mail.subject,
+                        body: mail.body,
+                        message_id: mail.message_id,
+                        is_seen: mail.is_seen,
+                        magic_link: mail.magic_link,
+                    });
                     post_notify(hwnd_raw, notify_msg);
                 }
             }
@@ -221,6 +243,7 @@ pub(super) fn run_idle_session(
         });
         post_notify(hwnd_raw, notify_msg);
     }
+    maybe_shrink_buf(&mut buf);
 
     stream.set_read_timeout(Some(Duration::from_secs(4)));
     let mut followups: Vec<Instant> = Vec::new();
@@ -229,6 +252,7 @@ pub(super) fn run_idle_session(
         seq = seq.wrapping_add(1);
         let idle_tag = format!("I{seq}");
         let mut sig = drain_idle_lines_for_event(&mut buf)?;
+        maybe_shrink_buf(&mut buf);
         stream.write_all(format!("{idle_tag} IDLE\r\n").as_bytes())?;
         let ack_sig = wait_idle_ack(&mut stream, &idle_tag, &mut buf)?;
         if ack_sig.triggered {
@@ -331,20 +355,28 @@ pub(super) fn run_idle_session(
             if ex > last_exists && ex > 0 {
                 let start_seq = last_exists.saturating_add(1).max(ex.saturating_sub(2));
                 if let Ok(items) = fetch_seq_range_combined(&mut stream, &mut buf, &mut seq, start_seq, ex) {
-                    for (uid, source, subject, body) in items {
-                        if uid > 0 && seen_uids.contains(&uid) {
+                    for mail in items {
+                        if mail.uid > 0 && seen_uids.contains(&mail.uid) {
                             continue;
                         }
-                        if uid > 0 {
-                            last_uid = last_uid.max(uid);
+                        if mail.uid > 0 {
+                            last_uid = last_uid.max(mail.uid);
                             if seen_uids.len() > 512 {
                                 seen_uids.clear();
                             }
-                            seen_uids.insert(uid);
+                            seen_uids.insert(mail.uid);
                         }
                         fetched_fast = true;
                         followups.clear();
-                        let _ = tx.send(ImapEvent::EmailArrived { source, subject, body });
+                        let _ = tx.send(ImapEvent::EmailArrived {
+                            uid: mail.uid,
+                            source: mail.source,
+                            subject: mail.subject,
+                            body: mail.body,
+                            message_id: mail.message_id,
+                            is_seen: mail.is_seen,
+                            magic_link: mail.magic_link,
+                        });
                         post_notify(hwnd_raw, notify_msg);
                     }
                 }
@@ -366,10 +398,18 @@ pub(super) fn run_idle_session(
                     seen_uids.clear();
                 }
                 seen_uids.insert(uid);
-                if let Some((source, subject, body)) =
+                if let Some(mail) =
                     fetch_uid_combined(&mut stream, &mut buf, &mut seq, uid, None)?
                 {
-                    let _ = tx.send(ImapEvent::EmailArrived { source, subject, body });
+                    let _ = tx.send(ImapEvent::EmailArrived {
+                        uid: if mail.uid > 0 { mail.uid } else { uid },
+                        source: mail.source,
+                        subject: mail.subject,
+                        body: mail.body,
+                        message_id: mail.message_id,
+                        is_seen: mail.is_seen,
+                        magic_link: mail.magic_link,
+                    });
                     post_notify(hwnd_raw, notify_msg);
                 }
             }
@@ -381,6 +421,7 @@ pub(super) fn run_idle_session(
             });
             post_notify(hwnd_raw, notify_msg);
         }
+        maybe_shrink_buf(&mut buf);
     }
     Ok(())
 }
@@ -496,5 +537,42 @@ mod tests {
 
         let newer = "* 41291 FETCH (UID 42155)\r\n* 41292 FETCH (UID 42154)\r\n* 41293 FETCH (UID 42155)\r\nU13 OK\r\n";
         assert_eq!(parse_fetch_uids_above(newer, 42153), vec![42154, 42155]);
+    }
+
+    #[test]
+    fn otp_takes_priority_over_magic_link_and_qp_magic_link_extracts_end_to_end() {
+        use crate::imap::protocol::parse_single_fetch_block;
+
+        let both_body = "<html><body>Tu codigo de verificacion es <b>482910</b>. <a role=\"button\" style=\"background-color:#175DDC;padding:12px\" href=\"https://vault.bitwarden.com/verify?token=abc123\">Verificar</a></body></html>";
+        let both_hdr = "From: Bitwarden <no-reply@bitwarden.com>\r\nSubject: Verifica tu inicio de sesion\r\nMessage-ID: <m1@bitwarden.com>\r\nContent-Type: text/html; charset=utf-8\r\n\r\n";
+        let raw_both = format!(
+            "* 1 FETCH (UID 501 FLAGS () BODY[HEADER.FIELDS (FROM SUBJECT MESSAGE-ID CONTENT-TYPE CONTENT-TRANSFER-ENCODING)] {{{}}}\r\n{both_hdr} BODY[TEXT]<0> {{{}}}\r\n{both_body})\r\nF1 OK\r\n",
+            both_hdr.len(),
+            both_body.len()
+        );
+        let parsed_both = parse_single_fetch_block(raw_both.as_bytes(), None).expect("parsed");
+        let (otp_code, _) = diagnose_otp_extraction("imap_email", &format!("{} {}", parsed_both.subject, parsed_both.body), false);
+        assert_eq!(otp_code, Some("482910".into()));
+        assert!(parsed_both.magic_link.is_none(), "OTP must suppress magic link");
+
+        let ml_body = "<html><body><a href=3D\"https://cdn.example.com/logo.png\">Logo</a><a href=3D\"https://x.com/example\">X</a><a role=3D\"button\" style=3D\"background-color:#000;padding:10px\" href=3D\"https://auth.example.com/confirm?token=3Dtok_9&amp;sig=3Dsig_2\">Continuar</a></body></html>";
+        let ml_hdr = "From: Example <no-reply@example.com>\r\nSubject: Confirma tu correo\r\nMessage-ID: <m2@example.com>\r\nContent-Type: text/html; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n";
+        let raw_ml = format!(
+            "* 2 FETCH (UID 502 FLAGS () BODY[HEADER.FIELDS (FROM SUBJECT MESSAGE-ID CONTENT-TYPE CONTENT-TRANSFER-ENCODING)] {{{}}}\r\n{ml_hdr} BODY[TEXT]<0> {{{}}}\r\n{ml_body})\r\nF2 OK\r\n",
+            ml_hdr.len(),
+            ml_body.len()
+        );
+        let parsed_ml = parse_single_fetch_block(raw_ml.as_bytes(), None).expect("parsed ml");
+        assert!(!parsed_ml.is_seen);
+        assert_eq!(parsed_ml.message_id, "<m2@example.com>");
+        let link = parsed_ml.magic_link.expect("magic link should extract");
+        assert_eq!(link.url, "https://auth.example.com/confirm?token=tok_9&sig=sig_2");
+        assert_eq!(link.domain, "auth.example.com");
+
+        // Already-read (\Seen) email must not emit a magic link.
+        let raw_seen = raw_ml.replace("FLAGS ()", "FLAGS (\\Seen)");
+        let parsed_seen = parse_single_fetch_block(raw_seen.as_bytes(), None).expect("parsed seen");
+        assert!(parsed_seen.is_seen);
+        assert!(parsed_seen.magic_link.is_none());
     }
 }

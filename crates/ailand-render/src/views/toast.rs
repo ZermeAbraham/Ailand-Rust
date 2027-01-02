@@ -12,9 +12,14 @@ use windows_numerics::Vector2;
 use crate::d2d::BrushCache;
 use super::{draw_text, rounded_rect, set_color};
 
-/// Rect of the right-side interactive action pill (e.g. `[Pegar]` on OTP banners).
+/// Rect of the right-side interactive action pill (e.g. `[Pegar]` on OTP banners, `[Abrir]` on magic links).
 pub fn toast_action_btn_rect(pill: RectF) -> RectF {
     RectF::new(pill.right() - 78.0, pill.center_y() - 13.0, 64.0, 26.0)
+}
+
+/// Rect of the secondary interactive pill positioned left of the primary button (e.g. `[Copiar]`).
+pub fn toast_secondary_action_btn_rect(pill: RectF) -> RectF {
+    RectF::new(pill.right() - 78.0 - 66.0, pill.center_y() - 13.0, 60.0, 26.0)
 }
 
 fn toast_accent(kind: ToastKind, custom: Option<ColorRgba>, fallback: ColorRgba) -> ColorRgba {
@@ -24,6 +29,8 @@ fn toast_accent(kind: ToastKind, custom: Option<ColorRgba>, fallback: ColorRgba)
     match kind {
         ToastKind::Info => fallback,
         ToastKind::Otp => ColorRgba::from_hex(0x34D399, 1.0),
+        ToastKind::MagicLink => ColorRgba::from_hex(0x2DD4BF, 1.0),
+        ToastKind::VaultFill => ColorRgba::from_hex(0x60A5FA, 1.0),
         ToastKind::Gamepad => ColorRgba::from_hex(0x818CF8, 1.0),
         ToastKind::Power => ColorRgba::from_hex(0xFBBF24, 1.0),
         ToastKind::Download => ColorRgba::from_hex(0x38BDF8, 1.0),
@@ -75,6 +82,51 @@ fn draw_kind_glyph(
                     b,
                     1.5,
                     None,
+                );
+            }
+            ToastKind::MagicLink => {
+                // Minimal two-loop chain-link glyph
+                dc.DrawRoundedRectangle(
+                    &rounded_rect(RectF::new(cx - 6.8, cy - 3.0, 7.6, 6.0), 3.0),
+                    b,
+                    1.4,
+                    None,
+                );
+                dc.DrawRoundedRectangle(
+                    &rounded_rect(RectF::new(cx - 0.8, cy - 3.0, 7.6, 6.0), 3.0),
+                    b,
+                    1.4,
+                    None,
+                );
+                dc.DrawLine(
+                    Vector2 { X: cx - 2.6, Y: cy },
+                    Vector2 { X: cx + 2.6, Y: cy },
+                    b,
+                    1.4,
+                    None,
+                );
+            }
+            ToastKind::VaultFill => {
+                // Minimal padlock glyph
+                dc.DrawRoundedRectangle(
+                    &rounded_rect(RectF::new(cx - 5.2, cy - 0.8, 10.4, 7.6), 2.0),
+                    b,
+                    1.4,
+                    None,
+                );
+                dc.DrawRoundedRectangle(
+                    &rounded_rect(RectF::new(cx - 3.2, cy - 5.6, 6.4, 6.4), 3.2),
+                    b,
+                    1.4,
+                    None,
+                );
+                dc.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: Vector2 { X: cx, Y: cy + 3.0 },
+                        radiusX: 1.1,
+                        radiusY: 1.1,
+                    },
+                    b,
                 );
             }
             ToastKind::Gamepad => {
@@ -259,7 +311,13 @@ pub(super) fn paint_toast(
         draw_kind_glyph(dc, brush, cx, cy, toast.kind, cat_col.with_alpha(alpha));
     }
 
-    let text_right_pad = if toast.action_label.is_some() { 136.0 } else { 68.0 };
+    let text_right_pad = if toast.secondary_action_label.is_some() {
+        204.0
+    } else if toast.action_label.is_some() {
+        136.0
+    } else {
+        68.0
+    };
     draw_text(
         dc,
         scratch,
@@ -282,6 +340,32 @@ pub(super) fn paint_toast(
         RectF::new(pill.x + 48.0, pill.y + 25.0, (pill.w - text_right_pad).max(60.0), 18.0),
         DWRITE_TEXT_ALIGNMENT_LEADING,
     )?;
+    if let Some(ref sec_lbl) = toast.secondary_action_label {
+        let sbtn = toast_secondary_action_btn_rect(pill);
+        unsafe {
+            dc.FillRoundedRectangle(
+                &rounded_rect(sbtn, 13.0),
+                set_color(brush, ColorRgba::new(1.0, 1.0, 1.0, 0.10 * alpha)),
+            );
+            dc.DrawRoundedRectangle(
+                &rounded_rect(sbtn, 13.0),
+                set_color(brush, ColorRgba::new(1.0, 1.0, 1.0, 0.28 * alpha)),
+                0.9,
+                None,
+            );
+        }
+        draw_text(
+            dc,
+            scratch,
+            brush,
+            theme.text_primary.with_alpha(theme.text_primary.a * alpha),
+            translucent,
+            sec_lbl,
+            &formats.chip,
+            sbtn,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+        )?;
+    }
     if let Some(ref action_lbl) = toast.action_label {
         let btn = toast_action_btn_rect(pill);
         unsafe {

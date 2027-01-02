@@ -9,7 +9,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WS_EX_NOACTIVATE,
 };
 
-use crate::vault::{auto_type_credentials, copy_secret_excluded};
+use crate::vault::{auto_type_with_mode, copy_secret_excluded, decide_autofill_mode};
 
 use super::super::AppState;
 use super::unix_now_secs;
@@ -48,7 +48,14 @@ impl AppState {
 
     pub(in crate::host) fn handle_vault_action(&mut self, action: ExpandedAction) {
         match action {
+            ExpandedAction::VaultOpenSettings => {
+                self.open_settings_vault();
+                let back = self.idle_return_state();
+                self.transition_to(back);
+                return;
+            }
             ExpandedAction::VaultFocusField(f) => {
+                self.vault_state.replace_on_input = false;
                 if let Some(ref mut vm) = self.model.vault {
                     vm.active_field = Some(f);
                     vm.error_text.clear();
@@ -63,7 +70,7 @@ impl AppState {
                 }
             }
             ExpandedAction::VaultSubmit => {
-                if self.vault_state.record.is_some() && self.vault_state.session.is_none() {
+                if self.vault_state.meta.is_some() && self.vault_state.session.is_none() {
                     self.spawn_vault_unlock_password();
                 } else {
                     self.spawn_vault_setup_login();
@@ -203,8 +210,13 @@ impl AppState {
             let it = &sess.items[idx];
             (it.username.clone_secret(), it.password.clone_secret())
         };
+        let mode = decide_autofill_mode(
+            self.vault_state.last_context.as_ref(),
+            !user.is_empty(),
+            !pass.is_empty(),
+        );
         self.set_vault_text_focus(false);
-        let ok = auto_type_credentials(self.hwnd, target_hwnd, user.expose(), pass.expose());
+        let ok = auto_type_with_mode(self.hwnd, target_hwnd, user.expose(), pass.expose(), mode);
         if ok {
             let back = self.idle_return_state();
             self.transition_to(back);
@@ -220,6 +232,10 @@ impl AppState {
         }
         let Some(screen) = self.model.vault.as_ref().map(|v| v.screen) else { return };
         if screen == VaultUiScreen::Unlocked {
+            if self.vault_state.replace_on_input {
+                self.vault_state.search_query.clear();
+                self.vault_state.replace_on_input = false;
+            }
             if self.vault_state.search_query.chars().count() < 32 {
                 self.vault_state.search_query.push(ch);
                 if let Some(ref mut vm) = self.model.vault {
@@ -232,6 +248,20 @@ impl AppState {
             return;
         }
         let field = self.model.vault.as_ref().and_then(|v| v.active_field).unwrap_or(2);
+        if self.vault_state.replace_on_input {
+            match field {
+                0 => self.vault_state.server_input.clear(),
+                1 => self.vault_state.email_input.clear(),
+                2 => self.vault_state.master_pass_input.clear(),
+                3 => self.vault_state.two_factor_input.clear(),
+                10 => self.vault_state.edit_name.clear(),
+                11 => self.vault_state.edit_uri.clear(),
+                12 => self.vault_state.edit_user.clear(),
+                13 => self.vault_state.edit_pass_input.clear(),
+                _ => {}
+            }
+            self.vault_state.replace_on_input = false;
+        }
         match field {
             0 if self.vault_state.server_input.chars().count() < 120 => self.vault_state.server_input.push(ch),
             1 if self.vault_state.email_input.chars().count() < 120 => self.vault_state.email_input.push(ch),
@@ -251,6 +281,9 @@ impl AppState {
         let Some(screen) = self.model.vault.as_ref().map(|v| v.screen) else { return };
         let ctrl = unsafe { (GetKeyState(VK_CONTROL.0 as i32) as u16) & 0x8000 != 0 };
         match vk {
+            0x41 if ctrl => {
+                self.vault_state.replace_on_input = true;
+            }
             0x56 if ctrl => {
                 let Some(mut raw) = read_clipboard_text_win32(self.hwnd) else { return };
                 let mut clean: String = raw.chars().filter(|c| !c.is_control()).collect();
@@ -259,6 +292,10 @@ impl AppState {
                     return;
                 }
                 if screen == VaultUiScreen::Unlocked {
+                    if self.vault_state.replace_on_input {
+                        self.vault_state.search_query.clear();
+                        self.vault_state.replace_on_input = false;
+                    }
                     for ch in clean.chars() {
                         if self.vault_state.search_query.chars().count() >= 32 {
                             break;
@@ -273,6 +310,20 @@ impl AppState {
                     self.refresh_vault_rows();
                 } else {
                     let field = self.model.vault.as_ref().and_then(|v| v.active_field).unwrap_or(2);
+                    if self.vault_state.replace_on_input {
+                        match field {
+                            0 => self.vault_state.server_input.clear(),
+                            1 => self.vault_state.email_input.clear(),
+                            2 => self.vault_state.master_pass_input.clear(),
+                            3 => self.vault_state.two_factor_input.clear(),
+                            10 => self.vault_state.edit_name.clear(),
+                            11 => self.vault_state.edit_uri.clear(),
+                            12 => self.vault_state.edit_user.clear(),
+                            13 => self.vault_state.edit_pass_input.clear(),
+                            _ => {}
+                        }
+                        self.vault_state.replace_on_input = false;
+                    }
                     let push_str = |dst: &mut String, src: &str, cap: usize| {
                         for ch in src.chars() {
                             if dst.chars().count() >= cap {
@@ -367,9 +418,14 @@ impl AppState {
                 VaultUiScreen::Edit => self.handle_vault_action(ExpandedAction::VaultSaveEdit),
                 VaultUiScreen::Unlocked => self.set_vault_text_focus(false),
             },
-            0x08 => {
+            0x08 | 0x2E => {
                 if screen == VaultUiScreen::Unlocked {
-                    self.vault_state.search_query.pop();
+                    if self.vault_state.replace_on_input {
+                        self.vault_state.search_query.clear();
+                        self.vault_state.replace_on_input = false;
+                    } else {
+                        self.vault_state.search_query.pop();
+                    }
                     if let Some(ref mut vm) = self.model.vault {
                         vm.search_query = self.vault_state.search_query.clone();
                         vm.scroll = 0;
@@ -377,16 +433,31 @@ impl AppState {
                     self.refresh_vault_rows();
                 } else {
                     let field = self.model.vault.as_ref().and_then(|v| v.active_field).unwrap_or(2);
-                    match field {
-                        0 => { self.vault_state.server_input.pop(); }
-                        1 => { self.vault_state.email_input.pop(); }
-                        2 => { self.vault_state.master_pass_input.pop(); }
-                        3 => { self.vault_state.two_factor_input.pop(); }
-                        10 => { self.vault_state.edit_name.pop(); }
-                        11 => { self.vault_state.edit_uri.pop(); }
-                        12 => { self.vault_state.edit_user.pop(); }
-                        13 => { self.vault_state.edit_pass_input.pop(); }
-                        _ => {}
+                    if self.vault_state.replace_on_input {
+                        match field {
+                            0 => self.vault_state.server_input.clear(),
+                            1 => self.vault_state.email_input.clear(),
+                            2 => self.vault_state.master_pass_input.clear(),
+                            3 => self.vault_state.two_factor_input.clear(),
+                            10 => self.vault_state.edit_name.clear(),
+                            11 => self.vault_state.edit_uri.clear(),
+                            12 => self.vault_state.edit_user.clear(),
+                            13 => self.vault_state.edit_pass_input.clear(),
+                            _ => {}
+                        }
+                        self.vault_state.replace_on_input = false;
+                    } else {
+                        match field {
+                            0 => { self.vault_state.server_input.pop(); }
+                            1 => { self.vault_state.email_input.pop(); }
+                            2 => { self.vault_state.master_pass_input.pop(); }
+                            3 => { self.vault_state.two_factor_input.pop(); }
+                            10 => { self.vault_state.edit_name.pop(); }
+                            11 => { self.vault_state.edit_uri.pop(); }
+                            12 => { self.vault_state.edit_user.pop(); }
+                            13 => { self.vault_state.edit_pass_input.pop(); }
+                            _ => {}
+                        }
                     }
                     self.rebuild_vault_view_model();
                 }

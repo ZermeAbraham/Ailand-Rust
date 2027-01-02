@@ -74,10 +74,11 @@ pub use live_activity::{
     LiveActivityPayload, COMPACT_ACTIVITY_W,
 };
 pub use media::{
-    active_lyric_at, build_aura_wash, extract_aura_palette, extract_dominant_color,
-    extract_json_string_field, format_duration_ms, parse_lrc, resolve_compact_lyric_text,
-    sanitize_lyric_for_display, LyricLine, MediaArtwork, MediaCommand, MediaSnapshot,
-    PlaybackClock,
+    active_lyric_at, active_lyric_line_at, build_aura_wash, extract_aura_palette,
+    extract_dominant_color, extract_json_string_field, format_duration_ms, parse_lrc,
+    parse_lyricsplus_to_elrc, parse_ttml_to_elrc, resolve_compact_lyric_text,
+    sanitize_lyric_for_display, word_progress_at, LyricLine, LyricWord, MediaArtwork,
+    MediaCommand, MediaSnapshot, PlaybackClock, WordSweepState,
 };
 pub use motion::{
     ClipSpringSpec, Spring1D, SpringParams, SpringRect, SPRING_COLLAPSE, SPRING_EXPAND,

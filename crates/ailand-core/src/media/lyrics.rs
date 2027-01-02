@@ -1,12 +1,15 @@
 //! LRC lyrics parser, sanitization, and compact verse resolution.
 
+use super::lyrics_word::{parse_enhanced_lrc_body, LyricWord};
 use super::MediaSnapshot;
 
-/// One timestamped lyric line from an `.lrc` file.
+/// One timestamped lyric line from an `.lrc` or Enhanced LRC file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LyricLine {
     pub time_ms: u64,
+    pub end_ms: Option<u64>,
     pub text: String,
+    pub words: Vec<LyricWord>,
 }
 
 /// Strips musical note glyphs (`♩♪♫♬`) that trigger DirectWrite font fallback spikes.
@@ -86,27 +89,35 @@ pub fn parse_lrc(raw: &str) -> Vec<LyricLine> {
                 break;
             }
         }
-        let text = rest.trim();
+        let raw_body = rest.trim();
         if timestamps.is_empty() {
             continue;
         }
         for time_ms in timestamps {
+            let adj_start = (time_ms as i64 - offset_ms).max(0) as u64;
+            let (text, words, end_ms) = parse_enhanced_lrc_body(raw_body, adj_start, offset_ms);
             out.push(LyricLine {
-                time_ms,
-                text: text.to_string(),
+                time_ms: adj_start,
+                end_ms,
+                text,
+                words,
             });
         }
     }
-    if offset_ms != 0 {
-        for line in &mut out {
-            line.time_ms = (line.time_ms as i64 - offset_ms).max(0) as u64;
+    out.sort_by_key(|l| l.time_ms);
+    for i in 0..out.len() {
+        let next_start = out.get(i + 1).map(|l| l.time_ms);
+        if let Some(last) = out[i].words.last_mut() {
+            if last.end_ms <= last.start_ms {
+                let fallback = last.start_ms.saturating_add(1_500);
+                last.end_ms = next_start.map_or(fallback, |ns| ns.min(fallback).max(last.start_ms));
+            }
         }
     }
-    out.sort_by_key(|l| l.time_ms);
     out
 }
 
-fn parse_lrc_timestamp(tag: &str) -> Option<u64> {
+pub(super) fn parse_lrc_timestamp(tag: &str) -> Option<u64> {
     let (min_str, sec_part) = tag.split_once(':')?;
     let mins: u64 = min_str.trim().parse().ok()?;
     let (sec_str, frac_str) = match sec_part.split_once('.') {
@@ -129,14 +140,19 @@ fn parse_lrc_timestamp(tag: &str) -> Option<u64> {
 }
 
 /// Binary-search lookup for the active lyric line at `pos_ms` (`None` on instrumental breaks).
-pub fn active_lyric_at(lines: &[LyricLine], pos_ms: u64) -> Option<&str> {
+pub fn active_lyric_line_at(lines: &[LyricLine], pos_ms: u64) -> Option<&LyricLine> {
     let idx = lines.partition_point(|l| l.time_ms <= pos_ms);
     if idx == 0 {
         None
     } else {
-        let text = lines[idx - 1].text.as_str();
-        (!text.is_empty()).then_some(text)
+        let line = &lines[idx - 1];
+        (!line.text.is_empty()).then_some(line)
     }
+}
+
+/// Binary-search lookup for the active lyric text at `pos_ms` (`None` on instrumental breaks).
+pub fn active_lyric_at(lines: &[LyricLine], pos_ms: u64) -> Option<&str> {
+    active_lyric_line_at(lines, pos_ms).map(|l| l.text.as_str())
 }
 
 /// Formats milliseconds as `m:ss`.

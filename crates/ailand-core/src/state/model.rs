@@ -272,6 +272,29 @@ impl IslandModel {
         self.settings.audio_reactive_waves && !self.is_eco_mode()
     }
 
+    /// Returns `true` when media visuals (word-sync lyrics, seek bar, waves) are hidden or off-tab.
+    pub fn is_media_visually_suspended(&self) -> bool {
+        self.in_game_hidden
+            || matches!(
+                self.state,
+                IslandState::Peek | IslandState::GameBar | IslandState::QuickAsk
+            )
+            || (self.state == IslandState::Expanded && self.active_tab != HubTab::Home)
+    }
+
+    /// Returns `true` strictly when WASAPI audio-reactive waves are visible and active.
+    pub fn needs_live_audio_waves(&self) -> bool {
+        self.effective_audio_waves()
+            && !self.in_game_hidden
+            && self.media.has_media
+            && self.media.is_playing
+            && self.theme.supports_album_aura()
+            && matches!(
+                (self.state, self.active_tab),
+                (IslandState::Compact, _) | (IslandState::Expanded, HubTab::Home)
+            )
+    }
+
     pub fn effective_uses_backdrop_blur(&self) -> bool {
         self.effective_theme_id().uses_backdrop_blur() && !self.is_eco_mode()
     }
@@ -325,26 +348,51 @@ impl IslandModel {
         ))
     }
 
+    /// Active compact lyric `LyricLine` reference when playing with synced lyrics enabled.
+    pub fn active_compact_lyric_ref(&self) -> Option<&crate::media::LyricLine> {
+        if !self.media.has_media || !self.settings.show_lyrics || !self.media.is_playing {
+            return None;
+        }
+        let pos_ms = self.lyric_position_ms();
+        self.media.active_lyric_line(pos_ms)
+    }
+
     pub fn lyric_position_ms(&self) -> u64 {
         let base = self.effective_position_ms() as i64;
         (base + self.lyric_offset_ms as i64).max(0) as u64
     }
 
-    /// Returns `(prev_line, current_line, next_line)` without heap allocations.
-    pub fn surrounding_lyric_lines(&self) -> (Option<&str>, Option<&str>, Option<&str>) {
+    /// Returns `(prev_line, current_line, next_line)` references without heap allocations.
+    pub fn surrounding_lyric_refs(
+        &self,
+    ) -> (
+        Option<&crate::media::LyricLine>,
+        Option<&crate::media::LyricLine>,
+        Option<&crate::media::LyricLine>,
+    ) {
         if self.media.lyrics.is_empty() {
             return (None, None, None);
         }
         let pos = self.lyric_position_ms();
         let next_idx = self.media.lyrics.partition_point(|l| l.time_ms <= pos);
         if next_idx == 0 {
-            return (None, None, self.media.lyrics.first().map(|l| l.text.as_str()));
+            return (None, None, self.media.lyrics.first());
         }
         let cur = next_idx - 1;
-        let prev = cur.checked_sub(1).and_then(|i| self.media.lyrics.get(i)).map(|l| l.text.as_str());
-        let curr = self.media.lyrics.get(cur).map(|l| l.text.as_str());
-        let next = self.media.lyrics.get(cur + 1).map(|l| l.text.as_str());
+        let prev = cur.checked_sub(1).and_then(|i| self.media.lyrics.get(i));
+        let curr = self.media.lyrics.get(cur);
+        let next = self.media.lyrics.get(cur + 1);
         (prev, curr, next)
+    }
+
+    /// Returns `(prev_line, current_line, next_line)` text without heap allocations.
+    pub fn surrounding_lyric_lines(&self) -> (Option<&str>, Option<&str>, Option<&str>) {
+        let (p, c, n) = self.surrounding_lyric_refs();
+        (
+            p.map(|l| l.text.as_str()),
+            c.map(|l| l.text.as_str()),
+            n.map(|l| l.text.as_str()),
+        )
     }
 
     /// Smoothly updates the compact media pill width to fit the current lyric verse.

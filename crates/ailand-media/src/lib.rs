@@ -3,6 +3,7 @@
 mod audio;
 mod lyrics;
 mod lyrics_http;
+mod lyrics_word_fetch;
 mod smtc;
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};

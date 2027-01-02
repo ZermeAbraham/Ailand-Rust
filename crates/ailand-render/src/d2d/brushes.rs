@@ -59,9 +59,61 @@ pub(crate) struct FilamentBrushSpec {
     pub opacity: f32,
 }
 
+#[inline]
+fn mix_white(c: ColorRgba, t: f32, alpha: f32) -> ColorRgba {
+    let k = t.clamp(0.0, 1.0);
+    ColorRgba::new(
+        c.r + (1.0 - c.r) * k,
+        c.g + (1.0 - c.g) * k,
+        c.b + (1.0 - c.b) * k,
+        alpha,
+    )
+}
+
+#[derive(Clone, Copy)]
+struct HorizSpan {
+    x0: f32,
+    x1: f32,
+    y: f32,
+    opacity: f32,
+}
+
+fn get_or_create_horiz_brush<'a>(
+    slot: &'a mut Option<(u32, ID2D1LinearGradientBrush)>,
+    dc: &ID2D1DeviceContext,
+    key: u32,
+    stops: &[D2D1_GRADIENT_STOP],
+    span: HorizSpan,
+) -> Result<&'a ID2D1LinearGradientBrush> {
+    let end_x = span.x1.max(span.x0 + 1.0);
+    if !matches!(slot, Some((k, _)) if *k == key) {
+        let coll = unsafe {
+            ID2D1RenderTarget::CreateGradientStopCollection(
+                dc, stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP,
+            )?
+        };
+        let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+            startPoint: Vector2 { X: span.x0, Y: span.y },
+            endPoint: Vector2 { X: end_x, Y: span.y },
+        };
+        let brush = unsafe { dc.CreateLinearGradientBrush(&props, None, &coll)? };
+        *slot = Some((key, brush));
+    }
+    let (_, brush) = slot.as_ref().unwrap();
+    unsafe {
+        brush.SetStartPoint(Vector2 { X: span.x0, Y: span.y });
+        brush.SetEndPoint(Vector2 { X: end_x, Y: span.y });
+        brush.SetOpacity(span.opacity.clamp(0.0, 1.0));
+    }
+    Ok(brush)
+}
+
 pub(crate) struct BrushCache {
     linears: [Option<(LinearKey, ID2D1LinearGradientBrush)>; 3],
     filament: Option<(FilamentKey, ID2D1LinearGradientBrush)>,
+    coloros_fill: Option<(u32, ID2D1LinearGradientBrush)>,
+    coloros_glow: Option<(u32, ID2D1RadialGradientBrush)>,
+    lyric_sweep: Option<(u32, ID2D1LinearGradientBrush)>,
     radials: Vec<(u32, ID2D1RadialGradientBrush)>,
 }
 
@@ -70,15 +122,124 @@ impl BrushCache {
         Self {
             linears: [None, None, None],
             filament: None,
+            coloros_fill: None,
+            coloros_glow: None,
+            lyric_sweep: None,
             radials: Vec::with_capacity(MAX_RADIAL_SLOTS),
         }
     }
 
-    #[allow(dead_code)]
     pub fn clear(&mut self) {
         self.linears = [None, None, None];
         self.filament = None;
+        self.coloros_fill = None;
+        self.coloros_glow = None;
+        self.lyric_sweep = None;
         self.radials.clear();
+    }
+
+    /// Cached 4-stop ColorOS active pill gradient (pastel accent -> pure white tip).
+    #[allow(clippy::too_many_arguments)]
+    pub fn get_or_create_coloros_fill_brush(
+        &mut self,
+        dc: &ID2D1DeviceContext,
+        accent_rgb: (f32, f32, f32),
+        x0: f32,
+        x1: f32,
+        cy: f32,
+        opacity: f32,
+    ) -> Result<&ID2D1LinearGradientBrush> {
+        let (r, g, b) = accent_rgb;
+        let key = quantize_rgba(ColorRgba::new(r, g, b, 1.0));
+        let stops = [
+            D2D1_GRADIENT_STOP { position: 0.00, color: to_d2d_color(ColorRgba::new(r, g, b, 0.90)) },
+            D2D1_GRADIENT_STOP {
+                position: 0.68,
+                color: to_d2d_color(ColorRgba::new(
+                    r + (1.0 - r) * 0.35,
+                    g + (1.0 - g) * 0.35,
+                    b + (1.0 - b) * 0.35,
+                    0.98,
+                )),
+            },
+            D2D1_GRADIENT_STOP { position: 0.91, color: to_d2d_color(ColorRgba::new(0.96, 0.98, 1.0, 1.0)) },
+            D2D1_GRADIENT_STOP { position: 1.00, color: to_d2d_color(ColorRgba::new(1.0, 1.0, 1.0, 1.0)) },
+        ];
+        get_or_create_horiz_brush(&mut self.coloros_fill, dc, key, &stops, HorizSpan { x0, x1, y: cy, opacity })
+    }
+
+    /// Cached 6-stop Gaussian asymmetric radial mist brush (0 banding, same RGB at alpha 0.0).
+    #[allow(clippy::too_many_arguments)]
+    pub fn get_or_create_coloros_glow_brush(
+        &mut self,
+        dc: &ID2D1DeviceContext,
+        accent_rgb: (f32, f32, f32),
+        center: Vector2,
+        rx: f32,
+        ry: f32,
+        origin_offset: Vector2,
+        opacity: f32,
+    ) -> Result<&ID2D1RadialGradientBrush> {
+        let (r, g, b) = accent_rgb;
+        let key = quantize_rgba(ColorRgba::new(r, g, b, 1.0));
+        if !matches!(&self.coloros_glow, Some((k, _)) if *k == key) {
+            let (gr, gg, gb) = (
+                r + (1.0 - r) * 0.45,
+                g + (1.0 - g) * 0.45,
+                b + (1.0 - b) * 0.45,
+            );
+            let stops = [
+                D2D1_GRADIENT_STOP { position: 0.00, color: to_d2d_color(ColorRgba::new(1.0, 1.0, 1.0, 0.44)) },
+                D2D1_GRADIENT_STOP { position: 0.22, color: to_d2d_color(ColorRgba::new(gr, gg, gb, 0.30)) },
+                D2D1_GRADIENT_STOP { position: 0.45, color: to_d2d_color(ColorRgba::new(gr, gg, gb, 0.15)) },
+                D2D1_GRADIENT_STOP { position: 0.68, color: to_d2d_color(ColorRgba::new(gr, gg, gb, 0.05)) },
+                D2D1_GRADIENT_STOP { position: 0.86, color: to_d2d_color(ColorRgba::new(gr, gg, gb, 0.012)) },
+                D2D1_GRADIENT_STOP { position: 1.00, color: to_d2d_color(ColorRgba::new(gr, gg, gb, 0.0)) },
+            ];
+            let coll = unsafe {
+                ID2D1RenderTarget::CreateGradientStopCollection(
+                    dc, &stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP,
+                )?
+            };
+            let props = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
+                center,
+                gradientOriginOffset: origin_offset,
+                radiusX: rx.max(1.0),
+                radiusY: ry.max(1.0),
+            };
+            let brush = unsafe { dc.CreateRadialGradientBrush(&props, None, &coll)? };
+            self.coloros_glow = Some((key, brush));
+        }
+        let (_, brush) = self.coloros_glow.as_ref().unwrap();
+        unsafe {
+            brush.SetCenter(center);
+            brush.SetRadiusX(rx.max(1.0));
+            brush.SetRadiusY(ry.max(1.0));
+            brush.SetGradientOriginOffset(origin_offset);
+            brush.SetOpacity(opacity.clamp(0.0, 1.0));
+        }
+        Ok(brush)
+    }
+
+    /// Cached 4-stop horizontal word-sweep brush for Aeri-style karaoke lyric illumination.
+    #[allow(clippy::too_many_arguments)]
+    pub fn get_or_create_lyric_sweep_brush(
+        &mut self,
+        dc: &ID2D1DeviceContext,
+        accent: ColorRgba,
+        x0: f32,
+        x1: f32,
+        y: f32,
+        opacity: f32,
+    ) -> Result<&ID2D1LinearGradientBrush> {
+        let key = quantize_rgba(accent.with_alpha(1.0));
+        let stops = [
+            D2D1_GRADIENT_STOP { position: 0.00, color: to_d2d_color(ColorRgba::new(1.0, 1.0, 1.0, 0.99)) },
+            D2D1_GRADIENT_STOP { position: 0.42, color: to_d2d_color(mix_white(accent, 0.78, 1.0)) },
+            D2D1_GRADIENT_STOP { position: 0.78, color: to_d2d_color(ColorRgba::new(0.92, 0.94, 1.0, 0.56)) },
+            D2D1_GRADIENT_STOP { position: 1.00, color: to_d2d_color(ColorRgba::new(0.86, 0.89, 0.96, 0.36)) },
+        ];
+        get_or_create_horiz_brush(&mut self.lyric_sweep, dc, key, &stops, HorizSpan { x0, x1, y, opacity })
     }
 
     /// Cached 5-stop horizontal aurora gradient for the OLED filament & ferrofluid neck rims.

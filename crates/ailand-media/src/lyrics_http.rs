@@ -71,9 +71,13 @@ pub(super) fn url_encode(s: &str) -> String {
 }
 
 pub(super) fn winhttp_get_lrclib(path: &str) -> LrcHttpResult {
+    winhttp_get_https("lrclib.net", path, 4000)
+}
+
+pub(super) fn winhttp_get_https(host_name: &str, path: &str, timeout_ms: i32) -> LrcHttpResult {
     wait_rate_limit();
     let agent = HSTRING::from("AilandNative/5.0 (Windows)");
-    let host = HSTRING::from("lrclib.net");
+    let host = HSTRING::from(host_name);
     let verb = HSTRING::from("GET");
     let path_w = HSTRING::from(path);
 
@@ -88,7 +92,7 @@ pub(super) fn winhttp_get_lrclib(path: &str) -> LrcHttpResult {
         if session.0.is_null() {
             return LrcHttpResult::TransientError;
         }
-        let _ = WinHttpSetTimeouts(session.0, 4000, 4000, 4000, 4000);
+        let _ = WinHttpSetTimeouts(session.0, timeout_ms, timeout_ms, timeout_ms, timeout_ms);
         let no_redirect: u32 = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
         let _ = WinHttpSetOption(
             Some(session.0),

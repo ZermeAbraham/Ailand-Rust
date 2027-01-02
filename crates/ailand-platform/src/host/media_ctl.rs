@@ -20,8 +20,7 @@ impl AppState {
 
     pub(super) fn sync_media_visualizer_state(&self) {
         if let Some(svc) = &self.media_service {
-            let want = self.model.effective_audio_waves() && !self.model.in_game_hidden;
-            svc.set_visualizer_enabled(want);
+            svc.set_visualizer_enabled(self.model.needs_live_audio_waves());
         }
     }
 
@@ -73,19 +72,31 @@ impl AppState {
         self.model.apply_media_snapshot(snap);
         if next_key != prev_key {
             self.model.lyric_offset_ms = if has_media {
-                self.ensure_storage()
+                let offset = self
+                    .ensure_storage()
                     .and_then(|db| db.get_setting(&format!("lyric_offset:{next_key}")))
                     .and_then(|s| s.trim().parse::<i32>().ok())
                     .map(|v| v.clamp(-30_000, 30_000))
-                    .unwrap_or(0)
+                    .unwrap_or(0);
+                if self.model.state == IslandState::Peek || self.model.in_game_hidden {
+                    if let Some(db) = self.storage.take() {
+                        db.shrink_memory();
+                        drop(db);
+                    }
+                }
+                offset
             } else {
                 0
             };
         }
-        self.sync_compact_media_width();
+        if !self.model.in_game_hidden && self.model.state == IslandState::Compact {
+            self.sync_compact_media_width();
+        }
         self.sync_media_visualizer_state();
         self.sync_media_timer();
-        if self.model.media.has_media && self.model.media.is_playing {
+        if self.model.state == IslandState::Peek && self.can_compact_idle_now() {
+            self.arm_idle_trim_after(super::timers::IDLE_TRIM_PEEK_DELAY_MS);
+        } else if self.model.media.has_media && self.model.media.is_playing {
             self.cancel_idle_trim();
         } else if self.can_compact_idle_now() {
             self.arm_idle_trim();
@@ -112,21 +123,13 @@ impl AppState {
         let now = Instant::now();
         let dt = now.duration_since(self.last_media_tick).as_secs_f32();
         self.last_media_tick = now;
-        if !self.model.media.is_playing || self.model.in_game_hidden {
+        if !self.model.media.is_playing || self.model.is_media_visually_suspended() {
             self.model.update_audio_aura(dt);
             self.sync_media_timer();
             return;
         }
 
-        let waves_on = self.model.effective_audio_waves();
-        let visual_wave_visible = waves_on
-            && ((self.model.state == IslandState::Expanded
-                && self.model.active_tab == HubTab::Home
-                && self.model.theme.supports_album_aura())
-                || self.model.state == IslandState::Peek
-                || (self.model.state == IslandState::Compact
-                    && self.model.theme.supports_album_aura()));
-
+        let visual_wave_visible = self.model.needs_live_audio_waves();
         if visual_wave_visible {
             if let Some(svc) = &self.media_service {
                 self.model.media.audio_bars = svc.audio_bars();
@@ -134,14 +137,22 @@ impl AppState {
             self.model.update_audio_aura(dt);
         }
 
-        let lyric_changed = self.sync_compact_media_width();
+        let lyric_changed =
+            self.model.state == IslandState::Compact && self.sync_compact_media_width();
         let cur_pos_sec = self.model.effective_position_ms() / 1000;
         let pos_sec_changed = cur_pos_sec != self.last_media_pos_sec;
         self.last_media_pos_sec = cur_pos_sec;
         let expanded_home = self.model.state == IslandState::Expanded
             && self.model.active_tab == HubTab::Home;
+        let word_sweep_compact = self.model.state == IslandState::Compact
+            && self.model.settings.show_lyrics
+            && !self.model.is_eco_mode()
+            && self.model.media.has_word_synced_lyrics();
+        let expanded_home_live = expanded_home && !self.model.is_eco_mode();
         let should_render = visual_wave_visible
             || lyric_changed
+            || word_sweep_compact
+            || expanded_home_live
             || (expanded_home && (pos_sec_changed || self.model.lyrics_expanded));
 
         if should_render {
@@ -187,6 +198,7 @@ impl AppState {
             }
             ExpandedAction::MediaToggleLyricsView => {
                 self.model.lyrics_expanded = !self.model.lyrics_expanded;
+                self.sync_media_timer();
                 true
             }
             ExpandedAction::MediaLyricOffset(delta) => {

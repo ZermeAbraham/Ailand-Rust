@@ -15,9 +15,10 @@ use windows::Win32::Graphics::DirectWrite::{
 };
 use windows_numerics::Vector2;
 
-use crate::d2d::CachedBitmap;
+use crate::d2d::{BrushCache, CachedBitmap};
 use crate::draw::{paint_rounded_bitmap, paint_rounded_bitmap_cached};
 
+use super::lyric_sweep::{draw_word_swept_lyric, LyricLayoutCache};
 use super::weather_icon::paint_weather_icon;
 use super::{draw_text, rounded_rect, set_color};
 
@@ -172,7 +173,10 @@ pub(super) fn paint_compact_idle(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn paint_compact_media_nusa(
     dc: &ID2D1DeviceContext,
+    dwrite: &windows::Win32::Graphics::DirectWrite::IDWriteFactory,
     brush: &ID2D1SolidColorBrush,
+    brushes: &mut BrushCache,
+    lyric_cache: &mut Option<LyricLayoutCache>,
     scratch: &mut Vec<u16>,
     formats: &crate::d2d::TextFormats,
     pill: RectF,
@@ -220,17 +224,46 @@ pub(super) fn paint_compact_media_nusa(
     let y_settle = (1.0 - ease_out) * 2.5;
     let tx = art_rect.right() + 10.0;
     let tw = (pill.right() - right_pad - tx).max(40.0);
-    draw_text(
-        dc,
-        scratch,
-        brush,
-        ColorRgba::new(1.0, 1.0, 1.0, text_alpha),
-        translucent,
-        &line,
-        &formats.lyric,
-        RectF::new(tx, pill.y + 1.0 + y_settle, tw, pill.h - 2.0),
-        DWRITE_TEXT_ALIGNMENT_LEADING,
-    )?;
+    let text_rect = RectF::new(tx, pill.y + 1.0 + y_settle, tw, pill.h - 2.0);
+    let mut swept = false;
+    if !model.is_eco_mode() {
+        if let Some(active_line) = model.active_compact_lyric_ref() {
+            if !active_line.words.is_empty() {
+                swept = draw_word_swept_lyric(
+                    dc,
+                    dwrite,
+                    brush,
+                    brushes,
+                    lyric_cache,
+                    scratch,
+                    active_line,
+                    model.lyric_position_ms(),
+                    &formats.lyric.leading,
+                    text_rect,
+                    accent_col,
+                    translucent,
+                    text_alpha,
+                    0,
+                    false,
+                    pill,
+                    pill.h * 0.5,
+                )?;
+            }
+        }
+    }
+    if !swept {
+        draw_text(
+            dc,
+            scratch,
+            brush,
+            ColorRgba::new(1.0, 1.0, 1.0, text_alpha),
+            translucent,
+            &line,
+            &formats.lyric,
+            text_rect,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+        )?;
+    }
     if let Some(dot_r) = priv_dot {
         let hovered = model
             .cursor_dip

@@ -364,6 +364,7 @@ pub(super) fn run_smtc_loop(
                     key_for_cb,
                     snap.title.clone(),
                     snap.artist.clone(),
+                    snap.album.clone(),
                     snap.duration_ms / 1000,
                     Arc::clone(&latest_duration_ms),
                     move |k, lrc| {
@@ -385,6 +386,7 @@ pub(super) fn run_smtc_loop(
                 key_for_cb,
                 snap.title.clone(),
                 snap.artist.clone(),
+                snap.album.clone(),
                 snap.duration_ms / 1000,
                 Arc::clone(&latest_duration_ms),
                 move |k, lrc| {

@@ -96,6 +96,7 @@ pub struct D2dContext {
     pub(crate) game_cover_cache: Vec<CachedBitmap>,
     pub(crate) clip_thumb_cache: Vec<CachedBitmap>,
     pub(crate) qa_body_cache: Option<QaBodyCache>,
+    pub(crate) lyric_layout_cache: Option<crate::views::LyricLayoutCache>,
     pub(crate) tab_widths: [Option<f32>; 7],
     pub(crate) mag_bmp: Option<ID2D1Bitmap1>,
     target_bitmap: Option<ID2D1Bitmap1>,
@@ -170,6 +171,7 @@ impl D2dContext {
             game_cover_cache: Vec::new(),
             clip_thumb_cache: Vec::new(),
             qa_body_cache: None,
+            lyric_layout_cache: None,
             tab_widths: [None; 7],
             mag_bmp: None,
             target_bitmap: None,
@@ -188,6 +190,9 @@ impl D2dContext {
     pub fn trim(&mut self) {
         if self.utf16_scratch.capacity() > 512 { self.utf16_scratch.shrink_to(128); }
         if self.text_scratch.capacity() > 512 { self.text_scratch.shrink_to(128); }
+        self.lyric_layout_cache = None;
+        self.qa_body_cache = None;
+        self.brushes.clear();
         unsafe { self.shared.d2d_device.ClearResources(0) };
         if let Some(dxgi3) = &self.shared.dxgi_device3 {
             unsafe { dxgi3.Trim() };

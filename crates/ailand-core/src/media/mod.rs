@@ -3,13 +3,17 @@
 mod aura;
 mod clock;
 mod lyrics;
+mod lyrics_converters;
+mod lyrics_word;
 
 pub use aura::{build_aura_wash, extract_aura_palette, extract_dominant_color};
 pub use clock::PlaybackClock;
 pub use lyrics::{
-    active_lyric_at, format_duration_ms, parse_lrc, resolve_compact_lyric_text,
-    sanitize_lyric_for_display, LyricLine,
+    active_lyric_at, active_lyric_line_at, format_duration_ms, parse_lrc,
+    resolve_compact_lyric_text, sanitize_lyric_for_display, LyricLine,
 };
+pub use lyrics_converters::{parse_lyricsplus_to_elrc, parse_ttml_to_elrc};
+pub use lyrics_word::{word_progress_at, LyricWord, WordSweepState};
 
 use crate::theme::ColorRgba;
 
@@ -75,6 +79,17 @@ impl MediaSnapshot {
             return None;
         }
         active_lyric_at(&self.lyrics, pos_ms)
+    }
+
+    pub fn active_lyric_line(&self, pos_ms: u64) -> Option<&LyricLine> {
+        if self.lyrics.is_empty() {
+            return None;
+        }
+        active_lyric_line_at(&self.lyrics, pos_ms)
+    }
+
+    pub fn has_word_synced_lyrics(&self) -> bool {
+        self.lyrics.iter().any(|l| !l.words.is_empty())
     }
 }
 

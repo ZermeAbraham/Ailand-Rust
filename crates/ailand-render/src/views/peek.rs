@@ -35,7 +35,7 @@ pub(super) fn paint_oled_filament_and_ferrofluid(
     let droop = model.ferro.droop.value.max(0.0);
     let rem = model.ferro.remnant.value.max(0.0);
     let fil_vis = model.ferro.fil_vis.value.max(0.0);
-    let playing = model.media.has_media && model.media.is_playing && model.effective_audio_waves();
+    let playing = model.needs_live_audio_waves();
 
     let (beat_pulse, aurora_shift) = if playing {
         let bp = ((model.aura_bass * 0.72 + model.aura_mid * 0.28) * cfg.music_reactivity).clamp(0.0, 1.35);

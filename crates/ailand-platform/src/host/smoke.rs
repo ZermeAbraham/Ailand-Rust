@@ -59,7 +59,7 @@ pub(super) fn synthetic_media_snapshot() -> MediaSnapshot {
             pbgra,
         }),
         lyrics: parse_lrc(
-            "[00:25.00]I'm the next act waiting in the wings\n[00:35.00]I only stick with you because there are no others\n[00:52.00]You are all I need",
+            "[00:25.000]<00:25.000>I'm <00:25.900>the <00:26.600>next <00:27.500>act <00:28.800>waiting <00:30.600>in <00:31.400>the <00:32.300>wings<00:34.500>\n[00:35.000]<00:35.000>I <00:36.200>only <00:38.000>stick <00:39.600>with <00:41.000>you <00:42.800>because <00:45.200>there <00:46.800>are <00:48.000>no <00:49.300>others<00:51.200>\n[00:52.000]<00:52.000>You <00:53.500>are <00:55.000>all <00:56.800>I <00:58.200>need<01:02.000>",
         ),
         lyrics_track_key: "radiohead|all i need".into(),
         audio_bars: [0.68, 0.90, 0.72, 0.86, 0.58],

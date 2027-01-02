@@ -435,3 +435,43 @@ fn hybrid_composition_gating_respects_organic_d2d_eco_oled_and_reduced_motion() 
     assert_eq!(reduced.remaining_settle_sec(), 0.0);
     assert!((reduced.current_pill().rect.w - EXPANDED_W).abs() < 0.01);
 }
+
+#[test]
+fn hidden_peek_and_non_home_suspend_media_and_wasapi_waves() {
+    let mut model = IslandModel::new();
+    model.theme = ThemeId::AlbumAura;
+    model.settings.audio_reactive_waves = true;
+    model.media.has_media = true;
+    model.media.is_playing = true;
+
+    model.state = IslandState::Compact;
+    assert!(!model.is_media_visually_suspended());
+    assert!(model.needs_live_audio_waves());
+
+    model.state = IslandState::Expanded;
+    model.active_tab = HubTab::Home;
+    assert!(!model.is_media_visually_suspended());
+    assert!(model.needs_live_audio_waves());
+
+    model.active_tab = HubTab::Clipboard;
+    assert!(model.is_media_visually_suspended());
+    assert!(!model.needs_live_audio_waves());
+
+    model.active_tab = HubTab::Home;
+    model.state = IslandState::Peek;
+    assert!(model.is_media_visually_suspended());
+    assert!(!model.needs_live_audio_waves());
+
+    model.state = IslandState::Compact;
+    model.in_game_hidden = true;
+    assert!(model.is_media_visually_suspended());
+    assert!(!model.needs_live_audio_waves());
+
+    model.in_game_hidden = false;
+    model.media.is_playing = false;
+    assert!(!model.needs_live_audio_waves());
+
+    model.media.is_playing = true;
+    model.settings.eco_mode = true;
+    assert!(!model.needs_live_audio_waves());
+}

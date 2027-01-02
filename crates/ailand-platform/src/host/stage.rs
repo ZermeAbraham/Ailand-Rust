@@ -118,6 +118,9 @@ impl AppState {
         }
         if self.model.state == IslandState::Expanded && next != IslandState::Expanded {
             self.render.clear_clip_thumbs();
+            if matches!(next, IslandState::Compact | IslandState::Peek) {
+                self.pending_post_lazy_trim = true;
+            }
             if self.model.active_tab == HubTab::Discord {
                 if let Some(ref svc) = self.discord_service {
                     svc.send(ailand_gaming::DiscordCmd::SetTabVisible(false));
@@ -164,6 +167,9 @@ impl AppState {
             IslandState::Peek => {}
         }
         self.model.transition_to(next);
+        if next == IslandState::Compact && self.model.media.has_media {
+            self.sync_compact_media_width();
+        }
         if self.model.state == IslandState::Expanded {
             self.model.peek_hover_wake = false;
             self.activate_tab(self.model.active_tab);
@@ -180,6 +186,7 @@ impl AppState {
         self.refresh_telemetry();
         self.render_now(true);
         self.sync_anim_timer();
+        self.sync_media_visualizer_state();
         self.sync_media_timer();
         self.sync_gp_combo_timer();
         self.refresh_click_through_at_cursor();

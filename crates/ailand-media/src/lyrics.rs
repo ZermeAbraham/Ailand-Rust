@@ -12,6 +12,7 @@ use ailand_core::{extract_json_string_field, parse_json, parse_lrc};
 use ailand_storage::Storage;
 
 use crate::lyrics_http::{url_encode, winhttp_get_lrclib, LrcHttpResult};
+use crate::lyrics_word_fetch::{claim_word_upgrade_attempt, fetch_word_synced_lyrics};
 
 const MISS_TTL: Duration = Duration::from_secs(600);
 const DEBOUNCE_DELAY: Duration = Duration::from_millis(250);
@@ -309,12 +310,12 @@ fn wait_for_duration_sec(
     }
 }
 
-/// Fetches synced `.lrc` lyrics in a short-lived background thread with debounce, duration wait
-/// (up to ~600 ms), strict duration validation before caching, and in-flight deduplication.
+/// Fetches word-synced Enhanced LRC (LyricsPlus / Better Lyrics) with LRCLIB line-sync fallback.
 pub fn spawn_lyrics_lookup(
     track_key: String,
     title: String,
     artist: String,
+    album: String,
     duration_sec: u64,
     latest_duration_ms: Arc<AtomicU64>,
     on_ready: impl FnOnce(String, String) + Send + 'static,
@@ -343,6 +344,15 @@ pub fn spawn_lyrics_lookup(
             if let Some(ref db) = cache {
                 if let Some(hit) = db.get_lyrics(&track_key) {
                     if validate_lrc_for_duration(&hit, effective_dur_sec) {
+                        if !hit.contains('<') && claim_word_upgrade_attempt(&track_key) {
+                            if let Some(elrc) = fetch_word_synced_lyrics(&title, &artist, &album, effective_dur_sec) {
+                                if effective_dur_sec > 0 {
+                                    db.put_lyrics(&track_key, &elrc);
+                                }
+                                on_ready(track_key, elrc);
+                                return;
+                            }
+                        }
                         on_ready(track_key, hit);
                         return;
                     }
@@ -354,6 +364,15 @@ pub fn spawn_lyrics_lookup(
                     on_ready(track_key, String::new());
                     return;
                 }
+            }
+            if let Some(elrc) = fetch_word_synced_lyrics(&title, &artist, &album, effective_dur_sec) {
+                if effective_dur_sec > 0 {
+                    if let Some(ref db) = cache {
+                        db.put_lyrics(&track_key, &elrc);
+                    }
+                }
+                on_ready(track_key, elrc);
+                return;
             }
             match fetch_lrclib_synced(&title, &artist, effective_dur_sec) {
                 FetchOutcome::Found(fetched) => {

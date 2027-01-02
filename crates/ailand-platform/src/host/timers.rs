@@ -40,6 +40,7 @@ const SHELL_PROGRESS_INTERVAL_MS: u32 = 500;
 const ANIM_INTERVAL_MS: u32 = 8;
 const ANIM_INTERVAL_ECO_MS: u32 = 16;
 const IDLE_TRIM_DELAY_MS: u32 = 45_000; // One-shot idle trim after 45 s of inactivity
+pub(super) const IDLE_TRIM_PEEK_DELAY_MS: u32 = 5_000; // Fast RAM trim after settling in hidden Peek
 const IDLE_TRIM_MINUTE_DELAY_MS: u32 = 10_000; // Re-trim 10 s after minute clock redraw in idle
 const PEEK_DWELL_MS: u32 = ailand_core::AILAND_REACTIVE_CONFIG.dwell_time_ms as u32;
 const HOVER_OPEN_DELAY_MS: u32 = 260;
@@ -328,13 +329,18 @@ impl AppState {
             return MEDIA_UI_ECO_MS;
         }
         let waves = self.model.effective_audio_waves();
+        let word_sync = self.model.settings.show_lyrics && self.model.media.has_word_synced_lyrics();
         match self.model.state {
             IslandState::Peek => if waves { MEDIA_UI_PEEK_MS } else { MEDIA_UI_IDLE_MS },
             IslandState::Compact => {
-                if waves && self.model.theme.supports_album_aura() { MEDIA_UI_FAST_MS } else { MEDIA_UI_LYRIC_MS }
+                if (waves && self.model.theme.supports_album_aura()) || word_sync {
+                    MEDIA_UI_FAST_MS
+                } else {
+                    MEDIA_UI_LYRIC_MS
+                }
             }
             IslandState::Expanded => {
-                if self.model.active_tab == HubTab::Home && waves && self.model.theme.supports_album_aura() {
+                if self.model.active_tab == HubTab::Home {
                     MEDIA_UI_FAST_MS
                 } else {
                     MEDIA_UI_LYRIC_MS
@@ -345,19 +351,15 @@ impl AppState {
     }
 
     pub(super) fn sync_media_timer(&mut self) {
-        let expanded_non_home = self.model.state == IslandState::Expanded
-            && self.model.active_tab != HubTab::Home;
         let eco_ok = !self.model.is_eco_mode()
             || (self.model.state == IslandState::Expanded && self.model.active_tab == HubTab::Home)
             || (self.model.state == IslandState::Compact
                 && self.model.settings.show_lyrics
                 && !self.model.media.lyrics.is_empty());
-        let want = !self.model.in_game_hidden
-            && !expanded_non_home
+        let want = !self.model.is_media_visually_suspended()
             && eco_ok
             && self.model.media.has_media
-            && self.model.media.is_playing
-            && !matches!(self.model.state, IslandState::GameBar | IslandState::QuickAsk);
+            && self.model.media.is_playing;
         if want {
             let interval = self.desired_media_interval_ms();
             if !self.media_timer_active || self.media_timer_ms != interval {
@@ -423,13 +425,17 @@ impl AppState {
         self.render_now(true);
         // Stop TIMER_ANIM on the exact tick all analytical springs settle.
         self.sync_anim_timer();
+        self.sync_media_visualizer_state();
         self.sync_media_timer();
         // Trim AFTER rendering so render_now(true) never immediately re-faults evicted pages.
         if !still_animating {
             if self.pending_post_lazy_trim && !self.model.in_game_hidden {
-                let empty_ws = !(self.model.media.has_media && self.model.media.is_playing);
+                let empty_ws = self.model.state == IslandState::Peek
+                    || !(self.model.media.has_media && self.model.media.is_playing);
                 self.trim_idle_resources_with_ws(empty_ws);
-            } else if matches!(self.model.state, IslandState::Compact | IslandState::Peek)
+            } else if self.model.state == IslandState::Peek {
+                self.arm_idle_trim_after(IDLE_TRIM_PEEK_DELAY_MS);
+            } else if self.model.state == IslandState::Compact
                 && !(self.model.media.has_media && self.model.media.is_playing)
             {
                 self.arm_idle_trim();

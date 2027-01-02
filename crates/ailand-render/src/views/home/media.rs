@@ -5,16 +5,18 @@ use std::fmt::Write;
 
 use ailand_core::{ColorRgba, ExpandedAction, ExpandedButtons, IslandModel, RectF};
 use windows::core::Result;
-use windows::Win32::Graphics::Direct2D::{ID2D1DeviceContext, ID2D1SolidColorBrush, D2D1_ELLIPSE};
+use windows::Win32::Graphics::Direct2D::{ID2D1DeviceContext, ID2D1SolidColorBrush};
 use windows::Win32::Graphics::DirectWrite::{
-    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
+    IDWriteFactory, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
+    DWRITE_TEXT_ALIGNMENT_TRAILING,
 };
-use windows_numerics::Vector2;
 
 use crate::d2d::{BrushCache, CachedBitmap, TextFormats, VectorAssets};
 use crate::draw::{draw_text, paint_rounded_bitmap, paint_rounded_bitmap_cached, rounded_rect, set_color};
+use crate::views::lyric_sweep::{draw_word_swept_lyric, LyricLayoutCache};
 
 use super::controls::paint_minimal_media_btn;
+use super::progress_trail::paint_coloros_seek_bar;
 
 fn fmt_mm_ss(out: &mut String, ms: u64) {
     out.clear();
@@ -27,8 +29,10 @@ fn fmt_mm_ss(out: &mut String, ms: u64) {
 #[allow(clippy::too_many_arguments)]
 pub(super) fn paint_home_media(
     dc: &ID2D1DeviceContext,
+    dwrite: &IDWriteFactory,
     brush: &ID2D1SolidColorBrush,
     brushes: &mut BrushCache,
+    lyric_cache: &mut Option<LyricLayoutCache>,
     vectors: &VectorAssets,
     scratch: &mut Vec<u16>,
     text_buf: &mut String,
@@ -102,23 +106,48 @@ pub(super) fn paint_home_media(
             );
         }
 
-        let (prev_l, cur_l, next_l) = model.surrounding_lyric_lines();
+        let (prev_l, cur_l, next_l) = model.surrounding_lyric_refs();
         if prev_l.is_some() || cur_l.is_some() || next_l.is_some() {
-            if let Some(p) = prev_l {
-                draw_text(dc, scratch, brush, sec_col.with_alpha(0.54 * alpha), translucent, p, &formats.tiny, RectF::new(lx + 4.0, pill.y + 77.0, lw - 8.0, 18.0), DWRITE_TEXT_ALIGNMENT_CENTER)?;
+            if let Some(p) = prev_l.filter(|l| !l.text.is_empty()) {
+                draw_text(dc, scratch, brush, sec_col.with_alpha(0.54 * alpha), translucent, &p.text, &formats.tiny, RectF::new(lx + 4.0, pill.y + 77.0, lw - 8.0, 18.0), DWRITE_TEXT_ALIGNMENT_CENTER)?;
             }
-            if let Some(c) = cur_l {
+            if let Some(c) = cur_l.filter(|l| !l.text.is_empty()) {
                 let cur_box = RectF::new(lx, pill.y + 99.0, lw, 26.0);
+                let cur_text_rect = RectF::new(lx + 8.0, pill.y + 99.0, lw - 16.0, 26.0);
                 unsafe {
                     dc.FillRoundedRectangle(
                         &rounded_rect(cur_box, 8.0),
                         set_color(brush, accent_col.with_alpha(0.16 * alpha)),
                     );
                 }
-                draw_text(dc, scratch, brush, prim_col, translucent, c, &formats.label, RectF::new(lx + 8.0, pill.y + 99.0, lw - 16.0, 26.0), DWRITE_TEXT_ALIGNMENT_CENTER)?;
+                let mut swept = false;
+                if !model.is_eco_mode() && !c.words.is_empty() {
+                    swept = draw_word_swept_lyric(
+                        dc,
+                        dwrite,
+                        brush,
+                        brushes,
+                        lyric_cache,
+                        scratch,
+                        c,
+                        adj_ms,
+                        &formats.label.center,
+                        cur_text_rect,
+                        accent_col,
+                        translucent,
+                        alpha,
+                        1,
+                        true,
+                        cur_box,
+                        8.0,
+                    )?;
+                }
+                if !swept {
+                    draw_text(dc, scratch, brush, prim_col, translucent, &c.text, &formats.label, cur_text_rect, DWRITE_TEXT_ALIGNMENT_CENTER)?;
+                }
             }
-            if let Some(n) = next_l {
-                draw_text(dc, scratch, brush, sec_col.with_alpha(0.68 * alpha), translucent, n, &formats.sub, RectF::new(lx + 4.0, pill.y + 130.0, lw - 8.0, 18.0), DWRITE_TEXT_ALIGNMENT_CENTER)?;
+            if let Some(n) = next_l.filter(|l| !l.text.is_empty()) {
+                draw_text(dc, scratch, brush, sec_col.with_alpha(0.68 * alpha), translucent, &n.text, &formats.sub, RectF::new(lx + 4.0, pill.y + 130.0, lw - 8.0, 18.0), DWRITE_TEXT_ALIGNMENT_CENTER)?;
             }
         } else {
             draw_text(dc, scratch, brush, sec_col, translucent, "Sin letras sincronizadas para esta pista", &formats.sub, RectF::new(lx + 4.0, pill.y + 99.0, lw - 8.0, 26.0), DWRITE_TEXT_ALIGNMENT_CENTER)?;
@@ -221,7 +250,7 @@ pub(super) fn paint_home_media(
         DWRITE_TEXT_ALIGNMENT_LEADING,
     )?;
 
-    // Sleek interactive thin progress slider with white circular knob + mm:ss timestamps
+    // ColorOS luminous pill progress bar + mm:ss timestamps.
     let pos_ms = model.effective_position_ms();
     let dur_ms = model.media.duration_ms;
     let prog = if dur_ms > 0 {
@@ -229,32 +258,21 @@ pub(super) fn paint_home_media(
     } else {
         0.0
     };
-    let track_y = btns.seek_bar.y + 3.0;
-    unsafe {
-        dc.FillRoundedRectangle(
-            &rounded_rect(RectF::new(tx, track_y, tw, 2.2), 1.1),
-            set_color(brush, ColorRgba::new(1.0, 1.0, 1.0, 0.18 * alpha)),
-        );
-        let fill_w = (tw * prog).max(0.0);
-        if fill_w > 1.0 {
-            dc.FillRoundedRectangle(
-                &rounded_rect(RectF::new(tx, track_y, fill_w, 2.2), 1.1),
-                set_color(brush, prim_col),
-            );
-        }
-        let kx = tx + fill_w;
-        dc.FillEllipse(
-            &D2D1_ELLIPSE {
-                point: Vector2 { X: kx, Y: track_y + 1.1 },
-                radiusX: 3.4,
-                radiusY: 3.4,
-            },
-            set_color(brush, prim_col),
-        );
-    }
+    let seek_hovered = matches!(model.hovered_action, Some(ExpandedAction::MediaSeek(_)));
+    paint_coloros_seek_bar(
+        dc,
+        brush,
+        brushes,
+        btns.seek_bar,
+        prog,
+        accent_col,
+        seek_hovered,
+        model.is_eco_mode(),
+        alpha,
+    )?;
 
     if dur_ms > 0 {
-        let ts_y = track_y + 4.0;
+        let ts_y = btns.seek_bar.y + 7.0;
         fmt_mm_ss(text_buf, pos_ms.min(dur_ms));
         draw_text(
             dc,

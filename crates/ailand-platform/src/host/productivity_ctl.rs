@@ -126,6 +126,7 @@ impl AppState {
             HubTab::Discord => self.sync_discord_tab_visibility(),
             HubTab::Home | HubTab::Timer => {}
         }
+        self.sync_media_visualizer_state();
         self.sync_media_timer();
     }
 

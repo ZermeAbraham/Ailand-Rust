@@ -523,10 +523,12 @@ impl AppState {
     }
 
     pub(super) fn can_compact_idle_now(&self) -> bool {
+        let media_idle_ok = self.model.state == IslandState::Peek
+            || !(self.model.media.has_media && self.model.media.is_playing);
         matches!(self.model.state, IslandState::Compact | IslandState::Peek)
             && !self.anim_timer_active
             && self.model.is_settled()
-            && !(self.model.media.has_media && self.model.media.is_playing)
+            && media_idle_ok
             && !self.media_timer_active
             && !self.model.hovered
             && !self.model.drag_active

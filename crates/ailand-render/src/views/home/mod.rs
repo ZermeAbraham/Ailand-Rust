@@ -2,6 +2,7 @@
 
 mod controls;
 mod media;
+mod progress_trail;
 mod widgets;
 
 use std::fmt::Write;
@@ -13,12 +14,15 @@ use windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_ALIGNMENT_LEADING;
 
 use crate::d2d::{BrushCache, CachedBitmap, TextFormats, VectorAssets};
 use crate::draw::{draw_text, set_color, to_d2d_rect};
+use crate::views::lyric_sweep::LyricLayoutCache;
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn paint_tab_home_boxless(
     dc: &ID2D1DeviceContext,
+    dwrite: &windows::Win32::Graphics::DirectWrite::IDWriteFactory,
     brush: &ID2D1SolidColorBrush,
     brushes: &mut BrushCache,
+    lyric_cache: &mut Option<LyricLayoutCache>,
     vectors: &VectorAssets,
     scratch: &mut Vec<u16>,
     text_buf: &mut String,
@@ -52,8 +56,10 @@ pub(super) fn paint_tab_home_boxless(
     if model.media.has_media {
         media::paint_home_media(
             dc,
+            dwrite,
             brush,
             brushes,
+            lyric_cache,
             vectors,
             scratch,
             text_buf,

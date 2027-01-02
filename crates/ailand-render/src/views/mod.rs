@@ -10,6 +10,7 @@ mod gamebar;
 mod glow_bar;
 mod home;
 mod live_badge;
+mod lyric_sweep;
 mod onboarding;
 mod osd;
 mod peek;
@@ -37,6 +38,7 @@ use windows::Win32::Graphics::Direct2D::{
 use crate::d2d::{BrushCache, CachedBitmap, D2dContext, TextFormats, VectorAssets};
 pub(super) use crate::draw::{draw_text, rounded_rect, set_color, to_d2d_color, to_d2d_rect};
 
+pub(crate) use lyric_sweep::LyricLayoutCache;
 pub use gamebar::{hit_test_gamebar_in_pill, GameBarHit};
 pub use onboarding::{hit_test_onboarding_in_pill, OnboardingHit};
 pub use quick_ask::{hit_test_quick_ask_in_pill, QuickAskHitAction};
@@ -45,6 +47,13 @@ pub use toast::{toast_action_btn_rect, toast_secondary_action_btn_rect};
 pub fn paint_frame(d2d: &mut D2dContext, model: &IslandModel) -> Result<()> {
     d2d.sync_artwork(model.media.artwork.as_ref());
     d2d.sync_aura_wash(model.media.aura_wash.as_ref());
+    if !model.media.has_media
+        || model.is_media_visually_suspended()
+        || (model.state == IslandState::Expanded
+            && !(model.active_tab == HubTab::Home && model.lyrics_expanded))
+    {
+        d2d.lyric_layout_cache = None;
+    }
     let launch_icon_ref = model.app_launch.as_ref().and_then(|l| l.icon.as_ref());
     d2d.sync_launch_icon(launch_icon_ref);
     if model.state == IslandState::GameBar {
@@ -118,7 +127,10 @@ pub fn paint_frame(d2d: &mut D2dContext, model: &IslandModel) -> Result<()> {
                 if !has_live && model.media.has_media && pill.w >= 170.0 {
                     compact::paint_compact_media_nusa(
                         &d2d.dc,
+                        &d2d.shared.dwrite,
                         &d2d.solid_brush,
+                        &mut d2d.brushes,
+                        &mut d2d.lyric_layout_cache,
                         &mut d2d.utf16_scratch,
                         &d2d.formats,
                         pill,
@@ -155,7 +167,10 @@ pub fn paint_frame(d2d: &mut D2dContext, model: &IslandModel) -> Result<()> {
                 if !has_live && model.media.has_media && pill.w >= 180.0 {
                     compact::paint_compact_media_nusa(
                         &d2d.dc,
+                        &d2d.shared.dwrite,
                         &d2d.solid_brush,
+                        &mut d2d.brushes,
+                        &mut d2d.lyric_layout_cache,
                         &mut d2d.utf16_scratch,
                         &d2d.formats,
                         pill,
@@ -195,6 +210,7 @@ pub fn paint_frame(d2d: &mut D2dContext, model: &IslandModel) -> Result<()> {
                     &d2d.shared.dwrite,
                     &d2d.solid_brush,
                     &mut d2d.brushes,
+                    &mut d2d.lyric_layout_cache,
                     &d2d.shared.vectors,
                     &mut d2d.utf16_scratch,
                     &mut d2d.text_scratch,
@@ -339,6 +355,7 @@ fn paint_expanded(
     dwrite: &windows::Win32::Graphics::DirectWrite::IDWriteFactory,
     brush: &ID2D1SolidColorBrush,
     brushes: &mut BrushCache,
+    lyric_cache: &mut Option<LyricLayoutCache>,
     vectors: &VectorAssets,
     scratch: &mut Vec<u16>,
     text_buf: &mut String,
@@ -375,8 +392,10 @@ fn paint_expanded(
     match model.active_tab {
         HubTab::Home => home::paint_tab_home_boxless(
             dc,
+            dwrite,
             brush,
             brushes,
+            lyric_cache,
             vectors,
             scratch,
             text_buf,

@@ -67,11 +67,21 @@ pub(super) fn paint_home_media(
             draw_text(dc, scratch, brush, prim_col, false, "♪", &formats.tiny, mini_r, DWRITE_TEXT_ALIGNMENT_CENTER)?;
         }
 
+        let adj_ms = model.lyric_position_ms();
+        let adj_sec = adj_ms / 1000;
         text_buf.clear();
-        let _ = write!(text_buf, "{} · {:+.1}s", model.media.title, model.lyric_offset_ms as f32 / 1000.0);
+        let _ = write!(
+            text_buf,
+            "{} · {}:{:02} · {:+.1}s",
+            model.media.title,
+            adj_sec / 60,
+            adj_sec % 60,
+            model.lyric_offset_ms as f32 / 1000.0
+        );
         let title_x = mini_r.right() + 6.0;
+        let title_col = if model.lyric_offset_ms != 0 { accent_col } else { sec_col };
         draw_text(
-            dc, scratch, brush, sec_col, false, text_buf, &formats.tiny,
+            dc, scratch, brush, title_col, false, text_buf, &formats.tiny,
             RectF::new(title_x, btns.lyrics_back_btn.y, (btns.lyrics_back_btn.x - 8.0 - title_x).max(48.0), btns.lyrics_back_btn.h),
             DWRITE_TEXT_ALIGNMENT_LEADING,
         )?;
@@ -116,7 +126,7 @@ pub(super) fn paint_home_media(
 
         for (delta, r) in btns.lyric_offset_btns {
             let hov = model.hovered_action == Some(ExpandedAction::MediaLyricOffset(delta));
-            let lbl = match delta { -500 => "−0.5s", -100 => "−0.1s", 0 => "0s", 100 => "+0.1s", _ => "+0.5s" };
+            let lbl = match delta { -1000 => "−1s", -200 => "−0.2s", 0 => "0s", 200 => "+0.2s", _ => "+1s" };
             let active = delta == 0 && model.lyric_offset_ms == 0;
             unsafe {
                 dc.FillRoundedRectangle(

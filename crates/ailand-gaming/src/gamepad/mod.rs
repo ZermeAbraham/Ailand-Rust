@@ -443,3 +443,49 @@ impl GamepadInput {
         lines.join("\n")
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn guide_edge_fires_repeatedly_after_reset_nav_edges() {
+        let mut gp = GamepadInput {
+            haptics: HapticEngine::new(),
+            xinput: None,
+            sony: None,
+            generic: None,
+            known_devices: Vec::new(),
+            prev_confirm: false,
+            prev_back: false,
+            prev_tab_prev: false,
+            prev_tab_next: false,
+            prev_guide: false,
+            last_guide_fire: None,
+            active_dir: None,
+            next_repeat: Instant::now(),
+            combo_start: None,
+            combo_latched: false,
+        };
+        let past = Instant::now() - Duration::from_secs(1);
+
+        // Press 1 -> opens GameBar
+        assert!(gp.check_guide_edge(true));
+        // Still held -> does not re-fire
+        assert!(!gp.check_guide_edge(true));
+        // Exiting GameBar calls reset_nav_edges() (sets prev_guide = true to absorb release/bounce)
+        gp.reset_nav_edges();
+        assert!(!gp.check_guide_edge(true));
+        // User releases button
+        assert!(!gp.check_guide_edge(false));
+        // After debounce expires, Press 2 MUST fire again
+        gp.last_guide_fire = Some(past);
+        assert!(gp.check_guide_edge(true));
+
+        // Repeat cycle a 3rd time
+        gp.reset_nav_edges();
+        assert!(!gp.check_guide_edge(false));
+        gp.last_guide_fire = Some(past);
+        assert!(gp.check_guide_edge(true));
+    }
+}

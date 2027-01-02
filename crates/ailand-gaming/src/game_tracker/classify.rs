@@ -59,6 +59,7 @@ const NON_GAME_APP_EXES: &[&str] = &[
     "code.exe", "cursor.exe", "devenv.exe", "windowsterminal.exe",
     "powershell.exe", "pwsh.exe", "cmd.exe", "vlc.exe", "mpv.exe",
     "spotify.exe", "applemusic.exe", "tidal.exe", "youtube music.exe",
+    "ytm-rs.exe", "youtube-music.exe", "youtubemusic.exe", "cider.exe",
     "foobar2000.exe", "musicbee.exe", "discord.exe", "slack.exe", "teams.exe",
     "ms-teams.exe", "telegram.exe", "whatsapp.exe", "obs64.exe", "notion.exe",
     "obsidian.exe", "winword.exe", "excel.exe", "powerpnt.exe", "photoshop.exe",
@@ -185,6 +186,7 @@ mod tests {
         assert_eq!(classify_window_meta("Chrome_WidgetWin_1", r"C:\Riot Games\Riot Client\RiotClientUx.exe", false, false, false, false), Some(ForegroundKind::Normal));
         assert_eq!(classify_window_meta("Qt5QWindowIcon", r"C:\Program Files (x86)\Battle.net\Battle.net.exe", false, false, false, false), Some(ForegroundKind::Normal));
         assert_eq!(classify_window_meta("GHOST_WindowClass", r"D:\steamapps\common\Blender\blender.exe", false, true, true, false), Some(ForegroundKind::TopEdgePeek));
+        assert_eq!(classify_window_meta("Window Class", r"C:\Users\u\AppData\Local\Programs\ytm-rs\ytm-rs.exe", false, false, false, false), Some(ForegroundKind::Normal));
         assert_eq!(classify_window_meta("Valve001", r"D:\Games\cs2.exe", false, true, true, false), Some(ForegroundKind::Game("cs2".into())));
     }
 }

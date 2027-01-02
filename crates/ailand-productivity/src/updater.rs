@@ -195,7 +195,14 @@ pub fn check_github_release() -> Result<UpdateInfo, String> {
         6_000,
         MAX_JSON_BYTES,
         is_allowed_redirect_url,
-    )?;
+    )
+    .map_err(|e| {
+        if e.contains("(404)") {
+            "Aún no hay releases publicados en GitHub".to_string()
+        } else {
+            e
+        }
+    })?;
     let text = std::str::from_utf8(&raw).map_err(|_| "Respuesta JSON inválida")?;
     let v = parse_json(text).ok_or_else(|| "No se pudo parsear release de GitHub".to_string())?;
     let latest_version = v

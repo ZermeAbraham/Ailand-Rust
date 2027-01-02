@@ -482,18 +482,22 @@ impl IslandModel {
     pub fn apply_media_snapshot(&mut self, snap: MediaSnapshot) {
         let had_media = self.media.has_media;
         let has_media = snap.has_media;
-        let should_reanchor = snap.timeline_seq != self.media.timeline_seq
+        let now = std::time::Instant::now();
+        let track_changed = snap.track_key() != self.media.track_key();
+        let must_reanchor = snap.timeline_seq != self.media.timeline_seq
             || snap.timeline_seq == 0
             || snap.has_media != self.media.has_media
-            || snap.is_playing != self.media.is_playing
-            || snap.track_key() != self.media.track_key();
-        if should_reanchor {
+            || track_changed;
+        if must_reanchor {
             self.playback_clock.reanchor(
                 snap.position_ms,
                 snap.has_media && snap.is_playing,
                 snap.playback_rate,
-                std::time::Instant::now(),
+                now,
             );
+        } else if snap.is_playing != self.media.is_playing {
+            // Freeze/resume at the exact monotonic position when SMTC did not send a new timeline.
+            self.playback_clock.set_playing(snap.is_playing, snap.duration_ms, now);
         }
         self.media = snap;
 
@@ -566,5 +570,31 @@ mod model_vault_tests {
         m.apply_media_snapshot(snap_lyrics);
         assert!(m.playback_clock.position_ms_at(180_000, future) >= 17_000);
         assert_eq!(m.media.lyrics.len(), 1);
+    }
+
+    #[test]
+    fn pause_resume_with_same_timeline_seq_freezes_without_jumping() {
+        let mut m = IslandModel::new();
+        let base = MediaSnapshot {
+            has_media: true,
+            is_playing: true,
+            title: "Song".into(),
+            artist: "Artist".into(),
+            position_ms: 10_000,
+            duration_ms: 180_000,
+            timeline_seq: 9,
+            playback_rate: 1.0,
+            ..Default::default()
+        };
+        m.apply_media_snapshot(base.clone());
+        let t0 = std::time::Instant::now();
+        m.playback_clock.reanchor(15_000, true, 1.0, t0);
+        let mut paused = base;
+        paused.is_playing = false;
+        paused.position_ms = 10_000; // stale pos must NOT rewind or jump
+        m.apply_media_snapshot(paused);
+        let later = t0 + std::time::Duration::from_secs(30);
+        let pos = m.playback_clock.position_ms_at(180_000, later);
+        assert!((15_000..=16_000).contains(&pos));
     }
 }

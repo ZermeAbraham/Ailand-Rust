@@ -76,7 +76,7 @@ impl AppState {
                 self.ensure_storage()
                     .and_then(|db| db.get_setting(&format!("lyric_offset:{next_key}")))
                     .and_then(|s| s.trim().parse::<i32>().ok())
-                    .map(|v| v.clamp(-5000, 5000))
+                    .map(|v| v.clamp(-30_000, 30_000))
                     .unwrap_or(0)
             } else {
                 0
@@ -138,11 +138,11 @@ impl AppState {
         let cur_pos_sec = self.model.effective_position_ms() / 1000;
         let pos_sec_changed = cur_pos_sec != self.last_media_pos_sec;
         self.last_media_pos_sec = cur_pos_sec;
+        let expanded_home = self.model.state == IslandState::Expanded
+            && self.model.active_tab == HubTab::Home;
         let should_render = visual_wave_visible
             || lyric_changed
-            || (self.model.state == IslandState::Expanded
-                && self.model.active_tab == HubTab::Home
-                && pos_sec_changed);
+            || (expanded_home && (pos_sec_changed || self.model.lyrics_expanded));
 
         if should_render {
             self.render_now(false);
@@ -194,7 +194,7 @@ impl AppState {
                     self.model.lyric_offset_ms = 0;
                 } else {
                     self.model.lyric_offset_ms =
-                        (self.model.lyric_offset_ms + delta).clamp(-5000, 5000);
+                        (self.model.lyric_offset_ms + delta).clamp(-30_000, 30_000);
                 }
                 if self.model.media.has_media && !self.demo_mode {
                     let key = format!("lyric_offset:{}", self.model.media.track_key());

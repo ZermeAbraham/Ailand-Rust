@@ -106,13 +106,15 @@ impl AppState {
         self.modal_focus.reset();
         self.gamebar_esc_hotkey_ok = false;
         unregister_modal_esc_hotkey(self.hwnd);
+        if let Some(ref mut gp) = self.gamepad {
+            gp.reset_nav_edges();
+        }
         self.model.release_gamebar_resources();
         self.render.clear_game_covers();
         self.render.trim_idle();
         crate::memory::compact_heaps();
         self.pending_post_lazy_trim = true;
         set_modal_activatable(self.hwnd, false);
-        self.sync_gp_combo_timer();
         self.arm_idle_trim();
     }
 
@@ -131,6 +133,7 @@ impl AppState {
             .is_some_and(|gt| matches!(gt.current_state(), ForegroundKind::Game(_)));
         if in_game && self.model.settings.game_mode_hide_island {
             self.hide_island_for_game();
+            self.sync_gp_combo_timer();
         }
     }
 

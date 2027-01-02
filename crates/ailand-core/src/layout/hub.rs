@@ -295,7 +295,7 @@ pub struct ExpandedButtons {
     pub media_next: RectF,
     pub lyrics_btn: RectF,
     pub lyrics_back_btn: RectF,
-    pub lyric_offset_btns: [(i32, RectF); 5], // -500, -100, 0, +100, +500
+    pub lyric_offset_btns: [(i32, RectF); 5], // -1000, -200, 0, +200, +1000
     pub weather_box: RectF,
     pub right_pill_top: RectF,
     pub right_pill_bottom: RectF,
@@ -352,7 +352,7 @@ impl ExpandedButtons {
         let left_w = divider_x - 16.0 - (pill.x + pad_x);
         let gap_o = 5.0;
         let ob_w = ((left_w - gap_o * 4.0) / 5.0).max(40.0);
-        let deltas = [-500, -100, 0, 100, 500];
+        let deltas = [-1000, -200, 0, 200, 1000];
         let mut lyric_offset_btns = [(0i32, RectF::empty()); 5];
         for (i, d) in deltas.into_iter().enumerate() {
             lyric_offset_btns[i] = (

@@ -15,7 +15,7 @@ use windows::Win32::Networking::WinHttp::{
     WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
 };
 
-const MAX_RESPONSE_BYTES: usize = 256 * 1024;
+const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 const MIN_REQUEST_GAP: Duration = Duration::from_millis(350);
 
 struct WinHttpHandle(*mut c_void);

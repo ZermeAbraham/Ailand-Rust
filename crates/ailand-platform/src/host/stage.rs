@@ -181,6 +181,7 @@ impl AppState {
         self.render_now(true);
         self.sync_anim_timer();
         self.sync_media_timer();
+        self.sync_gp_combo_timer();
         self.refresh_click_through_at_cursor();
     }
 

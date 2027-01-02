@@ -23,9 +23,24 @@ use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 const PROP_BATTERY: &HSTRING = h!("{104EA319-6EE2-4701-BD47-8DDBF425BBE5} 2");
 const PROP_CONTAINER: &HSTRING = h!("System.Devices.ContainerId");
+const PROP_BTH_CONNECTED: &HSTRING = h!("{83DA6326-97A6-4088-9453-A1923F573B29} 15");
 const PROP_CONNECTED: &HSTRING = h!("System.Devices.Aep.IsConnected");
 const PROP_PRESENT: &HSTRING = h!("System.Devices.Present");
 const BTH_FILTER: &HSTRING = h!("System.Devices.DeviceInstanceId:~<\"BTH\"");
+
+/// Pure filter requiring positive connection confirmation so paired-but-powered-off
+/// Bluetooth devices (e.g. WH-1000XM4 caching 10% with `IsPresent=true`, `Conn15=false`)
+/// never trigger phantom low-battery alerts.
+pub(crate) fn is_bt_device_connected(
+    devnode_connected: Option<bool>,
+    aep_connected: Option<bool>,
+    present: Option<bool>,
+) -> bool {
+    if present == Some(false) || devnode_connected == Some(false) || aep_connected == Some(false) {
+        return false;
+    }
+    devnode_connected == Some(true) || aep_connected == Some(true)
+}
 
 struct OwnedEvent(HANDLE);
 unsafe impl Send for OwnedEvent {}
@@ -109,6 +124,7 @@ fn scan_bt_batteries() -> Vec<PeripheralBattery> {
     let props_req: IIterable<HSTRING> = vec![
         PROP_BATTERY.clone(),
         PROP_CONTAINER.clone(),
+        PROP_BTH_CONNECTED.clone(),
         PROP_CONNECTED.clone(),
         PROP_PRESENT.clone(),
     ]
@@ -126,9 +142,10 @@ fn scan_bt_batteries() -> Vec<PeripheralBattery> {
     let mut out: Vec<PeripheralBattery> = Vec::new();
     for dev in &all {
         let Ok(props) = dev.Properties() else { continue };
-        if read_bool_prop(&props, PROP_CONNECTED) == Some(false)
-            || read_bool_prop(&props, PROP_PRESENT) == Some(false)
-        {
+        let dev_conn = read_bool_prop(&props, PROP_BTH_CONNECTED);
+        let aep_conn = read_bool_prop(&props, PROP_CONNECTED);
+        let present = read_bool_prop(&props, PROP_PRESENT);
+        if !is_bt_device_connected(dev_conn, aep_conn, present) {
             continue;
         }
         let Some(pct) = read_u8_prop(&props, PROP_BATTERY) else { continue };
@@ -157,6 +174,7 @@ fn scan_bt_batteries() -> Vec<PeripheralBattery> {
 fn create_watcher(wake: Arc<OwnedEvent>) -> Result<BtWatcherGuard> {
     let props: IIterable<HSTRING> = vec![
         PROP_BATTERY.clone(),
+        PROP_BTH_CONNECTED.clone(),
         PROP_CONNECTED.clone(),
         PROP_PRESENT.clone(),
     ]
@@ -179,7 +197,11 @@ fn create_watcher(wake: Arc<OwnedEvent>) -> Result<BtWatcherGuard> {
     let tok_updated = watcher.Updated(&TypedEventHandler::<DeviceWatcher, DeviceInformationUpdate>::new(move |_, u| {
         if let Some(upd) = u.as_ref() {
             let p = upd.Properties()?;
-            if p.HasKey(PROP_BATTERY)? || p.HasKey(PROP_CONNECTED)? || p.HasKey(PROP_PRESENT)? {
+            if p.HasKey(PROP_BATTERY)?
+                || p.HasKey(PROP_BTH_CONNECTED)?
+                || p.HasKey(PROP_CONNECTED)?
+                || p.HasKey(PROP_PRESENT)?
+            {
                 w_upd.signal();
             }
         }
@@ -290,5 +312,22 @@ fn run_bt_loop(
         }
         wake_event.reset();
         emit(scan_bt_batteries());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filters_disconnected_paired_sony_headphones() {
+        // Exact WH-1000XM4 state verified via pnputil: IsPresent=true, Conn15=false, Aep=None.
+        assert!(!is_bt_device_connected(Some(false), None, Some(true)));
+        assert!(!is_bt_device_connected(None, None, Some(true)));
+        assert!(!is_bt_device_connected(Some(true), None, Some(false)));
+        assert!(!is_bt_device_connected(Some(false), Some(true), Some(true)));
+        assert!(is_bt_device_connected(Some(true), None, Some(true)));
+        assert!(is_bt_device_connected(None, Some(true), Some(true)));
+        assert!(is_bt_device_connected(Some(true), Some(true), Some(true)));
     }
 }
